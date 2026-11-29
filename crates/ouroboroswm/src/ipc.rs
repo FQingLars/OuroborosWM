@@ -330,6 +330,7 @@ mod tests {
             focus_width: 2.0,
             scale: 1.0,
             output_scales: std::collections::BTreeMap::new(),
+            wallpaper: None,
         }
     }
 

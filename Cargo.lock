@@ -2364,6 +2364,7 @@ name = "ouroboroswm-ui"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "image",
  "mlua",
  "ouroboroswm-config",
  "ouroboroswm-core",

@@ -39,6 +39,7 @@ fn output_protocols_copy_client_shm_buffers() {
         focus_width: 2.0,
         scale: 1.0,
         output_scales: std::collections::BTreeMap::new(),
+        wallpaper: None,
     };
 
     let output = Protocol::new_for_output(&desktop, None).unwrap();
@@ -94,6 +95,7 @@ fn layer_shell_global_starts_without_surfaces() {
         focus_width: 2.0,
         scale: 1.0,
         output_scales: std::collections::BTreeMap::new(),
+        wallpaper: None,
     };
 
     let protocol = Protocol::new(&desktop, false).unwrap();
@@ -115,6 +117,7 @@ fn layer_attributes_expose_protocol_state_to_lua() {
         focus_width: 2.0,
         scale: 1.0,
         output_scales: std::collections::BTreeMap::new(),
+        wallpaper: None,
     };
     let mut workspace = Workspace::new(&desktop).unwrap();
     let object = workspace
@@ -187,6 +190,7 @@ fn multi_output_protocol_registers_every_output_as_a_viewport() {
         focus_width: 2.0,
         scale: 1.0,
         output_scales: std::collections::BTreeMap::new(),
+        wallpaper: None,
     };
     let outputs = [
         output("eDP-1", (0, 0), 800, 600),
@@ -228,6 +232,7 @@ fn output_rect_is_logical_and_mode_stays_physical() {
         focus_width: 2.0,
         scale: 2.0,
         output_scales: std::collections::BTreeMap::new(),
+        wallpaper: None,
     };
     let mut protocol =
         Protocol::new_multi_output(&desktop, false, &[info]).expect("protocol with scaled output");
@@ -254,6 +259,7 @@ fn replace_outputs_reuses_names_and_recomputes_the_global_desktop() {
         focus_width: 2.0,
         scale: 1.0,
         output_scales: std::collections::BTreeMap::new(),
+        wallpaper: None,
     };
     let outputs = [
         output("eDP-1", (0, 0), 800, 600),
@@ -301,6 +307,7 @@ fn protocol_is_dirty_until_the_first_frame_and_after_input() {
         focus_width: 2.0,
         scale: 1.0,
         output_scales: std::collections::BTreeMap::new(),
+        wallpaper: None,
     };
     let mut protocol = Protocol::new(&desktop, false).unwrap();
     assert!(protocol.dirty());
@@ -326,6 +333,7 @@ fn pointer_click_on_lua_menu_toggles_the_launcher() {
         focus_width: 2.0,
         scale: 1.0,
         output_scales: std::collections::BTreeMap::new(),
+        wallpaper: None,
     };
     let mut protocol = Protocol::new(&desktop, false).unwrap();
     let menu = protocol
@@ -470,6 +478,7 @@ fn render_capture_places_the_shm_texture_inside_the_window() {
         focus_width: 2.0,
         scale: 1.0,
         output_scales: std::collections::BTreeMap::new(),
+        wallpaper: None,
     };
     let source = r#"
         function layout(ctx)
@@ -512,7 +521,7 @@ fn render_capture_places_the_shm_texture_inside_the_window() {
         format: vk::Format::B8G8R8A8_UNORM,
         pixels: [0, 0, 255, 255].repeat(4),
     };
-    let rendered = super::render_capture(&desktop, &workspace, frame).unwrap();
+    let rendered = super::render_capture(&desktop, &mut workspace, frame).unwrap();
     assert_eq!(rendered.pixel_rgba(10, 10), Some([255, 0, 0, 255]));
     assert_eq!(rendered.pixel_rgba(0, 5), Some([0x11, 0x11, 0x11, 255]));
 }

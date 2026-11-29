@@ -705,6 +705,9 @@ impl DrmApp {
         }
         self.paused = true;
         self.gpu = None;
+        // The renderer (and every TextureId) is gone; image handles must be
+        // re-uploaded into the renderer created on resume.
+        self.protocol.state.workspace.reset_images();
         self.presenter.clear_textures();
         self.presenter.invalidate_full();
         self.input.suspend();

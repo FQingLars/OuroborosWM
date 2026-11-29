@@ -213,6 +213,27 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
 - **`wm.material` — только `.spv`.** Байты читаются через asset-whitelist
   (корень — каталог конфига), GLSL в рантайме не компилируется. Регистрация идёт
   один раз в `Workspace::ensure_materials`; ошибка материала не роняет кадр.
+- **`wm.image` — PNG через тот же asset-whitelist.** `wm.image(name, path)`
+  объявляется в `ui()`; `path` читается через whitelist, а `builtin:<name>`
+  берёт встроенный ассет (`builtin:wallpaper` из `assets/wallpaper.png`,
+  `include_bytes!`). Пустое/дублирующееся имя — ошибка загрузки; PNG
+  декодируется в RGBA8 один раз, битый/пустой файл тоже ошибка загрузки.
+  `UiConfig`/`AppliedUi` отдают `Vec<UiImage>`; `Workspace::ensure_images`
+  загружает их в `SceneRenderer::textures_mut()` как `R8G8B8A8_UNORM` и держит
+  `name -> TextureId` (ошибка загрузки запоминается как `None`, ретрая нет).
+  После пересоздания рендерера вызывай `Workspace::reset_images` — `TextureId`
+  принадлежит конкретному `SceneRenderer`.
+- **Стилевые ассеты generic-объекта.** `background_image` (имя `wm.image`)
+  рисуется внутри rect поверх `background` и под рамкой/текстом; отсутствующая
+  картинка логируется один раз и оставляет фон. `background_fit` —
+  `stretch` (по умолчанию) или `contain` (вписывание с сохранением пропорций);
+  `tile` документированно падает в `stretch` с одним логом, потому что общий
+  сэмплер `CLAMP_TO_EDGE` не умеет repeat. `icon` у `button` и `source` у
+  `icon` рисуют картинку 16 px у левого края; `material` (String) выбирает
+  зарегистрированный SPIR-V для фона объекта, неизвестный — default-материал с
+  логом. `config.desktop.wallpaper` — имя `wm.image`, которое рисуется
+  full-screen над непрозрачным `config.desktop.background` и под всеми
+  объектами (`DESKTOP_BACKGROUND_Z + 1`).
 - **Computed пишется только в схему.** `StyleRuntime::compute` кладёт в
   `Inspector::set_computed` лишь свойства, объявленные в схеме типа; style-only
   свойства остаются в `StyleRuntime::effective` для рендера. `set_computed`

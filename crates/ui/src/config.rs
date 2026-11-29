@@ -50,6 +50,42 @@ pub struct UiVariable {
     pub value: JsonValue,
 }
 
+/// One PNG image declared by `wm.image`, decoded to RGBA8.
+///
+/// `pixels` is tightly packed, top row first, four bytes per pixel. The
+/// renderer uploads it as `R8G8B8A8_UNORM`; decoding happens once at load time
+/// so a broken image is a configuration error, not a per-frame failure.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UiImage {
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
+}
+
+/// Paths collected from `wm.image` before assets are resolved.
+#[derive(Clone, Debug)]
+pub(crate) struct UiImageSpec {
+    pub name: String,
+    pub path: String,
+}
+
+/// Images embedded in the binary and addressable as `builtin:<name>`.
+///
+/// The wallpaper keeps the shipped `assets/default.lua` self-contained: it can
+/// opt in with `wm.image("wallpaper", "builtin:wallpaper")` without shipping
+/// an external file next to the config.
+const BUILTIN_IMAGES: &[(&str, &[u8])] =
+    &[("wallpaper", include_bytes!("../../../assets/wallpaper.png"))];
+
+/// Bytes of a built-in image, if `name` is known.
+#[must_use]
+pub fn builtin_image_bytes(name: &str) -> Option<&'static [u8]> {
+    BUILTIN_IMAGES
+        .iter()
+        .find_map(|(key, bytes)| (*key == name).then_some(*bytes))
+}
+
 /// Declarations collected from a configuration source.
 #[derive(Debug)]
 pub struct UiConfig {
@@ -63,6 +99,7 @@ pub struct UiConfig {
     node_behaviors: HashMap<u64, BehaviorOverride>,
     global: BehaviorOverride,
     materials: Vec<UiMaterial>,
+    images: Vec<UiImage>,
     commands: CommandTable,
 }
 
@@ -88,6 +125,7 @@ enum UiEvent {
         type_name: String,
         behavior: BehaviorOverride,
     },
+    Image(UiImageSpec),
     Command {
         name: String,
         argv: Vec<String>,
@@ -106,6 +144,8 @@ pub struct AppliedUi {
     pub styles: StyleRuntime,
     /// Lua handlers, draw functions and materials.
     pub behavior: BehaviorRuntime,
+    /// PNG images declared by `wm.image`, decoded to RGBA8.
+    pub images: Vec<UiImage>,
 }
 
 #[derive(Default)]
@@ -122,6 +162,8 @@ struct UiBuilder {
     global: BehaviorOverride,
     materials: Vec<UiMaterialSpec>,
     material_names: HashSet<String>,
+    images: Vec<UiImageSpec>,
+    image_names: HashSet<String>,
     commands: CommandTable,
 }
 
@@ -185,6 +227,21 @@ impl UiBuilder {
                     )));
                 }
                 self.materials.push(spec);
+            }
+            UiEvent::Image(spec) => {
+                if spec.name.trim().is_empty() {
+                    return Err(lua_error("image name must not be empty"));
+                }
+                if spec.path.trim().is_empty() {
+                    return Err(lua_error("image path must not be empty"));
+                }
+                if !self.image_names.insert(spec.name.clone()) {
+                    return Err(lua_error(format!(
+                        "image `{}` is declared twice",
+                        spec.name
+                    )));
+                }
+                self.images.push(spec);
             }
             UiEvent::Behavior {
                 type_name,
@@ -279,6 +336,10 @@ impl UiConfig {
                 fragment_entry: spec.fragment_entry.clone(),
             });
         }
+        let mut images = Vec::with_capacity(builder.images.len());
+        for spec in &builder.images {
+            images.push(load_image(&runtime, spec)?);
+        }
 
         Ok(Self {
             runtime,
@@ -291,6 +352,7 @@ impl UiConfig {
             node_behaviors: builder.node_behaviors,
             global: builder.global,
             materials,
+            images,
             commands,
         })
     }
@@ -300,6 +362,12 @@ impl UiConfig {
     #[must_use]
     pub fn materials(&self) -> &[UiMaterial] {
         &self.materials
+    }
+
+    /// PNG images declared by `wm.image`, decoded to RGBA8 at load time.
+    #[must_use]
+    pub fn images(&self) -> &[UiImage] {
+        &self.images
     }
 
     /// Whether the source declared no types, objects, rules, variables,
@@ -316,6 +384,7 @@ impl UiConfig {
             && self.global.handlers.is_empty()
             && self.global.draw.is_none()
             && self.materials.is_empty()
+            && self.images.is_empty()
             && self.commands.borrow().is_empty()
     }
 
@@ -340,6 +409,7 @@ impl UiConfig {
             mut node_behaviors,
             global,
             materials,
+            images,
             commands,
         } = self;
 
@@ -433,6 +503,7 @@ impl UiConfig {
                 materials,
                 commands,
             ),
+            images,
         })
     }
 }
@@ -547,6 +618,18 @@ fn install(
         })?,
     )?;
 
+    // `wm.image` resolves PNG bytes through the same asset whitelist as
+    // `wm.material`; `builtin:<name>` names images embedded in the binary so
+    // the shipped config does not need external files.
+    let image_state = Rc::clone(&state);
+    wm.set(
+        "image",
+        lua.create_function(move |_, (name, path): (String, String)| {
+            let mut builder = image_state.borrow_mut();
+            builder.apply(UiEvent::Image(UiImageSpec { name, path }))
+        })?,
+    )?;
+
     // `wm.command` is the only way to introduce an executable. `wm.exec` can
     // only run a name that was declared here; there is no shell, no string
     // interpolation and no arbitrary argv from a handler.
@@ -577,6 +660,36 @@ fn install(
     )?;
 
     Ok(())
+}
+
+/// Reads and decodes one `wm.image` declaration.
+///
+/// `builtin:<name>` resolves embedded bytes; every other path goes through the
+/// sandboxed asset whitelist rooted at the config directory. Decoding happens
+/// here so a broken PNG is a load-time error.
+fn load_image(runtime: &ConfigRuntime, spec: &UiImageSpec) -> Result<UiImage, UiError> {
+    let bytes = match spec.path.strip_prefix("builtin:") {
+        Some(name) => builtin_image_bytes(name)
+            .ok_or_else(|| UiError::Invalid(format!("unknown builtin image `{}`", spec.path)))?
+            .to_vec(),
+        None => runtime.read_asset_bytes(&spec.path)?,
+    };
+    let decoded = image::load_from_memory_with_format(&bytes, image::ImageFormat::Png)
+        .map_err(|error| UiError::Invalid(format!("image `{}`: {error}", spec.name)))?
+        .to_rgba8();
+    let (width, height) = decoded.dimensions();
+    if width == 0 || height == 0 {
+        return Err(UiError::Invalid(format!(
+            "image `{}` has zero dimensions",
+            spec.name
+        )));
+    }
+    Ok(UiImage {
+        name: spec.name.clone(),
+        width,
+        height,
+        pixels: decoded.into_raw(),
+    })
 }
 
 fn parse_command(name: String, argv: &Table) -> mlua::Result<(String, Vec<String>)> {

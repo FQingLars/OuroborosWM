@@ -145,6 +145,7 @@ fn desktop() -> DesktopConfig {
         focus_width: 2.0,
         scale: 1.0,
         output_scales: std::collections::BTreeMap::new(),
+        wallpaper: None,
     }
 }
 
@@ -2181,4 +2182,250 @@ fn timers_are_rearmed_when_a_new_object_appears() {
     assert!(workspace.timers_active(start + Duration::from_millis(100)));
     assert!(!workspace.tick_timers(start + Duration::from_millis(100)));
     assert!(!workspace.timers_active(start + Duration::from_millis(100)));
+}
+
+fn image_source(fit: &str) -> String {
+    format!(
+        r##"
+        function ui()
+            wm.image("wallpaper", "builtin:wallpaper")
+            wm.type("card", {{ attributes = {{}} }})
+            wm.spawn("card", nil, {{
+                name = "card",
+                rect = {{ x = 10, y = 20, width = 200, height = 100 }},
+            }})
+            wm.style("user", "card", {{
+                background = "#101010",
+                background_image = "wallpaper",
+                background_fit = "{fit}",
+            }})
+        end
+        function layout(ctx) return {{}} end
+    "##
+    )
+}
+
+fn scene_of(workspace: &Workspace, desktop: &DesktopConfig) -> ouroboroswm_renderer::Scene {
+    workspace
+        .scene(desktop, &[], ouroboroswm_renderer::MaterialId::from_raw(0))
+        .unwrap()
+}
+
+fn textures(scene: &ouroboroswm_renderer::Scene) -> Vec<(Rect, i32)> {
+    scene
+        .commands()
+        .iter()
+        .filter_map(|command| match command {
+            ouroboroswm_renderer::DrawCommand::Texture { rect, z, .. } => Some((*rect, *z)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn background_image_uses_stretch_and_contain_geometry() {
+    use ouroboroswm_renderer::TextureId;
+
+    let mut workspace = Workspace::with_layout(&desktop(), &image_source("stretch")).unwrap();
+    workspace
+        .image_ids
+        .insert("wallpaper".to_owned(), Some(TextureId::from_raw(9)));
+    let scene = scene_of(&workspace, &desktop());
+    assert!(
+        textures(&scene).contains(&(Rect::new(10.0, 20.0, 200.0, 100.0), 10)),
+        "stretch must fill the object rect"
+    );
+
+    let mut workspace = Workspace::with_layout(&desktop(), &image_source("contain")).unwrap();
+    workspace
+        .image_ids
+        .insert("wallpaper".to_owned(), Some(TextureId::from_raw(9)));
+    let scene = scene_of(&workspace, &desktop());
+    let (rect, _) = textures(&scene)[0];
+    // 256x144 inside 200x100 -> scale 100/144, centred horizontally.
+    let expected_width = 256.0 * 100.0 / 144.0;
+    assert!((rect.width - expected_width).abs() < 0.01, "{rect:?}");
+    assert!((rect.height - 100.0).abs() < 0.01, "{rect:?}");
+    assert!((rect.y - 20.0).abs() < 0.01, "{rect:?}");
+    assert!((rect.x - (10.0 + (200.0 - expected_width) / 2.0)).abs() < 0.01);
+}
+
+#[test]
+fn background_fit_tile_falls_back_to_stretch() {
+    use ouroboroswm_renderer::TextureId;
+
+    let mut workspace = Workspace::with_layout(&desktop(), &image_source("tile")).unwrap();
+    workspace
+        .image_ids
+        .insert("wallpaper".to_owned(), Some(TextureId::from_raw(9)));
+    let scene = scene_of(&workspace, &desktop());
+    assert!(textures(&scene).contains(&(Rect::new(10.0, 20.0, 200.0, 100.0), 10)));
+}
+
+#[test]
+fn background_image_missing_falls_back_to_the_background_colour() {
+    let workspace = Workspace::with_layout(&desktop(), &image_source("stretch")).unwrap();
+    let scene = scene_of(&workspace, &desktop());
+    assert!(textures(&scene).is_empty());
+    assert!(scene.commands().iter().any(|command| matches!(
+        command,
+        ouroboroswm_renderer::DrawCommand::Quad { rect, .. }
+            if *rect == Rect::new(10.0, 20.0, 200.0, 100.0)
+    )));
+}
+
+#[test]
+fn icon_asset_is_drawn_left_aligned_at_sixteen_pixels() {
+    use ouroboroswm_renderer::TextureId;
+
+    let source = r##"
+        function ui()
+            wm.image("wallpaper", "builtin:wallpaper")
+            wm.spawn("icon", nil, {
+                name = "icon",
+                rect = { x = 0, y = 0, width = 100, height = 40 },
+                attributes = { source = "wallpaper" },
+            })
+        end
+        function layout(ctx) return {} end
+    "##;
+    let mut workspace = Workspace::with_layout(&desktop(), source).unwrap();
+    workspace
+        .image_ids
+        .insert("wallpaper".to_owned(), Some(TextureId::from_raw(4)));
+    let scene = scene_of(&workspace, &desktop());
+    assert_eq!(
+        textures(&scene),
+        vec![(Rect::new(4.0, 12.0, 16.0, 16.0), 11)]
+    );
+}
+
+#[test]
+fn object_material_resolves_and_falls_back_to_the_default() {
+    use ouroboroswm_renderer::{DrawCommand, MaterialId};
+
+    let source = r##"
+        function ui()
+            wm.type("card", { attributes = {} })
+            wm.spawn("card", nil, {
+                name = "card",
+                rect = { x = 0, y = 0, width = 40, height = 20 },
+            })
+            wm.style("user", "card", { background = "#112233", material = "fancy" })
+        end
+        function layout(ctx) return {} end
+    "##;
+    let mut workspace = Workspace::with_layout(&desktop(), source).unwrap();
+    let basic = MaterialId::from_raw(0);
+    let background_material = |workspace: &Workspace| {
+        scene_of(workspace, &desktop())
+            .commands()
+            .iter()
+            .find_map(|command| match command {
+                DrawCommand::Quad { rect, material, .. }
+                    if *rect == Rect::new(0.0, 0.0, 40.0, 20.0) =>
+                {
+                    Some(*material)
+                }
+                _ => None,
+            })
+            .expect("card background quad")
+    };
+
+    assert_eq!(background_material(&workspace), basic);
+
+    workspace
+        .material_ids
+        .insert("fancy".to_owned(), Some(MaterialId::from_raw(3)));
+    assert_eq!(background_material(&workspace), MaterialId::from_raw(3));
+
+    workspace.material_ids.insert("fancy".to_owned(), None);
+    assert_eq!(background_material(&workspace), basic);
+}
+
+#[test]
+fn wallpaper_config_is_parsed_and_drawn_under_every_object() {
+    use crate::layer::DESKTOP_BACKGROUND_Z;
+    use ouroboroswm_renderer::TextureId;
+
+    let mut config = ouroboroswm_config::ReloadableConfig::new().unwrap();
+    config
+        .load(include_str!("../../../../assets/default.lua"))
+        .unwrap();
+    let plain = DesktopConfig::from_runtime(config.current()).unwrap();
+    assert_eq!(plain.wallpaper, None);
+
+    let source = format!(
+        "{}\nconfig.desktop.wallpaper = \"wallpaper\"",
+        include_str!("../../../../assets/default.lua")
+    );
+    let mut config = ouroboroswm_config::ReloadableConfig::new().unwrap();
+    config.load(&source).unwrap();
+    let mut desktop = DesktopConfig::from_runtime(config.current()).unwrap();
+    assert_eq!(desktop.wallpaper.as_deref(), Some("wallpaper"));
+
+    let wallpaper_source = r##"
+        function ui()
+            wm.image("wallpaper", "builtin:wallpaper")
+        end
+        function layout(ctx) return {} end
+    "##;
+    let mut workspace = Workspace::with_layout(&desktop, wallpaper_source).unwrap();
+    workspace
+        .image_ids
+        .insert("wallpaper".to_owned(), Some(TextureId::from_raw(2)));
+    let scene = scene_of(&workspace, &desktop);
+    assert_eq!(
+        textures(&scene),
+        vec![(
+            Rect::new(0.0, 0.0, desktop.width, desktop.height),
+            DESKTOP_BACKGROUND_Z + 1
+        )]
+    );
+    // The opaque desktop colour is still the first command.
+    assert!(matches!(
+        scene.commands()[0],
+        ouroboroswm_renderer::DrawCommand::Quad { z, .. } if z == DESKTOP_BACKGROUND_Z
+    ));
+
+    // An unknown wallpaper name must not draw anything nor fail the scene.
+    desktop.wallpaper = Some("missing".to_owned());
+    let source = r##"
+        function ui() end
+        function layout(ctx) return {} end
+    "##;
+    let workspace = Workspace::with_layout(&desktop, source).unwrap();
+    let scene = scene_of(&workspace, &desktop);
+    assert!(textures(&scene).is_empty());
+}
+
+#[test]
+fn ensure_images_upload_once_and_reupload_after_reset() {
+    use ouroboroswm_renderer::{DEFAULT_FORMAT, SceneRenderer, TextureId, VulkanContext};
+
+    if VulkanContext::new().is_err() {
+        eprintln!("skipping ensure_images test: no Vulkan device");
+        return;
+    }
+    let source = r##"
+        function ui()
+            wm.image("wallpaper", "builtin:wallpaper")
+        end
+        function layout(ctx) return {} end
+    "##;
+    let mut workspace = Workspace::with_layout(&desktop(), source).unwrap();
+    let context = VulkanContext::new().unwrap();
+    let mut renderer = SceneRenderer::new(&context, DEFAULT_FORMAT).unwrap();
+
+    workspace.ensure_images(&mut renderer).unwrap();
+    let first = workspace.image_texture("wallpaper");
+    assert!(first.is_some());
+    workspace.ensure_images(&mut renderer).unwrap();
+    assert_eq!(workspace.image_texture("wallpaper"), first);
+    assert_eq!(first, Some(TextureId::from_raw(1)));
+
+    workspace.reset_images();
+    assert_eq!(workspace.image_texture("wallpaper"), None);
+    workspace.ensure_images(&mut renderer).unwrap();
+    assert!(workspace.image_texture("wallpaper").is_some());
 }

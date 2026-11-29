@@ -351,6 +351,7 @@ impl Presenter {
             .map(|object| WindowDraw::new(*object, self.textures.get(object).copied()))
             .collect();
         protocol.state.workspace.ensure_materials(renderer)?;
+        protocol.state.workspace.ensure_images(renderer)?;
         protocol
             .state
             .workspace

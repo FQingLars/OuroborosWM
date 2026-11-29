@@ -130,7 +130,7 @@ pub fn run(
             if capture_deadline.is_some_and(|deadline| Instant::now() >= deadline)
                 && let Some(frame) = captured.take()
             {
-                let rendered = render_capture(desktop, &protocol.state.workspace, frame)?;
+                let rendered = render_capture(desktop, &mut protocol.state.workspace, frame)?;
                 std::fs::write(path, ppm_bytes(&rendered))?;
                 println!(
                     "wrote {} ({}x{})",

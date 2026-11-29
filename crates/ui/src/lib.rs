@@ -17,6 +17,8 @@ pub use behavior::{
     BehaviorNode, BehaviorOutcome, BehaviorOverride, BehaviorRuntime, CommandTable,
     DEFAULT_TIMER_INTERVAL_MS, EventKind, KeyMods, UiDrawCommand, UiMaterial, WindowAction,
 };
-pub use config::{AppliedUi, UiConfig, UiNode, UiStyleRule, UiVariable};
+pub use config::{
+    AppliedUi, UiConfig, UiImage, UiNode, UiStyleRule, UiVariable, builtin_image_bytes,
+};
 pub use error::UiError;
 pub use style::{StyleMeta, StyleRuntime};

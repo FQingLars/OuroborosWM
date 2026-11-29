@@ -1,6 +1,7 @@
 //! Shared demo/workspace setup and scene composition used by the binary and the
 //! headless compositor capture path.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
 use std::path::PathBuf;
@@ -20,13 +21,13 @@ use ouroboroswm_renderer::{
     Color, DEFAULT_FORMAT, DrawCommand, MaterialId, OffscreenTarget, RenderedFrame, Scene,
     SceneRenderer, TextureId, VulkanContext,
 };
-use ouroboroswm_shell::{PANEL_TYPE, Shell, WINDOW_TYPE};
+use ouroboroswm_shell::{BUTTON_TYPE, ICON_TYPE, PANEL_TYPE, Shell, WINDOW_TYPE};
 use ouroboroswm_style::{
     ComputedStyle, Layer, PropertyDefinition, Rule, Selector, StyleEngine, StyleSheet,
 };
 use ouroboroswm_ui::{
     BehaviorOutcome, BehaviorRuntime, EventKind, KeyMods, StyleMeta, StyleRuntime, UiConfig,
-    UiDrawCommand, WindowAction,
+    UiDrawCommand, UiImage, WindowAction,
 };
 
 use crate::settings::Overrides;
@@ -71,6 +72,8 @@ pub struct DesktopConfig {
     pub scale: f64,
     /// Optional per-connector scale overrides keyed by output name.
     pub output_scales: BTreeMap<String, f64>,
+    /// Optional `wm.image` name drawn below every object as the wallpaper.
+    pub wallpaper: Option<String>,
 }
 
 impl DesktopConfig {
@@ -94,6 +97,7 @@ impl DesktopConfig {
                 f64::from(scale)
             },
             output_scales: parse_output_scales(runtime)?,
+            wallpaper: optional_string(runtime, "config.desktop.wallpaper"),
         })
     }
 
@@ -146,6 +150,12 @@ pub struct Workspace {
     styles: StyleRuntime,
     behavior: BehaviorRuntime,
     material_ids: HashMap<String, Option<MaterialId>>,
+    /// RGBA8 images declared by `wm.image`, decoded at config load time.
+    images: Vec<UiImage>,
+    /// Uploaded textures keyed by image name; `None` means the upload failed.
+    image_ids: HashMap<String, Option<TextureId>>,
+    /// Assets already reported as missing, so a fallback logs once per name.
+    warned: RefCell<HashSet<String>>,
     layout: LayoutEngine,
     names: HashMap<ObjectId, String>,
     overrides: Overrides,
@@ -284,6 +294,7 @@ impl Workspace {
         let ui = UiConfig::load_with_assets(layout_source, asset_root)?;
         let mut names = HashMap::new();
         let mut behavior = BehaviorRuntime::empty();
+        let mut images = Vec::new();
         let styles = if ui.is_empty() {
             let panel = shell.spawn_panel(
                 &mut tree,
@@ -303,6 +314,7 @@ impl Workspace {
                 names.insert(id, name);
             }
             behavior = applied.behavior;
+            images = applied.images;
             applied.styles
         };
 
@@ -334,6 +346,9 @@ impl Workspace {
             styles,
             behavior,
             material_ids: HashMap::new(),
+            images,
+            image_ids: HashMap::new(),
+            warned: RefCell::new(HashSet::new()),
             layout,
             names,
             overrides,
@@ -439,6 +454,61 @@ impl Workspace {
             }
         }
         Ok(())
+    }
+
+    /// Uploads the PNG images declared by `wm.image` once per renderer.
+    ///
+    /// The renderer owns the textures; the workspace only keeps the name ->
+    /// [`TextureId`] mapping used by `background_image`, `icon`/`source` and
+    /// `config.desktop.wallpaper`. A failed upload is remembered as `None`, so
+    /// the object falls back without retrying every frame.
+    pub fn ensure_images(
+        &mut self,
+        renderer: &mut SceneRenderer<'_>,
+    ) -> Result<(), Box<dyn Error>> {
+        for image in &self.images {
+            if self.image_ids.contains_key(&image.name) {
+                continue;
+            }
+            let texture = renderer.textures_mut().upload(
+                image.width,
+                image.height,
+                ash::vk::Format::R8G8B8A8_UNORM,
+                &image.pixels,
+            );
+            match texture {
+                Ok(texture) => {
+                    self.image_ids.insert(image.name.clone(), Some(texture));
+                }
+                Err(error) => {
+                    eprintln!("cannot upload image '{}': {error}", image.name);
+                    self.image_ids.insert(image.name.clone(), None);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Drops image handles after the renderer was recreated.
+    ///
+    /// [`TextureId`]s are owned by one `SceneRenderer`, so the next
+    /// [`Workspace::ensure_images`] re-uploads every declared image. Client
+    /// frames are cleared separately by the presenter.
+    pub fn reset_images(&mut self) {
+        self.image_ids.clear();
+        self.warned.borrow_mut().clear();
+    }
+
+    /// GPU texture of a declared image, if it uploaded successfully.
+    #[must_use]
+    pub fn image_texture(&self, name: &str) -> Option<TextureId> {
+        self.image_ids.get(name).copied().flatten()
+    }
+
+    /// Whether an image name is declared by `wm.image`.
+    #[must_use]
+    pub fn has_image(&self, name: &str) -> bool {
+        self.images.iter().any(|image| image.name == name)
     }
 
     /// Whether a Lua object (or ancestor) owns pointer press/release/click.

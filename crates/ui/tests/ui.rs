@@ -661,6 +661,98 @@ fn materials_are_read_through_the_asset_whitelist() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[test]
+fn images_are_decoded_and_read_through_the_asset_whitelist() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("ouroboroswm-img-{}-{stamp}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let wallpaper = include_bytes!("../../../assets/wallpaper.png");
+    std::fs::write(dir.join("bg.png"), wallpaper).unwrap();
+    std::fs::write(dir.join("broken.png"), b"not a png").unwrap();
+
+    let source = r#"
+        function ui()
+            wm.image("bg", "bg.png")
+        end
+    "#;
+    let config = UiConfig::load_with_assets(source, Some(dir.clone())).unwrap();
+    assert_eq!(config.images().len(), 1);
+    let image = &config.images()[0];
+    assert_eq!(image.name, "bg");
+    assert_eq!((image.width, image.height), (256, 144));
+    assert_eq!(image.pixels.len(), 256 * 144 * 4);
+    assert!(
+        image
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| pixel[3] == 255)
+    );
+
+    assert!(
+        UiConfig::load_with_assets(
+            r#"function ui() wm.image("x", "../bg.png") end"#,
+            Some(dir.clone())
+        )
+        .is_err()
+    );
+    assert!(
+        UiConfig::load_with_assets(
+            r#"function ui() wm.image("x", "bg.png") wm.image("x", "bg.png") end"#,
+            Some(dir.clone())
+        )
+        .is_err()
+    );
+    assert!(
+        UiConfig::load_with_assets(
+            r#"function ui() wm.image("", "bg.png") end"#,
+            Some(dir.clone())
+        )
+        .is_err()
+    );
+    assert!(
+        UiConfig::load_with_assets(
+            r#"function ui() wm.image("x", "broken.png") end"#,
+            Some(dir.clone())
+        )
+        .is_err()
+    );
+    assert!(
+        UiConfig::load_with_assets(
+            r#"function ui() wm.image("x", "missing.png") end"#,
+            Some(dir)
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn builtin_images_are_embedded_and_addressable() {
+    assert!(ouroboroswm_ui::builtin_image_bytes("wallpaper").is_some());
+    assert!(ouroboroswm_ui::builtin_image_bytes("nope").is_none());
+
+    let config =
+        UiConfig::load(r#"function ui() wm.image("wallpaper", "builtin:wallpaper") end"#).unwrap();
+    assert!(!config.is_empty());
+    let image = &config.images()[0];
+    assert_eq!(image.name, "wallpaper");
+    assert!(image.width > 0 && image.height > 0);
+    assert_eq!(
+        image.pixels.len(),
+        image.width as usize * image.height as usize * 4
+    );
+
+    assert!(
+        UiConfig::load(r#"function ui() wm.image("x", "builtin:unknown") end"#).is_err(),
+        "unknown builtin image names must fail at load time"
+    );
+}
+
 fn frame_source(handler: &str) -> String {
     format!(
         r##"

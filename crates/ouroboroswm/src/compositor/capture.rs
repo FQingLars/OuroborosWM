@@ -2,7 +2,7 @@ use super::*;
 
 pub(super) fn render_capture(
     desktop: &DesktopConfig,
-    workspace: &Workspace,
+    workspace: &mut Workspace,
     frame: ShmFrame,
 ) -> Result<ouroboroswm_renderer::RenderedFrame, Box<dyn Error>> {
     let scale = desktop.scale.max(f64::EPSILON) as f32;
@@ -11,6 +11,8 @@ pub(super) fn render_capture(
     let context = VulkanContext::new()?;
     let target = OffscreenTarget::new(&context, width, height, DEFAULT_FORMAT)?;
     let mut renderer = SceneRenderer::new(&context, DEFAULT_FORMAT)?;
+    workspace.ensure_materials(&mut renderer)?;
+    workspace.ensure_images(&mut renderer)?;
     let texture =
         renderer
             .textures_mut()
