@@ -1,0 +1,28 @@
+[package]
+name = "ouroboroswm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+ash.workspace = true
+ouroboroswm-core.workspace = true
+ouroboroswm-inspect.workspace = true
+ouroboroswm-style.workspace = true
+ouroboroswm-config.workspace = true
+ouroboroswm-layout = { path = "../layout" }
+ouroboroswm-renderer.workspace = true
+ouroboroswm-shell.workspace = true
+ouroboroswm-ui.workspace = true
+ouroboroswm-backend-drm.workspace = true
+serde_json.workspace = true
+signal-hook = "0.3.18"
+smithay.workspace = true
+winit = "0.30.12"
+
+[dev-dependencies]
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client"] }
+
+[lints]
+workspace = true

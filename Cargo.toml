@@ -1,0 +1,32 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+ouroboroswm-core = { path = "crates/wm-core" }
+ouroboroswm-inspect = { path = "crates/inspect" }
+ouroboroswm-style = { path = "crates/style" }
+ouroboroswm-config = { path = "crates/config" }
+ouroboroswm-renderer = { path = "crates/renderer" }
+ouroboroswm-shell = { path = "crates/shell" }
+ouroboroswm-ui = { path = "crates/ui" }
+ouroboroswm-backend-drm = { path = "crates/backend-drm" }
+
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+mlua = { version = "0.12", features = ["lua54", "vendored"] }
+ash = { version = "0.38" }
+smithay = { git = "https://github.com/Smithay/smithay.git", default-features = false, features = ["wayland_frontend", "desktop", "backend_session_libseat", "xwayland"] }
+
+[workspace.lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = "warn"

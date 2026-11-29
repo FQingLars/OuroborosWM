@@ -1,0 +1,723 @@
+//! Lua script loading and declaration collection.
+
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use mlua::{Table, Value};
+use ouroboroswm_config::ConfigRuntime;
+use ouroboroswm_core::{ObjectId, ObjectTree, Rect};
+use ouroboroswm_inspect::{AttributeDef, AttributeKind, ObjectType};
+use ouroboroswm_shell::Shell;
+use ouroboroswm_style::{Layer, Selector};
+use serde_json::Value as JsonValue;
+
+use crate::behavior::{
+    BehaviorMap, BehaviorNode, BehaviorOverride, UiMaterial, UiMaterialSpec, has_functions,
+    parse_behavior,
+};
+use crate::{BehaviorRuntime, StyleMeta, StyleRuntime, UiError};
+
+/// One object declared by `wm.spawn`.
+#[derive(Clone, Debug)]
+pub struct UiNode {
+    pub key: u64,
+    pub parent: Option<u64>,
+    pub type_name: String,
+    pub name: Option<String>,
+    pub rect: Rect,
+    pub z: i32,
+    pub visible: bool,
+    pub attributes: BTreeMap<String, JsonValue>,
+    pub classes: Vec<String>,
+    pub states: Vec<String>,
+}
+
+/// One rule declared by `wm.style`.
+#[derive(Clone, Debug)]
+pub struct UiStyleRule {
+    pub layer: Layer,
+    pub selector: Selector,
+    pub declarations: Vec<(String, JsonValue)>,
+}
+
+/// One variable declared by `wm.variable`.
+#[derive(Clone, Debug)]
+pub struct UiVariable {
+    pub layer: Option<Layer>,
+    pub name: String,
+    pub value: JsonValue,
+}
+
+/// Declarations collected from a configuration source.
+#[derive(Debug)]
+pub struct UiConfig {
+    runtime: ConfigRuntime,
+    types: Vec<ObjectType>,
+    pub nodes: Vec<UiNode>,
+    rules: Vec<UiStyleRule>,
+    variables: Vec<UiVariable>,
+    type_behaviors: BehaviorMap,
+    behaviors: BehaviorMap,
+    node_behaviors: HashMap<u64, BehaviorOverride>,
+    global: BehaviorOverride,
+    materials: Vec<UiMaterial>,
+}
+
+/// One declaration emitted by the Lua configuration.
+///
+/// The public `wm.*` functions are sugar over this single internal event
+/// stream, so the engine validates and applies every declaration through the
+/// same dispatcher.
+enum UiEvent {
+    Type {
+        name: String,
+        attributes: Vec<AttributeDef>,
+        behavior: BehaviorOverride,
+    },
+    Spawn {
+        node: UiNode,
+        behavior: BehaviorOverride,
+    },
+    Style(UiStyleRule),
+    Variable(UiVariable),
+    Material(UiMaterialSpec),
+    Behavior {
+        type_name: String,
+        behavior: BehaviorOverride,
+    },
+    Global(BehaviorOverride),
+}
+
+/// Result of applying a [`UiConfig`] to a tree.
+#[derive(Debug)]
+pub struct AppliedUi {
+    /// Created objects in declaration order.
+    pub nodes: Vec<ObjectId>,
+    /// Objects that declared a `name`, keyed by it.
+    pub by_name: HashMap<String, ObjectId>,
+    /// Cascade and computed style state for the created objects.
+    pub styles: StyleRuntime,
+    /// Lua handlers, draw functions and materials.
+    pub behavior: BehaviorRuntime,
+}
+
+#[derive(Default)]
+struct UiBuilder {
+    types: Vec<ObjectType>,
+    type_names: HashSet<String>,
+    nodes: Vec<UiNode>,
+    names: HashSet<String>,
+    rules: Vec<UiStyleRule>,
+    variables: Vec<UiVariable>,
+    type_behaviors: BehaviorMap,
+    behaviors: BehaviorMap,
+    node_behaviors: HashMap<u64, BehaviorOverride>,
+    global: BehaviorOverride,
+    materials: Vec<UiMaterialSpec>,
+    material_names: HashSet<String>,
+}
+
+impl UiBuilder {
+    /// Single mutation point for every Lua declaration.
+    fn apply(&mut self, event: UiEvent) -> mlua::Result<()> {
+        match event {
+            UiEvent::Type {
+                name,
+                attributes,
+                behavior,
+            } => {
+                if name.trim().is_empty() {
+                    return Err(lua_error("type name must not be empty"));
+                }
+                if !self.type_names.insert(name.clone()) {
+                    return Err(lua_error(format!("type `{name}` is declared twice")));
+                }
+                let mut seen = HashSet::new();
+                for definition in &attributes {
+                    if !seen.insert(definition.name.clone()) {
+                        return Err(lua_error(format!(
+                            "type `{name}` declares attribute `{}` twice",
+                            definition.name
+                        )));
+                    }
+                }
+                self.types.push(ObjectType::new(name.clone(), attributes));
+                if has_functions(&behavior) {
+                    self.type_behaviors.insert(name, behavior);
+                }
+            }
+            UiEvent::Spawn { node, behavior } => {
+                if let Some(parent) = node.parent
+                    && (parent == 0 || parent as usize > self.nodes.len())
+                {
+                    return Err(lua_error(format!(
+                        "parent key {parent} does not refer to an earlier object"
+                    )));
+                }
+                if let Some(name) = &node.name
+                    && !self.names.insert(name.clone())
+                {
+                    return Err(lua_error(format!("object name `{name}` is declared twice")));
+                }
+                if has_functions(&behavior) {
+                    self.node_behaviors.insert(node.key, behavior);
+                }
+                self.nodes.push(node);
+            }
+            UiEvent::Style(rule) => self.rules.push(rule),
+            UiEvent::Variable(variable) => self.variables.push(variable),
+            UiEvent::Material(spec) => {
+                if spec.name.trim().is_empty() {
+                    return Err(lua_error("material name must not be empty"));
+                }
+                if !self.material_names.insert(spec.name.clone()) {
+                    return Err(lua_error(format!(
+                        "material `{}` is declared twice",
+                        spec.name
+                    )));
+                }
+                self.materials.push(spec);
+            }
+            UiEvent::Behavior {
+                type_name,
+                behavior,
+            } => {
+                if !has_functions(&behavior) {
+                    return Err(lua_error(format!(
+                        "behavior `{type_name}` declares no draw or event handlers"
+                    )));
+                }
+                self.behaviors.insert(type_name, behavior);
+            }
+            UiEvent::Global(behavior) => {
+                if !has_functions(&behavior) {
+                    return Err(lua_error(
+                        "global behavior declares no draw or event handlers",
+                    ));
+                }
+                merge_behavior(&mut self.global, behavior);
+            }
+        }
+        Ok(())
+    }
+}
+
+impl UiConfig {
+    /// Executes `source`, installs the `wm` UI API and calls global `ui()`.
+    ///
+    /// `ui()` is optional. Declarations made at file scope are not supported:
+    /// the same source is executed again by the layout engine, which never
+    /// calls `ui()`.
+    pub fn load(source: &str) -> Result<Self, UiError> {
+        Self::load_with_assets(source, None)
+    }
+
+    /// Like [`UiConfig::load`], but enables `wm.material` to read `.spv`
+    /// files below `asset_root`.
+    pub fn load_with_assets(source: &str, asset_root: Option<PathBuf>) -> Result<Self, UiError> {
+        let runtime = match asset_root {
+            Some(root) => ConfigRuntime::with_asset_root(root)?,
+            None => ConfigRuntime::new()?,
+        };
+        let state = Rc::new(RefCell::new(UiBuilder::default()));
+        install(&runtime, Rc::clone(&state))?;
+        runtime.exec(source)?;
+
+        let ui: Value = runtime.lua().globals().get("ui")?;
+        match ui {
+            Value::Nil => {}
+            Value::Function(_) => {
+                runtime.call("ui", ())?;
+            }
+            _ => return Err(UiError::Invalid("ui must be a function".into())),
+        }
+
+        let builder = std::mem::take(&mut *state.borrow_mut());
+        let mut materials = Vec::with_capacity(builder.materials.len());
+        for spec in &builder.materials {
+            materials.push(UiMaterial {
+                name: spec.name.clone(),
+                vertex_spv: runtime.read_asset_bytes(&spec.vertex_path)?,
+                fragment_spv: runtime.read_asset_bytes(&spec.fragment_path)?,
+                vertex_entry: spec.vertex_entry.clone(),
+                fragment_entry: spec.fragment_entry.clone(),
+            });
+        }
+
+        Ok(Self {
+            runtime,
+            types: builder.types,
+            nodes: builder.nodes,
+            rules: builder.rules,
+            variables: builder.variables,
+            type_behaviors: builder.type_behaviors,
+            behaviors: builder.behaviors,
+            node_behaviors: builder.node_behaviors,
+            global: builder.global,
+            materials,
+        })
+    }
+
+    /// SPIR-V materials declared by `wm.material`, with bytes already read
+    /// through the sandboxed asset whitelist.
+    #[must_use]
+    pub fn materials(&self) -> &[UiMaterial] {
+        &self.materials
+    }
+
+    /// Whether the source declared no types, objects, rules, variables,
+    /// materials or behavior functions.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.types.is_empty()
+            && self.nodes.is_empty()
+            && self.rules.is_empty()
+            && self.variables.is_empty()
+            && self.type_behaviors.is_empty()
+            && self.behaviors.is_empty()
+            && self.node_behaviors.is_empty()
+            && self.global.handlers.is_empty()
+            && self.global.draw.is_none()
+            && self.materials.is_empty()
+    }
+
+    /// Registers custom types, creates objects and computes their styles.
+    ///
+    /// All type names and attribute values are validated before the tree is
+    /// mutated, so a malformed declaration fails without a half-built UI.
+    pub fn apply(
+        self,
+        tree: &mut ObjectTree,
+        shell: &mut Shell,
+        root: ObjectId,
+    ) -> Result<AppliedUi, UiError> {
+        let Self {
+            runtime,
+            types,
+            nodes,
+            rules,
+            variables,
+            mut type_behaviors,
+            behaviors,
+            mut node_behaviors,
+            global,
+            materials,
+        } = self;
+
+        for ty in types {
+            shell.inspector_mut().register_type(ty)?;
+        }
+
+        // `wm.behavior` attaches handlers/draw to an existing type, including
+        // built-in shell types such as `window` and `popup`.
+        for (type_name, behavior) in behaviors {
+            shell.inspector().registry().id_by_name(&type_name)?;
+            match type_behaviors.get_mut(&type_name) {
+                Some(existing) => merge_behavior(existing, behavior),
+                None => {
+                    type_behaviors.insert(type_name, behavior);
+                }
+            }
+        }
+
+        {
+            let registry = shell.inspector().registry();
+            for node in &nodes {
+                let schema = registry.schema_by_name(&node.type_name)?;
+                for (name, value) in &node.attributes {
+                    let definition = schema
+                        .iter()
+                        .find(|definition| definition.name == *name)
+                        .ok_or_else(|| {
+                            UiError::Invalid(format!(
+                                "type `{}` has no attribute `{name}`",
+                                node.type_name
+                            ))
+                        })?;
+                    definition.validate(value)?;
+                }
+            }
+        }
+
+        let mut ids = Vec::with_capacity(nodes.len());
+        let mut by_name = HashMap::new();
+        let mut meta = HashMap::new();
+        let mut behavior_nodes = HashMap::new();
+
+        for node in &nodes {
+            let type_id = shell.inspector().registry().id_by_name(&node.type_name)?;
+            let parent = node
+                .parent
+                .map_or(Some(root), |key| Some(ids[(key - 1) as usize]));
+            let id = shell.spawn(tree, type_id, parent, node.rect)?;
+            {
+                let inspector = shell.inspector_mut();
+                for (name, value) in &node.attributes {
+                    inspector.set(id, name, value.clone())?;
+                }
+            }
+            tree.set_z(id, node.z)?;
+            tree.set_visible(id, node.visible)?;
+
+            ids.push(id);
+            if let Some(name) = &node.name {
+                by_name.insert(name.clone(), id);
+            }
+            meta.insert(
+                id,
+                StyleMeta {
+                    classes: node.classes.clone(),
+                    states: node.states.clone(),
+                },
+            );
+            behavior_nodes.insert(
+                id,
+                BehaviorNode {
+                    type_name: node.type_name.clone(),
+                    overrides: node_behaviors.remove(&node.key).unwrap_or_default(),
+                },
+            );
+        }
+
+        let mut styles = StyleRuntime::new(shell.inspector().registry(), &rules, &variables, meta)?;
+        styles.compute(tree, shell.inspector_mut())?;
+
+        Ok(AppliedUi {
+            nodes: ids,
+            by_name,
+            styles,
+            behavior: BehaviorRuntime::new(
+                runtime,
+                type_behaviors,
+                behavior_nodes,
+                global,
+                materials,
+            ),
+        })
+    }
+}
+
+fn install(runtime: &ConfigRuntime, state: Rc<RefCell<UiBuilder>>) -> Result<(), UiError> {
+    let lua = runtime.lua();
+    let wm: Table = lua.globals().get("wm")?;
+
+    let type_state = Rc::clone(&state);
+    wm.set(
+        "type",
+        lua.create_function(move |lua, (name, spec): (String, Table)| {
+            let mut builder = type_state.borrow_mut();
+            define_type(lua, &mut builder, name, spec)
+        })?,
+    )?;
+
+    let spawn_state = Rc::clone(&state);
+    wm.set(
+        "spawn",
+        lua.create_function(
+            move |lua, (type_name, parent, props): (String, Option<u64>, Option<Table>)| {
+                let mut builder = spawn_state.borrow_mut();
+                spawn_node(lua, &mut builder, type_name, parent, props)
+            },
+        )?,
+    )?;
+
+    let style_state = Rc::clone(&state);
+    wm.set(
+        "style",
+        lua.create_function(
+            move |_, (layer, selector, declarations): (String, String, Table)| {
+                let mut builder = style_state.borrow_mut();
+                add_style(&mut builder, &layer, &selector, &declarations)
+            },
+        )?,
+    )?;
+
+    let variable_state = Rc::clone(&state);
+    wm.set(
+        "variable",
+        lua.create_function(
+            move |_, (layer, name, value): (Option<String>, String, Value)| {
+                let mut builder = variable_state.borrow_mut();
+                let layer = layer.as_deref().map(parse_layer).transpose()?;
+                let value = ConfigRuntime::value_to_json(value)
+                    .map_err(|error| lua_error(error.to_string()))?;
+                builder.apply(UiEvent::Variable(UiVariable { layer, name, value }))
+            },
+        )?,
+    )?;
+
+    let behavior_state = Rc::clone(&state);
+    wm.set(
+        "behavior",
+        lua.create_function(move |lua, (type_name, spec): (String, Table)| {
+            let mut builder = behavior_state.borrow_mut();
+            if type_name.trim().is_empty() {
+                return Err(lua_error("behavior type name must not be empty"));
+            }
+            let behavior = parse_behavior(lua, &spec)?;
+            builder.apply(UiEvent::Behavior {
+                type_name,
+                behavior,
+            })
+        })?,
+    )?;
+
+    let global_state = Rc::clone(&state);
+    wm.set(
+        "global",
+        lua.create_function(move |lua, spec: Table| {
+            let mut builder = global_state.borrow_mut();
+            let behavior = parse_behavior(lua, &spec)?;
+            builder.apply(UiEvent::Global(behavior))
+        })?,
+    )?;
+
+    let material_state = Rc::clone(&state);
+    wm.set(
+        "material",
+        lua.create_function(move |_, (name, spec): (String, Table)| {
+            let mut builder = material_state.borrow_mut();
+            if name.trim().is_empty() {
+                return Err(lua_error("material name must not be empty"));
+            }
+
+            let vertex_path: String = spec.get("vertex")?;
+            let fragment_path: String = spec.get("fragment")?;
+            if vertex_path.trim().is_empty() || fragment_path.trim().is_empty() {
+                return Err(lua_error("material paths must not be empty"));
+            }
+            let vertex_entry = spec
+                .get::<Option<String>>("vertex_entry")?
+                .unwrap_or_else(|| "main".to_owned());
+            let fragment_entry = spec
+                .get::<Option<String>>("fragment_entry")?
+                .unwrap_or_else(|| "main".to_owned());
+
+            builder.apply(UiEvent::Material(UiMaterialSpec {
+                name,
+                vertex_path,
+                fragment_path,
+                vertex_entry,
+                fragment_entry,
+            }))
+        })?,
+    )?;
+
+    Ok(())
+}
+
+fn define_type(
+    lua: &mlua::Lua,
+    builder: &mut UiBuilder,
+    name: String,
+    spec: Table,
+) -> mlua::Result<()> {
+    let mut attributes = Vec::new();
+    if let Some(table) = spec.get::<Option<Table>>("attributes")? {
+        for item in table.sequence_values::<Table>() {
+            attributes.push(parse_attribute(&item?)?);
+        }
+    }
+
+    let behavior = parse_behavior(lua, &spec)?;
+    builder.apply(UiEvent::Type {
+        name,
+        attributes,
+        behavior,
+    })
+}
+
+fn parse_attribute(item: &Table) -> mlua::Result<AttributeDef> {
+    let name: String = item.get("name")?;
+    if name.trim().is_empty() {
+        return Err(lua_error("attribute name must not be empty"));
+    }
+    let kind_name: String = item.get("kind")?;
+    let kind = match kind_name.as_str() {
+        "bool" => AttributeKind::Bool,
+        "int" => AttributeKind::Int,
+        "float" => AttributeKind::Float,
+        "string" => AttributeKind::String,
+        "color" => AttributeKind::Color,
+        "list" => AttributeKind::List,
+        "map" => AttributeKind::Map,
+        "asset" => AttributeKind::Asset,
+        "enum" => {
+            let values: Option<Table> = item.get("values")?;
+            let values = values.ok_or_else(|| lua_error("enum attribute requires `values`"))?;
+            let values = values
+                .sequence_values::<String>()
+                .collect::<mlua::Result<Vec<_>>>()?;
+            if values.is_empty() {
+                return Err(lua_error("enum attribute requires at least one value"));
+            }
+            AttributeKind::Enum(values)
+        }
+        other => return Err(lua_error(format!("unknown attribute kind `{other}`"))),
+    };
+
+    let default = match item.get::<Option<Value>>("default")? {
+        Some(value) => {
+            ConfigRuntime::value_to_json(value).map_err(|error| lua_error(error.to_string()))?
+        }
+        None => default_for(&kind),
+    };
+
+    let mut definition = AttributeDef::new(name, kind, default);
+    if item.get::<Option<bool>>("read_only")?.unwrap_or(false) {
+        definition = definition.read_only();
+    }
+    if item.get::<Option<bool>>("inheritable")?.unwrap_or(false) {
+        definition = definition.inheritable();
+    }
+    if let Some(description) = item.get::<Option<String>>("description")? {
+        definition = definition.description(description);
+    }
+    definition
+        .validate(&definition.default)
+        .map_err(|error| lua_error(error.to_string()))?;
+    Ok(definition)
+}
+
+fn default_for(kind: &AttributeKind) -> JsonValue {
+    match kind {
+        AttributeKind::Bool => JsonValue::Bool(false),
+        AttributeKind::Int => JsonValue::from(0),
+        AttributeKind::Float => JsonValue::from(0.0),
+        AttributeKind::String | AttributeKind::Asset => JsonValue::from(""),
+        AttributeKind::Color => JsonValue::from("#000000"),
+        AttributeKind::Enum(values) => JsonValue::from(values.first().cloned().unwrap_or_default()),
+        AttributeKind::List => JsonValue::Array(Vec::new()),
+        AttributeKind::Map => JsonValue::Object(serde_json::Map::new()),
+    }
+}
+
+fn spawn_node(
+    lua: &mlua::Lua,
+    builder: &mut UiBuilder,
+    type_name: String,
+    parent: Option<u64>,
+    props: Option<Table>,
+) -> mlua::Result<u64> {
+    let props = match props {
+        Some(props) => props,
+        None => lua.create_table()?,
+    };
+    let rect_table = props.get::<Option<Table>>("rect")?;
+    let source = rect_table.as_ref().unwrap_or(&props);
+
+    let x = number(source, "x")?.unwrap_or(0.0);
+    let y = number(source, "y")?.unwrap_or(0.0);
+    let width = number(source, "width")?.unwrap_or(0.0);
+    let height = number(source, "height")?.unwrap_or(0.0);
+    let values = [x, y, width, height];
+    if values.iter().any(|value| !value.is_finite()) {
+        return Err(lua_error("rect values must be finite"));
+    }
+
+    let name = props.get::<Option<String>>("name")?;
+
+    let mut attributes = BTreeMap::new();
+    if let Some(table) = props.get::<Option<Table>>("attributes")? {
+        for pair in table.pairs::<Value, Value>() {
+            let (key, value) = pair?;
+            let Value::String(key) = key else {
+                return Err(lua_error("attribute names must be strings"));
+            };
+            let key = key.to_str()?.as_ref().to_owned();
+            let value = ConfigRuntime::value_to_json(value)
+                .map_err(|error| lua_error(error.to_string()))?;
+            attributes.insert(key, value);
+        }
+    }
+
+    let z = match props.get::<Option<i64>>("z")? {
+        Some(z) => {
+            i32::try_from(z).map_err(|_| lua_error(format!("z value {z} does not fit in i32")))?
+        }
+        None => 0,
+    };
+    let visible = props.get::<Option<bool>>("visible")?.unwrap_or(true);
+
+    let key = builder.nodes.len() as u64 + 1;
+    let behavior = parse_behavior(lua, &props)?;
+    let node = UiNode {
+        key,
+        parent,
+        type_name,
+        name,
+        rect: Rect::new(x as f32, y as f32, width as f32, height as f32),
+        z,
+        visible,
+        attributes,
+        classes: strings(&props, "classes")?,
+        states: strings(&props, "states")?,
+    };
+    builder.apply(UiEvent::Spawn { node, behavior })?;
+    Ok(key)
+}
+
+fn add_style(
+    builder: &mut UiBuilder,
+    layer: &str,
+    selector: &str,
+    declarations: &Table,
+) -> mlua::Result<()> {
+    let layer = parse_layer(layer)?;
+    let selector = Selector::parse(selector)
+        .map_err(|error| lua_error(format!("invalid selector: {error}")))?;
+
+    let mut values = Vec::new();
+    for pair in declarations.pairs::<String, Value>() {
+        let (property, value) = pair?;
+        if property.trim().is_empty() {
+            return Err(lua_error("style property must not be empty"));
+        }
+        let value =
+            ConfigRuntime::value_to_json(value).map_err(|error| lua_error(error.to_string()))?;
+        values.push((property, value));
+    }
+
+    builder.apply(UiEvent::Style(UiStyleRule {
+        layer,
+        selector,
+        declarations: values,
+    }))
+}
+
+fn parse_layer(layer: &str) -> mlua::Result<Layer> {
+    match layer {
+        "default" => Ok(Layer::Default),
+        "theme" => Ok(Layer::Theme),
+        "user" => Ok(Layer::User),
+        other => Err(lua_error(format!(
+            "unknown style layer `{other}`; expected default, theme or user"
+        ))),
+    }
+}
+
+fn number(table: &Table, name: &str) -> mlua::Result<Option<f64>> {
+    table.get::<Option<f64>>(name)
+}
+
+fn strings(table: &Table, name: &str) -> mlua::Result<Vec<String>> {
+    let Some(values) = table.get::<Option<Table>>(name)? else {
+        return Ok(Vec::new());
+    };
+    values.sequence_values::<String>().collect()
+}
+
+fn merge_behavior(base: &mut BehaviorOverride, overlay: BehaviorOverride) {
+    if overlay.draw.is_some() {
+        base.draw = overlay.draw;
+    }
+    for (kind, key) in overlay.handlers {
+        base.handlers.insert(kind, key);
+    }
+}
+
+fn lua_error(message: impl Into<String>) -> mlua::Error {
+    mlua::Error::RuntimeError(message.into())
+}

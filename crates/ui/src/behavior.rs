@@ -1,0 +1,1021 @@
+//! Lua behavior: event handlers, custom draw commands and SPIR-V materials.
+//!
+//! Handlers and `draw` functions are declared on a type and optionally
+//! overridden per object. Events bubble from the target object toward the root
+//! until a handler consumes them; errors are isolated and never abort the
+//! compositor.
+
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+
+use mlua::{Function, RegistryKey, Table, Value};
+use ouroboroswm_config::{ConfigError, ConfigRuntime};
+use ouroboroswm_core::{ObjectId, ObjectTree, Point, Rect};
+use ouroboroswm_inspect::{AttributeKind, Inspector};
+use serde_json::Value as JsonValue;
+
+use crate::StyleRuntime;
+
+/// Pointer and keyboard events dispatched to Lua handlers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum EventKind {
+    Click,
+    PointerDown,
+    PointerUp,
+    PointerMove,
+    KeyDown,
+    KeyUp,
+    WindowOpen,
+    WindowRestore,
+    WindowCloseRequest,
+    Focus,
+}
+
+impl EventKind {
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Click => "click",
+            Self::PointerDown => "pointer_down",
+            Self::PointerUp => "pointer_up",
+            Self::PointerMove => "pointer_move",
+            Self::KeyDown => "key_down",
+            Self::KeyUp => "key_up",
+            Self::WindowOpen => "window_open",
+            Self::WindowRestore => "window_restore",
+            Self::WindowCloseRequest => "window_close_request",
+            Self::Focus => "focus",
+        }
+    }
+
+    #[must_use]
+    pub const fn declaration_key(self) -> &'static str {
+        match self {
+            Self::Click => "on_click",
+            Self::PointerDown => "on_pointer_down",
+            Self::PointerUp => "on_pointer_up",
+            Self::PointerMove => "on_pointer_move",
+            Self::KeyDown => "on_key_down",
+            Self::KeyUp => "on_key_up",
+            Self::WindowOpen => "on_window_open",
+            Self::WindowRestore => "on_window_restore",
+            Self::WindowCloseRequest => "on_window_close_request",
+            Self::Focus => "on_focus",
+        }
+    }
+}
+
+/// Keyboard modifiers visible to Lua key handlers.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KeyMods {
+    pub alt: bool,
+    pub shift: bool,
+}
+
+/// A material declared by `wm.material`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UiMaterial {
+    pub name: String,
+    pub vertex_spv: Vec<u8>,
+    pub fragment_spv: Vec<u8>,
+    pub vertex_entry: String,
+    pub fragment_entry: String,
+}
+
+/// Paths collected from `wm.material` before assets are resolved.
+#[derive(Clone, Debug)]
+pub(crate) struct UiMaterialSpec {
+    pub name: String,
+    pub vertex_path: String,
+    pub fragment_path: String,
+    pub vertex_entry: String,
+    pub fragment_entry: String,
+}
+
+/// One custom draw command returned by a Lua `draw` function.
+///
+/// Coordinates are relative to the object's top-left corner.
+#[derive(Clone, Debug, PartialEq)]
+pub enum UiDrawCommand {
+    Rect {
+        rect: Rect,
+        color: String,
+        material: Option<String>,
+        z: i32,
+    },
+    Text {
+        origin: Point,
+        text: String,
+        size: f32,
+        color: String,
+        material: Option<String>,
+        z: i32,
+    },
+    /// The object's own client surface (window/popup texture).
+    Surface { rect: Rect, tint: String, z: i32 },
+}
+
+/// Functions attached to a type or overridden by one object.
+#[derive(Default)]
+pub struct BehaviorOverride {
+    pub draw: Option<RegistryKey>,
+    pub handlers: BTreeMap<EventKind, RegistryKey>,
+}
+
+impl fmt::Debug for BehaviorOverride {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BehaviorOverride")
+            .field("has_draw", &self.draw.is_some())
+            .field("handlers", &self.handlers.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
+/// One declarative window-management action returned by a Lua handler.
+///
+/// A handler can return several of these in `windows = { ... }`, which lets
+/// workspace switching, minimize/restore and maximize operate on more than the
+/// event target. The engine only applies the requested state; policy stays in
+/// Lua.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WindowAction {
+    pub id: ObjectId,
+    pub visible: Option<bool>,
+    pub rect: Option<Rect>,
+    /// Attribute edits that persist this action (workspace, minimized, ...).
+    pub set: BTreeMap<String, JsonValue>,
+    pub focus: bool,
+    pub raise: bool,
+    pub close: bool,
+}
+
+/// Result of dispatching one event.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BehaviorOutcome {
+    pub consumed: bool,
+    /// Attribute edits requested by `set = { ... }` in a handler result.
+    pub mutations: Mutations,
+    /// Non-fatal handler errors, already logged by the runtime caller.
+    pub errors: Vec<String>,
+    /// Requested window policy actions.
+    pub focus: bool,
+    pub raise: bool,
+    pub close: bool,
+    /// Keep receiving pointer move/up/click for this object until release.
+    pub capture: bool,
+    pub rect: Option<Rect>,
+    /// Multiple window actions for workspace/minimize/focus-stack policy.
+    pub windows: Vec<WindowAction>,
+}
+
+/// Per-object behavior metadata.
+#[derive(Debug, Default)]
+pub struct BehaviorNode {
+    pub type_name: String,
+    pub overrides: BehaviorOverride,
+}
+
+/// Owns the Lua runtime after `ui()` and resolves behavior per object.
+pub struct BehaviorRuntime {
+    runtime: Option<ConfigRuntime>,
+    type_defs: HashMap<String, BehaviorOverride>,
+    nodes: HashMap<ObjectId, BehaviorNode>,
+    global: BehaviorOverride,
+    materials: Vec<UiMaterial>,
+}
+
+impl fmt::Debug for BehaviorRuntime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("BehaviorRuntime")
+            .field("types", &self.type_defs.keys().collect::<Vec<_>>())
+            .field("nodes", &self.nodes.len())
+            .field(
+                "global_handlers",
+                &self.global.handlers.keys().collect::<Vec<_>>(),
+            )
+            .field(
+                "materials",
+                &self.materials.iter().map(|m| &m.name).collect::<Vec<_>>(),
+            )
+            .finish()
+    }
+}
+
+impl BehaviorRuntime {
+    /// Runtime used when a configuration declares no `ui()`.
+    #[must_use]
+    pub fn empty() -> Self {
+        Self {
+            runtime: None,
+            type_defs: HashMap::new(),
+            nodes: HashMap::new(),
+            global: BehaviorOverride::default(),
+            materials: Vec::new(),
+        }
+    }
+
+    pub(crate) fn new(
+        runtime: ConfigRuntime,
+        type_defs: HashMap<String, BehaviorOverride>,
+        nodes: HashMap<ObjectId, BehaviorNode>,
+        global: BehaviorOverride,
+        materials: Vec<UiMaterial>,
+    ) -> Self {
+        Self {
+            runtime: Some(runtime),
+            type_defs,
+            nodes,
+            global,
+            materials,
+        }
+    }
+
+    #[must_use]
+    pub fn materials(&self) -> &[UiMaterial] {
+        &self.materials
+    }
+
+    #[must_use]
+    pub fn has_behavior(&self, id: ObjectId) -> bool {
+        self.nodes.contains_key(&id)
+    }
+
+    /// Whether the object or one of its ancestors handles a pointer gesture.
+    ///
+    /// Such an object owns the whole press/release/click sequence even when it
+    /// only declares `on_click`: otherwise the press would leak to the client
+    /// underneath and the click could never fire.
+    #[must_use]
+    pub fn wants_pointer(&self, tree: &ObjectTree, id: ObjectId) -> bool {
+        let mut current = Some(id);
+        while let Some(id) = current {
+            if let Some(node) = self.nodes.get(&id) {
+                // Client windows forward presses to the surface unless a
+                // handler explicitly consumes them. Focus/raise policy may be
+                // declared on `window`, but it must not steal the gesture.
+                if node.type_name == "window" {
+                    current = tree.parent(id).ok().flatten();
+                    continue;
+                }
+                let handles = |kind| {
+                    node.overrides.handlers.contains_key(&kind)
+                        || self
+                            .type_defs
+                            .get(&node.type_name)
+                            .is_some_and(|definition| definition.handlers.contains_key(&kind))
+                };
+                if handles(EventKind::PointerDown)
+                    || handles(EventKind::PointerUp)
+                    || handles(EventKind::Click)
+                {
+                    return true;
+                }
+            }
+            current = tree.parent(id).ok().flatten();
+        }
+        false
+    }
+
+    /// Dispatches an event to the target object and its ancestors.
+    ///
+    /// The first handler that returns `true` (or `{ consume = true }`) stops
+    /// bubbling. Handler errors are collected in the outcome and do not stop
+    /// the chain.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch(
+        &self,
+        tree: &ObjectTree,
+        inspector: &Inspector,
+        styles: Option<&StyleRuntime>,
+        names: &HashMap<ObjectId, String>,
+        kind: EventKind,
+        target: ObjectId,
+        x: f64,
+        y: f64,
+        button: Option<u32>,
+        key: Option<u32>,
+    ) -> BehaviorOutcome {
+        self.dispatch_with_mods(
+            tree,
+            inspector,
+            styles,
+            names,
+            kind,
+            target,
+            x,
+            y,
+            button,
+            key,
+            KeyMods::default(),
+        )
+    }
+
+    /// Like [`BehaviorRuntime::dispatch`], but exposes keyboard modifiers to
+    /// Lua key handlers.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_with_mods(
+        &self,
+        tree: &ObjectTree,
+        inspector: &Inspector,
+        styles: Option<&StyleRuntime>,
+        names: &HashMap<ObjectId, String>,
+        kind: EventKind,
+        target: ObjectId,
+        x: f64,
+        y: f64,
+        button: Option<u32>,
+        key: Option<u32>,
+        mods: KeyMods,
+    ) -> BehaviorOutcome {
+        let mut outcome = BehaviorOutcome::default();
+        let Some(runtime) = &self.runtime else {
+            return outcome;
+        };
+
+        let mut current = Some(target);
+        while let Some(id) = current {
+            let function = self.handler_for(inspector, id, kind);
+            let Some(function) = function else {
+                current = tree.parent(id).ok().flatten();
+                continue;
+            };
+
+            let self_table = match self.self_table(runtime, tree, inspector, styles, names, id) {
+                Ok(table) => table,
+                Err(error) => {
+                    outcome.errors.push(error.to_string());
+                    return outcome;
+                }
+            };
+            let event = match self.event_table(
+                runtime, tree, inspector, names, kind, target, id, x, y, button, key, mods,
+            ) {
+                Ok(table) => table,
+                Err(error) => {
+                    outcome.errors.push(error.to_string());
+                    return outcome;
+                }
+            };
+
+            let value = match runtime.invoke(&function, (self_table, event)) {
+                Ok(value) => value,
+                Err(error) => {
+                    outcome.errors.push(error.to_string());
+                    current = tree.parent(id).ok().flatten();
+                    continue;
+                }
+            };
+
+            match parse_handler_result(id, value) {
+                Ok(result) => {
+                    outcome.mutations.extend(result.mutations);
+                    outcome.focus |= result.focus;
+                    outcome.raise |= result.raise;
+                    outcome.close |= result.close;
+                    outcome.capture |= result.capture;
+                    outcome.windows.extend(result.windows);
+                    if let Some(rect) = result.rect {
+                        outcome.rect = Some(rect);
+                    }
+                    if result.consumed {
+                        outcome.consumed = true;
+                        break;
+                    }
+                }
+                Err(error) => outcome.errors.push(error.to_string()),
+            }
+
+            current = tree.parent(id).ok().flatten();
+        }
+
+        outcome
+    }
+
+    /// Dispatches an event to the global `wm.global` handler.
+    ///
+    /// Global handlers are independent of the object under the pointer, so
+    /// window-manager shortcuts keep working with no focused client. They run
+    /// before per-object handlers and consume the event on `true`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_global(
+        &self,
+        tree: &ObjectTree,
+        inspector: &Inspector,
+        names: &HashMap<ObjectId, String>,
+        kind: EventKind,
+        x: f64,
+        y: f64,
+        button: Option<u32>,
+        key: Option<u32>,
+        mods: KeyMods,
+    ) -> BehaviorOutcome {
+        let mut outcome = BehaviorOutcome::default();
+        let Some(runtime) = &self.runtime else {
+            return outcome;
+        };
+        let Some(handler_key) = self.global.handlers.get(&kind) else {
+            return outcome;
+        };
+        let Ok(function) = runtime.lua().registry_value::<Function>(handler_key) else {
+            return outcome;
+        };
+        let target = tree.focused().or_else(|| tree.roots().first().copied());
+        let Some(target) = target else {
+            return outcome;
+        };
+        let event = match self.event_table(
+            runtime, tree, inspector, names, kind, target, target, x, y, button, key, mods,
+        ) {
+            Ok(table) => table,
+            Err(error) => {
+                outcome.errors.push(error.to_string());
+                return outcome;
+            }
+        };
+        let value = match runtime.invoke(&function, event) {
+            Ok(value) => value,
+            Err(error) => {
+                outcome.errors.push(error.to_string());
+                return outcome;
+            }
+        };
+        match parse_handler_result(target, value) {
+            Ok(result) => {
+                outcome.mutations.extend(result.mutations);
+                outcome.focus |= result.focus;
+                outcome.raise |= result.raise;
+                outcome.close |= result.close;
+                outcome.capture |= result.capture;
+                outcome.windows.extend(result.windows);
+                if let Some(rect) = result.rect {
+                    outcome.rect = Some(rect);
+                }
+                outcome.consumed = result.consumed;
+            }
+            Err(error) => outcome.errors.push(error.to_string()),
+        }
+        outcome
+    }
+
+    /// Runs the object's `draw` function, if any.
+    ///
+    /// Returns `None` when no draw function exists. Malformed commands are
+    /// reported through `errors` and the whole object falls back to its default
+    /// drawing.
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn draw(
+        &self,
+        tree: &ObjectTree,
+        inspector: &Inspector,
+        styles: Option<&StyleRuntime>,
+        names: &HashMap<ObjectId, String>,
+        id: ObjectId,
+        width: f32,
+        height: f32,
+    ) -> Option<Result<Vec<UiDrawCommand>, String>> {
+        let runtime = self.runtime.as_ref()?;
+        let function = self.draw_for(inspector, id)?;
+        let self_table = self
+            .self_table(runtime, tree, inspector, styles, names, id)
+            .map_err(|error| error.to_string())
+            .ok()?;
+        let ctx = runtime
+            .lua()
+            .create_table()
+            .and_then(|table| {
+                table.set("width", width)?;
+                table.set("height", height)?;
+                Ok(table)
+            })
+            .ok()?;
+
+        match runtime.invoke(&function, (self_table, ctx)) {
+            Ok(Value::Nil) => None,
+            Ok(value) => Some(parse_draw_commands(&self.materials, value)),
+            Err(error) => Some(Err(error.to_string())),
+        }
+    }
+
+    fn handler_for(
+        &self,
+        inspector: &Inspector,
+        id: ObjectId,
+        kind: EventKind,
+    ) -> Option<Function> {
+        let runtime = self.runtime.as_ref()?;
+        let mut key = None;
+        let mut type_name = None;
+        if let Some(node) = self.nodes.get(&id) {
+            key = node.overrides.handlers.get(&kind);
+            type_name = Some(node.type_name.as_str());
+        }
+        if key.is_none() {
+            type_name = type_name.or_else(|| {
+                inspector
+                    .bound_type(id)
+                    .ok()
+                    .and_then(|type_id| inspector.registry().name(type_id).ok())
+            });
+        }
+        let key = key
+            .or_else(|| type_name.and_then(|name| self.type_defs.get(name)?.handlers.get(&kind)))?;
+        runtime.lua().registry_value::<Function>(key).ok()
+    }
+
+    fn draw_for(&self, inspector: &Inspector, id: ObjectId) -> Option<Function> {
+        let runtime = self.runtime.as_ref()?;
+        let mut key = None;
+        let mut type_name = None;
+        if let Some(node) = self.nodes.get(&id) {
+            key = node.overrides.draw.as_ref();
+            type_name = Some(node.type_name.as_str());
+        }
+        if key.is_none() {
+            type_name = type_name.or_else(|| {
+                inspector
+                    .bound_type(id)
+                    .ok()
+                    .and_then(|type_id| inspector.registry().name(type_id).ok())
+            });
+        }
+        let key =
+            key.or_else(|| type_name.and_then(|name| self.type_defs.get(name)?.draw.as_ref()))?;
+        runtime.lua().registry_value::<Function>(key).ok()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn self_table(
+        &self,
+        runtime: &ConfigRuntime,
+        tree: &ObjectTree,
+        inspector: &Inspector,
+        styles: Option<&StyleRuntime>,
+        names: &HashMap<ObjectId, String>,
+        id: ObjectId,
+    ) -> Result<Table, ConfigError> {
+        let object = tree
+            .object(id)
+            .map_err(|error| ConfigError::Lua(mlua::Error::runtime(error.to_string())))?;
+        let table = runtime.lua().create_table()?;
+        table.set("id", i64::try_from(id.get()).unwrap_or(i64::MAX))?;
+        let type_name = inspector
+            .bound_type(id)
+            .ok()
+            .and_then(|type_id| inspector.registry().name(type_id).ok())
+            .unwrap_or("object");
+        table.set("type", type_name)?;
+        table.set("name", names.get(&id).cloned())?;
+        table.set("z", object.z())?;
+        table.set("visible", object.visible())?;
+        table.set("focused", tree.focused() == Some(id))?;
+
+        let rect = object.rect();
+        let rect_table = runtime.lua().create_table()?;
+        rect_table.set("x", rect.x)?;
+        rect_table.set("y", rect.y)?;
+        rect_table.set("width", rect.width)?;
+        rect_table.set("height", rect.height)?;
+        table.set("rect", rect_table)?;
+
+        let attributes = runtime.lua().create_table()?;
+        if let Some(style) = styles.and_then(|styles| styles.effective(id)) {
+            for (name, value) in style.iter() {
+                attributes.set(name, json_to_lua(runtime.lua(), value)?)?;
+            }
+        } else if let Ok(type_id) = inspector.bound_type(id)
+            && let Ok(schema) = inspector.registry().schema(type_id)
+        {
+            for definition in schema {
+                if let Ok(value) = inspector.get_computed(id, &definition.name) {
+                    attributes.set(
+                        definition.name.as_str(),
+                        json_to_lua(runtime.lua(), &value)?,
+                    )?;
+                }
+            }
+        }
+        table.set("attributes", attributes)?;
+        Ok(table)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn event_table(
+        &self,
+        runtime: &ConfigRuntime,
+        tree: &ObjectTree,
+        inspector: &Inspector,
+        names: &HashMap<ObjectId, String>,
+        kind: EventKind,
+        target: ObjectId,
+        current: ObjectId,
+        x: f64,
+        y: f64,
+        button: Option<u32>,
+        key: Option<u32>,
+        mods: KeyMods,
+    ) -> Result<Table, ConfigError> {
+        let table = runtime.lua().create_table()?;
+        table.set("kind", kind.name())?;
+        table.set("x", x)?;
+        table.set("y", y)?;
+        table.set("button", button)?;
+        table.set("key", key)?;
+        table.set("alt", mods.alt)?;
+        table.set("shift", mods.shift)?;
+        table.set("target", i64::try_from(target.get()).unwrap_or(i64::MAX))?;
+        table.set("object", i64::try_from(current.get()).unwrap_or(i64::MAX))?;
+
+        let rect = tree
+            .object(current)
+            .map_err(|error| ConfigError::Lua(mlua::Error::runtime(error.to_string())))?
+            .rect();
+        let local = runtime.lua().create_table()?;
+        local.set("x", x - f64::from(rect.x))?;
+        local.set("y", y - f64::from(rect.y))?;
+        table.set("local_x", x - f64::from(rect.x))?;
+        table.set("local_y", y - f64::from(rect.y))?;
+        table.set("local", local)?;
+
+        let screen = tree
+            .roots()
+            .first()
+            .and_then(|root| tree.object(*root).ok())
+            .map_or((0.0, 0.0), |root| {
+                (f64::from(root.rect().width), f64::from(root.rect().height))
+            });
+        let screen_table = runtime.lua().create_table()?;
+        screen_table.set("width", screen.0)?;
+        screen_table.set("height", screen.1)?;
+        table.set("screen", screen_table)?;
+
+        let windows = runtime.lua().create_table()?;
+        for id in tree.preorder() {
+            let Ok(node) = tree.object(id) else {
+                continue;
+            };
+            let type_name = inspector
+                .bound_type(id)
+                .ok()
+                .and_then(|type_id| inspector.registry().name(type_id).ok());
+            if type_name != Some("window") {
+                continue;
+            }
+            let entry = runtime.lua().create_table()?;
+            entry.set("id", i64::try_from(id.get()).unwrap_or(i64::MAX))?;
+            entry.set("type", "window")?;
+            entry.set("name", names.get(&id).cloned())?;
+            entry.set("z", node.z())?;
+            entry.set("visible", node.visible())?;
+            entry.set("focused", tree.focused() == Some(id))?;
+            let rect = node.rect();
+            let rect_table = runtime.lua().create_table()?;
+            rect_table.set("x", rect.x)?;
+            rect_table.set("y", rect.y)?;
+            rect_table.set("width", rect.width)?;
+            rect_table.set("height", rect.height)?;
+            entry.set("rect", rect_table)?;
+            let attributes = runtime.lua().create_table()?;
+            if let Ok(type_id) = inspector.bound_type(id)
+                && let Ok(schema) = inspector.registry().schema(type_id)
+            {
+                for definition in schema {
+                    if let Ok(value) = inspector.get_computed(id, &definition.name) {
+                        attributes.set(
+                            definition.name.as_str(),
+                            json_to_lua(runtime.lua(), &value)?,
+                        )?;
+                    }
+                }
+            }
+            entry.set("attributes", attributes)?;
+            windows.push(entry)?;
+        }
+        table.set("windows", windows)?;
+        Ok(table)
+    }
+}
+
+pub type Mutations = Vec<(ObjectId, String, JsonValue)>;
+
+#[derive(Default)]
+struct HandlerResult {
+    consumed: bool,
+    mutations: Mutations,
+    focus: bool,
+    raise: bool,
+    close: bool,
+    capture: bool,
+    rect: Option<Rect>,
+    windows: Vec<WindowAction>,
+}
+
+fn parse_handler_result(object: ObjectId, value: Value) -> Result<HandlerResult, ConfigError> {
+    match value {
+        Value::Nil | Value::Boolean(false) => Ok(HandlerResult::default()),
+        Value::Boolean(true) => Ok(HandlerResult {
+            consumed: true,
+            ..HandlerResult::default()
+        }),
+        Value::Table(table) => {
+            let mut result = HandlerResult {
+                consumed: table.get::<Option<bool>>("consume")?.unwrap_or(false),
+                focus: table.get::<Option<bool>>("focus")?.unwrap_or(false),
+                raise: table.get::<Option<bool>>("raise")?.unwrap_or(false),
+                close: table.get::<Option<bool>>("close")?.unwrap_or(false),
+                capture: table.get::<Option<bool>>("capture")?.unwrap_or(false),
+                ..HandlerResult::default()
+            };
+            if let Some(set) = table.get::<Option<Table>>("set")? {
+                for pair in set.pairs::<String, Value>() {
+                    let (name, value) = pair?;
+                    if name.trim().is_empty() {
+                        return Err(ConfigError::Lua(mlua::Error::runtime(
+                            "handler `set` keys must not be empty",
+                        )));
+                    }
+                    let value = ConfigRuntime::value_to_json(value)?;
+                    result.mutations.push((object, name, value));
+                }
+            }
+            if let Some(rect) = table.get::<Option<Table>>("rect")? {
+                let rect = rect_from_table(&rect).map_err(|error| {
+                    ConfigError::Lua(mlua::Error::runtime(format!(
+                        "handler `rect` is invalid: {error}"
+                    )))
+                })?;
+                result.rect = Some(rect);
+            }
+            if let Some(windows) = table.get::<Option<Table>>("windows")? {
+                result.windows = parse_window_actions(&windows)?;
+            }
+            Ok(result)
+        }
+        other => Err(ConfigError::Lua(mlua::Error::runtime(format!(
+            "handler must return nil, a boolean or a table, got {}",
+            other.type_name()
+        )))),
+    }
+}
+
+fn parse_window_actions(table: &Table) -> Result<Vec<WindowAction>, ConfigError> {
+    let mut actions = Vec::new();
+    for item in table.sequence_values::<Table>() {
+        let item = item?;
+        let id: i64 = item.get("id")?;
+        let id = u64::try_from(id).ok().ok_or_else(|| {
+            ConfigError::Lua(mlua::Error::runtime(
+                "window action `id` must be a non-negative object id",
+            ))
+        })?;
+        let rect = match item.get::<Option<Table>>("rect")? {
+            Some(rect) => Some(rect_from_table(&rect).map_err(|error| {
+                ConfigError::Lua(mlua::Error::runtime(format!(
+                    "window action `rect` is invalid: {error}"
+                )))
+            })?),
+            None => None,
+        };
+        let mut set = BTreeMap::new();
+        if let Some(values) = item.get::<Option<Table>>("set")? {
+            for pair in values.pairs::<String, Value>() {
+                let (name, value) = pair?;
+                if name.trim().is_empty() {
+                    return Err(ConfigError::Lua(mlua::Error::runtime(
+                        "window action `set` keys must not be empty",
+                    )));
+                }
+                set.insert(name, ConfigRuntime::value_to_json(value)?);
+            }
+        }
+        actions.push(WindowAction {
+            id: ObjectId::from_raw(id),
+            visible: item.get::<Option<bool>>("visible")?,
+            rect,
+            set,
+            focus: item.get::<Option<bool>>("focus")?.unwrap_or(false),
+            raise: item.get::<Option<bool>>("raise")?.unwrap_or(false),
+            close: item.get::<Option<bool>>("close")?.unwrap_or(false),
+        });
+    }
+    Ok(actions)
+}
+
+fn parse_draw_commands(
+    materials: &[UiMaterial],
+    value: Value,
+) -> Result<Vec<UiDrawCommand>, String> {
+    let table = match value {
+        Value::Table(table) => table,
+        other => {
+            return Err(format!(
+                "draw must return nil or a table of commands, got {}",
+                other.type_name()
+            ));
+        }
+    };
+
+    let mut commands = Vec::new();
+    if table
+        .contains_key("rect")
+        .map_err(|error| error.to_string())?
+        || table
+            .contains_key("text")
+            .map_err(|error| error.to_string())?
+        || table
+            .contains_key("texture")
+            .map_err(|error| error.to_string())?
+    {
+        commands.push(parse_draw_command(materials, &table)?);
+        return Ok(commands);
+    }
+
+    for item in table.sequence_values::<Table>() {
+        let item = item.map_err(|error| error.to_string())?;
+        commands.push(parse_draw_command(materials, &item)?);
+    }
+    Ok(commands)
+}
+
+fn parse_draw_command(materials: &[UiMaterial], table: &Table) -> Result<UiDrawCommand, String> {
+    let color = table
+        .get::<Option<String>>("color")
+        .map_err(|error| error.to_string())?
+        .unwrap_or_else(|| "#ffffff".to_owned());
+    AttributeKind::Color
+        .validate(&JsonValue::String(color.clone()))
+        .map_err(|error| error.to_string())?;
+
+    let material = table
+        .get::<Option<String>>("material")
+        .map_err(|error| error.to_string())?;
+    if let Some(name) = &material
+        && !materials.iter().any(|material| material.name == *name)
+    {
+        return Err(format!("draw references unknown material `{name}`"));
+    }
+
+    let z = table
+        .get::<Option<i64>>("z")
+        .map_err(|error| error.to_string())?
+        .unwrap_or(0);
+    let z = i32::try_from(z).map_err(|_| "draw z does not fit in i32".to_owned())?;
+
+    if table
+        .get::<Option<bool>>("texture")
+        .map_err(|error| error.to_string())?
+        .unwrap_or(false)
+    {
+        let rect = match table
+            .get::<Option<Table>>("rect")
+            .map_err(|error| error.to_string())?
+        {
+            Some(rect) => rect_from_table(&rect)?,
+            None => Rect::new(
+                number_or(table, "x", 0.0)? as f32,
+                number_or(table, "y", 0.0)? as f32,
+                number_or(table, "width", 0.0)? as f32,
+                number_or(table, "height", 0.0)? as f32,
+            ),
+        };
+        if !rect.is_finite() || rect.width < 0.0 || rect.height < 0.0 {
+            return Err("texture rect must be finite and non-negative".to_owned());
+        }
+        return Ok(UiDrawCommand::Surface {
+            rect,
+            tint: color,
+            z,
+        });
+    }
+
+    if let Some(text) = table
+        .get::<Option<String>>("text")
+        .map_err(|error| error.to_string())?
+    {
+        let x = number_or(table, "x", 0.0)?;
+        let y = number_or(table, "y", 0.0)?;
+        let size = number_or(table, "size", 14.0)?;
+        if !size.is_finite() || size <= 0.0 {
+            return Err("text size must be a positive finite number".to_owned());
+        }
+        return Ok(UiDrawCommand::Text {
+            origin: Point::new(x as f32, y as f32),
+            text,
+            size: size as f32,
+            color,
+            material,
+            z,
+        });
+    }
+
+    let rect = match table
+        .get::<Option<Table>>("rect")
+        .map_err(|error| error.to_string())?
+    {
+        Some(rect) => rect_from_table(&rect)?,
+        None => Rect::new(
+            number_or(table, "x", 0.0)? as f32,
+            number_or(table, "y", 0.0)? as f32,
+            number_or(table, "width", 0.0)? as f32,
+            number_or(table, "height", 0.0)? as f32,
+        ),
+    };
+
+    Ok(UiDrawCommand::Rect {
+        rect,
+        color,
+        material,
+        z,
+    })
+}
+
+fn rect_from_table(table: &Table) -> Result<Rect, String> {
+    let rect = Rect::new(
+        number_or(table, "x", 0.0)? as f32,
+        number_or(table, "y", 0.0)? as f32,
+        number_or(table, "width", 0.0)? as f32,
+        number_or(table, "height", 0.0)? as f32,
+    );
+    if !rect.is_finite() {
+        return Err("draw rect must be finite".to_owned());
+    }
+    Ok(rect)
+}
+
+fn number_or(table: &Table, name: &str, default: f64) -> Result<f64, String> {
+    let value = table
+        .get::<Option<f64>>(name)
+        .map_err(|error| error.to_string())?
+        .unwrap_or(default);
+    if !value.is_finite() {
+        return Err(format!("draw `{name}` must be finite"));
+    }
+    Ok(value)
+}
+
+/// Reads behavior functions from a `wm.type`/`wm.spawn` table.
+pub(crate) fn parse_behavior(lua: &mlua::Lua, table: &Table) -> mlua::Result<BehaviorOverride> {
+    let mut behavior = BehaviorOverride::default();
+    if let Some(function) = table.get::<Option<Function>>("draw")? {
+        behavior.draw = Some(lua.create_registry_value(function)?);
+    }
+    for kind in [
+        EventKind::Click,
+        EventKind::PointerDown,
+        EventKind::PointerUp,
+        EventKind::PointerMove,
+        EventKind::KeyDown,
+        EventKind::KeyUp,
+        EventKind::WindowOpen,
+        EventKind::WindowRestore,
+        EventKind::WindowCloseRequest,
+        EventKind::Focus,
+    ] {
+        if let Some(function) = table.get::<Option<Function>>(kind.declaration_key())? {
+            behavior
+                .handlers
+                .insert(kind, lua.create_registry_value(function)?);
+        }
+    }
+    Ok(behavior)
+}
+
+/// Whether a behavior declares at least one function.
+#[must_use]
+pub fn has_functions(behavior: &BehaviorOverride) -> bool {
+    behavior.draw.is_some() || !behavior.handlers.is_empty()
+}
+
+/// Converts JSON attribute data back into a Lua table for `self.attributes`.
+fn json_to_lua(lua: &mlua::Lua, value: &JsonValue) -> Result<Value, ConfigError> {
+    Ok(match value {
+        JsonValue::Null => Value::Nil,
+        JsonValue::Bool(value) => Value::Boolean(*value),
+        JsonValue::Number(value) => {
+            if let Some(integer) = value.as_i64() {
+                Value::Integer(integer)
+            } else if let Some(number) = value.as_f64() {
+                Value::Number(number)
+            } else {
+                return Err(ConfigError::NonFiniteNumber);
+            }
+        }
+        JsonValue::String(value) => Value::String(lua.create_string(value)?),
+        JsonValue::Array(values) => {
+            let table = lua.create_table_with_capacity(values.len(), 0)?;
+            for (index, value) in values.iter().enumerate() {
+                table.set(index + 1, json_to_lua(lua, value)?)?;
+            }
+            Value::Table(table)
+        }
+        JsonValue::Object(values) => {
+            let table = lua.create_table_with_capacity(0, values.len())?;
+            for (name, value) in values {
+                table.set(name.as_str(), json_to_lua(lua, value)?)?;
+            }
+            Value::Table(table)
+        }
+    })
+}
+
+pub(crate) type BehaviorMap = HashMap<String, BehaviorOverride>;

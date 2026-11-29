@@ -1,0 +1,486 @@
+# AGENTS.md
+
+## Проект
+
+OuroborosWM — нативный Wayland-композитор/оконный менеджер на Rust поверх Smithay.
+Каждый объект рабочего стола (окно, панель, иконка, виджет, слой, тень) — узел
+дерева с ID, атрибутами и событиями. Аналог DevTools из веба, но без веб-стека:
+тонкое Rust-ядро + кастомизация на Lua.
+
+## Сначала спроси
+
+Перед крупной реализацией или изменением зафиксированных решений (модель объектов,
+API Lua, каскад, протокол инспектора, раскладка, темы, IPC) — задай вопросы
+пользователю. Не додумывай дизайн и не фиксируй публичные API без подтверждения.
+
+## Зафиксированные решения
+
+- **Объект — каждый узел дерева.** Окно, панель, кнопка, текст, тень — узлы с
+  `ObjectId`, типом, атрибутами, детьми и событиями; сложное собирается композицией.
+- **Полный self-hosting.** Панель, рамки, инспектор и оверлеи — обычные объекты
+  сцены на том же API и рендере, что и клиентские окна. Привилегированного UI-слоя нет.
+- **Стили — CSS-подобный каскад на Lua DSL.** Селекторы, наследование, specificity,
+  переменные; правила — таблицы/функции Lua, без CSS-парсера. Слои:
+  `Default → Theme → User`.
+- **Минимальный CSS-subset.** Type, `.class`, `#id`, `:state`, descendant/child.
+  Не добавляй `@media`, `@supports`, сложные функции и CSS-совместимость без запроса.
+- **Каскад не управляет геометрией.** Стили задают визуальные свойства; позиции и
+  размеры считает Lua-раскладка.
+- **Вся раскладка — в Lua.** В ядре нет тайлинга/floating-алгоритмов и валидации
+  геометрии. Ядро хранит и отдаёт дерево, геометрию, фокус, события и поверхности.
+- **Ядро — только механизмы; поведение окон — в конфиге и стилях.** Ядро
+  владеет протоколом, поверхностями, вводом, деревом, геометрией и рендером.
+  Фокус, стек, открытие/закрытие, drag/resize-политика, раскладка, оформление и
+  реакции на события задаются Lua-конфигом и стилями. Новое user-visible
+  поведение окна добавляй в Lua; в Rust — только недостающий примитив.
+- **Rust рисует примитивы, Lua решает что и как рисовать.** Ядро даёт draw-команды,
+  материалы и композицию; выбор объектов, оформления, состояний и реакций —
+  в Lua. Не переноси визуальную политику в Rust ради удобства.
+- **Декомпозиция bin-крейта.** `crates/ouroboroswm/src/compositor.rs` не должен
+  оставаться god object: выноси `workspace/`, `inspector/`, `scene_builder.rs` и
+  другие связные зоны. Новые функции не добавляй в монолит без необходимости.
+- **Стабильный `ObjectPath`.** Для внешнего инспектора, overrides и IPC нужен
+  путь объекта (тип/имя/родитель/индекс), а не `ObjectId`: id меняется при
+  hot reload. Не строй долговременную идентичность на `ObjectId`.
+- **Версионирование Lua API — последний приоритет.** Публичных пользователей и
+  релизов пока нет; сначала полнота и консистентность. Версию вводи, когда API
+  начнёт использоваться вне репозитория.
+- **Damage — после измерений.** Сейчас кадр гейтится, но перерисовывается
+  целиком; per-output/incremental damage делай только по профилю, а не заранее.
+- **Recovery layer.** Ошибки делятся на recoverable (изолируем объект/тип/клиента)
+  и fatal (завершаем сессию с restore). Не смешивай их и не глотай fatal-ошибки.
+- **Lua-типы с поведением.** Пользователь объявляет типы, методы и обработчики
+  событий на Lua; типы регистрируются в реестре и получают схему атрибутов.
+- **Lua-тип полностью контролирует рендер.** Может добавлять draw-команды и
+  подключать свои SPIR-V-материалы. Рендер всё равно идёт через единый Vulkan-пайплайн.
+- **SPIR-V только офлайн.** Lua указывает путь/байты уже скомпилированного `.spv`;
+  компиляция GLSL в рантайме запрещена.
+- **Инспектор встроен и публичен.** Оверлей по хоткею — объект сцены; тот же API
+  доступен внешним клиентам, без обходных прав.
+- **Автосохранение.** Правки инспектора сразу пишутся в слой `User`; запись
+  атомарная и с debounce.
+- **Lua в sandbox.** Только API композитора, чтение ассетов из whitelist, лимит
+  инструкций. Без сети, процессов и FFI.
+
+## Инварианты
+
+- Только Wayland-композитор на Smithay; не X11 и не Wayland-клиент.
+- Один путь рендера: Vulkan + SPIR-V. Не добавляй GLES/EGL fallback или отдельные
+  рендер-пути на тип объекта.
+- Никакого HTML/JS/webview/браузерного движка. «CSS-подобность» — семантика
+  каскада в Lua, а не CSS-парсер.
+- Ядро WM занимается только своими основными функциями: протоколы, поверхности,
+  ввод, жизненный цикл, дерево и геометрия, рендер. Полное поведение окон
+  описывают конфиг и стили. Если поведение нельзя выразить в Lua — это пробел в
+  API, а не повод хардкодить его в Rust.
+- Любой новый визуальный тип (Rust или Lua) обязан регистрироваться в реестре и
+  отдавать схему атрибутов (get/set/подписка). Без этого тип не готов.
+- Зафиксированные решения выше не меняй без явного согласования с пользователем.
+- Стек: Smithay git main, `mlua` (Lua 5.4), `ash` 0.38, `ash-window` 0.13,
+  `raw-window-handle` 0.6, `winit` 0.30, `shaderc`/`glslc` для офлайн-сборки
+  SPIR-V. Rust stable; MSRV не фиксирован.
+
+## Границы workspace
+
+Cargo workspace. Не сваливай всё в один crate, но и не плоди crates без нужды
+(YAGNI). Целевые границы:
+
+- `wm-core` — дерево, геометрия, фокус, события, жизненный цикл. Без Vulkan, Lua
+  и алгоритмов раскладки.
+- `renderer` — Vulkan/ash, единый пайплайн, материалы, draw-команды, damage,
+  батчинг. Не знает политику WM.
+- `style` — селекторы, каскад `Default → Theme → User`, вычисление computed-свойств.
+  Без Lua и Vulkan.
+- `inspect` — `ObjectId`, реестр типов (Rust и Lua), схема атрибутов, подписки,
+  source/computed стилей.
+- `config` — mlua-рантайм, sandbox, API конфигурации, hot-reload.
+- `layout` — Lua-раскладка: снимок дерева в `ctx`, вызов глобального `layout(ctx)`,
+  применение возвращённых rect'ов. Без алгоритмов раскладки и валидации в Rust.
+- `ui` — Lua-мост декларативных типов/дерева/стилей: `wm.type`, `wm.spawn`,
+  `wm.style`, `...ui()`, построение `StyleRuntime`. Не рендерит и не считает layout.
+- `shell` — панель, иконки, рамки, виджеты, оверлей инспектора.
+- `ouroboroswm` (bin) — composition root: только сборка компонентов.
+
+Зависимости направлены внутрь: `shell -> inspect/style/wm-core`; `config ->
+inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
+получает scene/display list, а не читает состояние WM. Связывай через трейты и
+данные.
+
+## Неочевидные правила
+
+- **Source vs computed.** Инспектор редактирует source-свойства (слой `User`),
+  computed-стиль пересчитывается каскадом и не сохраняется.
+- **`ui()` выполняется только в config-рантайме.** `layout`-рантайм исполняет тот
+  же исходник, но глобальный `ui()` не вызывает; UI-декларации держи внутри
+  `ui()`, иначе они применятся дважды. `wm.spawn` возвращает 1-based ключ,
+  `parent=nil` — корень.
+- **Поведение Lua: тип + override объекта.** `wm.type`, `wm.spawn` и
+  `wm.behavior(type, spec)` принимают `draw` и
+  `on_click`/`on_pointer_down|up|move`/`on_key_down|up`/`on_window_open`/
+  `on_window_restore`/`on_window_close_request`/`on_focus`. `wm.behavior`
+  навешивает поведение на уже
+  существующий тип, включая встроенные `window` и `popup`; неизвестный тип —
+  ошибка на apply. Сигнатура `function(self, event)`; `self.attributes` —
+  effective-стиль, `self.focused` — фокус дерева. Верни `true` или
+  `{ consume, capture, set = { property = value }, focus, raise, close, rect = {...} }`;
+  `set` идёт через `set_style_attribute` (inline + autosave), `rect` применяется
+  к объекту, `capture` удерживает pointer-события за объектом до `pointer_up`,
+  `close` ставит запрос в `Workspace::take_close_requests`. События
+  всплывают от topmost-объекта к родителям до первого consumed; consumed
+  pointer/key не уходят клиенту. `pointer_up`/`click` адресуются объекту,
+  получившему `pointer_down`; `window_open` — новому клиентскому окну;
+  `window_restore` — после применения persisted-атрибутов в `name_object`, чтобы
+  Lua скрыл окна чужого workspace/minimized и поправил фокус. `window_restore`
+  не эмитится при повторном присвоении того же имени.
+  В событии есть `x`/`y`, `local_x`/`local_y`, `screen {width,height}`,
+  `button`, `key`, `alt`, `shift`, `windows`; не используй `event.local` —
+  `local` зарезервирован в Lua.
+- **`wm.global` — оконные хоткеи вне фокуса.** Глобальный `on_key_down` получает
+  тот же `event` (включая `event.windows` — снапшот клиентских окон с
+  `id`/`visible`/`z`/`focused`/`rect`/`attributes`) и возвращает `windows = {
+  { id, visible?, rect?, set?, focus?, raise?, close? } }`. `set` пишет
+  атрибуты через inline + autosave; `id = 0` фокусирует root и снимает keyboard
+  focus. Rust применяет действия, ставит `rect`-изменения в `resized_windows` и
+  шлёт `xdg_toplevel.configure`. Workspace/minimize/maximize — это атрибуты окна
+  (`workspace`, `minimized`, `maximized`, `restore_rect`), а не состояние ядра.
+- **Workspace-бар — обычный Lua-объект.** Тип `workspace-bar` рисует слоты из
+  `current_workspace`, клик по слоту вызывает `switch_workspace`; Shift+Tab
+  передаётся как `event.shift` и листает стек назад. Maximize пересчитывается
+  на resize через `layout_rules.window` по атрибуту `maximized`, без Rust-кода.
+- **`draw` возвращает локальные команды.** `{ x, y, width, height, color,
+  material?, z? }`, `{ text, x, y, size, color, material?, z? }` и
+  `{ texture = true, x, y, width, height, tint?, z? }` для собственной
+  поверхности клиента; координаты отсчитываются от rect объекта. Ошибка или
+  неизвестный материал изолируются до объекта (fallback на обычный
+  `push_object`); кастомный материал на тексте не поддерживается.
+- **`wm.material` — только `.spv`.** Байты читаются через asset-whitelist
+  (корень — каталог конфига), GLSL в рантайме не компилируется. Регистрация идёт
+  один раз в `Workspace::ensure_materials`; ошибка материала не роняет кадр.
+- **Computed пишется только в схему.** `StyleRuntime::compute` кладёт в
+  `Inspector::set_computed` лишь свойства, объявленные в схеме типа; style-only
+  свойства остаются в `StyleRuntime::effective` для рендера. `set_computed`
+  отвергает неизвестные атрибуты — не обходи это фильтр.
+- **Inline-правки выше слоя `User`.** `StyleEngine::set_inline` ранжируется выше
+  `User`; после правки пересчитывай каскад и не сохраняй computed. Перед
+  перезаписью computed вызывай `clear_computed`, иначе останутся старые значения.
+- **Автосохранение:** debounce, запись во временный файл + atomic rename; не
+  сохраняй computed/производные поля. Ошибка записи логируется, live-состояние
+  не откатывается.
+- **Изоляция Lua:** каждый вызов — через `pcall`; ошибка не роняет композитор.
+  Зависание ограничивай instruction budget.
+- **Доверие layout:** ядро не валидирует геометрию; частично применённый layout —
+  допустимое следствие. Не добавляй скрытую валидацию или откат без решения.
+- **Self-inspection:** инспектор — объект, поэтому обход дерева должен иметь guard
+  от циклов и не рекурсировать в собственные производные буферы.
+- **Инспектор не сканирует дерево каждый кадр:** обновления через подписки/диффы.
+- **Custom SPIR-V:** валидируй модуль при загрузке (entry points, interface,
+  лимиты); ошибка материала изолируется до объекта/типа, не до композитора.
+- **Vulkan loader живёт в `VulkanContext`.** Не держи `ash::Entry` в локальной
+  переменной: его Drop выгружает `libvulkan`, и последующее уничтожение
+  instance/device падает. `GraphicsPipeline<'a>` заимствует контекст — RAII
+  гарантирует порядок destroy.
+- `unsafe_code` включён как `deny` на workspace; исключения — модули
+  `renderer/src/{vulkan,gpu,offscreen,texture,swapchain,pass}.rs`,
+  `ouroboroswm/src/{compositor,window,screencopy}.rs` и
+  `backend-drm/src/{vulkan,login}.rs` через `#[allow(unsafe_code)]`.
+  `screencopy` — только потому, что Smithay отдаёт shm-пул сырым `*mut u8`;
+  указатель оборачивается в срез ровно на время `with_buffer_contents_mut`.
+  Не расширяй список на новые модули без реальной необходимости.
+- **DRM fd принадлежит Vulkan после acquire.** RADV закрывает fd, переданный в
+  `vkAcquireDrmDisplayEXT`. `backend-drm` делает `dup` и передаёт владение через
+  `into_raw_fd`; нельзя отдавать fd самого `Card`, иначе KMS-restore получит
+  `EBADF` и `OwnedFd` упадёт с IO Safety violation.
+- **Устройства открываются через `SessionBackend`.** `--drm` по умолчанию идёт
+  через libseat (`LibSeatSession`); `Card` и libinput закрывают fd через тот же
+  backend, иначе seatd не освободит устройство. С libseat не вызывай
+  `drmSetMaster`: seatd/logind выдаёт уже master-capable fd и сам управляет
+  handoff'ом. Прямой TTY-путь (`OUROBOROSWM_DRM_DIRECT=1`) наоборот сам вызывает
+  `drmSetMaster` (`EINVAL` = уже master) и release. На pause `DrmSession`
+  закрывает `Card` через сессию, на activate открывает его заново по сохранённому
+  пути; libinput делает то же через `suspend`/`resume`. VT-события приходят из
+  `LibSeatSessionNotifier` в `DrmApp::poll_session`. `LIBSEAT_BACKEND=logind|seatd`
+  читает сам libseat.
+- **`RecordedFrame` живёт до конца submission.** `pass::record_scene` держит
+  framebuffers и vertex buffers; дропай guard только после `wait_for_fences`.
+  Иначе драйвер читает освобождённую память, и все draw-тесты падают.
+- **Winit-контекст утекает намеренно.** `window.rs` делает `Box::leak` для
+  `VulkanContext`, чтобы `Swapchain<'static>` и `SceneRenderer<'static>` не
+  были самоссылающимися. Один контекст на процесс — это допустимо; не плоди
+  утечки на каждый кадр/ресайз.
+- **Текстуры:** `TextureRenderer` владеет пулом на 64 descriptor set и пайплайном.
+  Не создавай `VkDescriptorSet`/sampler в обход. `upload` принимает только
+  4-байтовые RGBA/BGRA и копирует данные сразу: указатель из
+  `with_buffer_contents` жив, только пока работает колбэк.
+- **UV ↔ Vulkan:** NDC `y=-1` — верхняя строка кадра. У shm-буфера Wayland
+  верхняя строка соответствует `v=0`, поэтому `v=0` крепится к `y=-1`, иначе
+  изображение перевёрнуто. Для `Scene` с top-left координатами: `y=0` даёт
+  NDC `-1`, `y=height` даёт `+1`; не используй OpenGL-формулу `1 - 2*y/h`.
+- **`SceneRenderer` рисует `Quad` и `Text`.** Текст идёт через глиф-атлас
+  (`renderer/src/text.rs`, встроенный Noto Sans), материал остаётся `0`.
+  `Custom` по-прежнему возвращает `UnsupportedDrawCommand` — не подменяй
+  пайплайн. Пустые/нефинитные прямоугольники скипаются.
+- **shm-buffer забирай до `on_commit_buffer_handler`.** Он потребляет
+  `SurfaceAttributes::buffer`; после вызова буфера уже нет. Копируй пиксели в
+  колбэке `with_buffer_contents` и не храни указатель. Сразу после копирования
+  вызывай `buffer.release()`: Smithay не увидит забранный буфер и не освободит
+  его, клиент исчерпает shm-пул и зависнет после первых кадров.
+- **Рамка окна рисуется поверх текстуры.** Заголовок — `title_background` /
+  `title_color` / `title_height` из схемы `window` (по умолчанию 24 px), затем
+  `border_color` / `border_width`. Текстура клиента идёт под ними; не возвращай
+  старый порядок, иначе рамка и заголовок снова окажутся скрыты.
+- **Ввод идёт через winit → evdev.** `window.rs::map_key` переводит
+  `PhysicalKey::Code` в Linux-сканкоды, `map_button` — в `BTN_*`; неизвестные
+  клавиши/кнопки игнорируются. Не привязывайся к `KeyCode` в compositor.
+- **Все клавиатурные коды — raw evdev.** `Protocol::key` сам добавляет XKB-offset
+  (`+8`) для `smithay::Keycode`; backend-drm/libinput и winit передают evdev без
+  смещения. Не добавляй `+8` в бэкендах и не сравнивай с XKB-кодами.
+- **Инспектор — обычное поддерево типа `inspector`.** `F12` создаёт/показывает
+  overlay справа, `Esc` прячет. `↑/↓` выбирают объект, `PageUp/PageDown` —
+  страница, `←/→` — атрибут, колесо мыши скроллит список, `Space` сворачивает/
+  разворачивает узел, `c` переключает source/computed. `-`/`=` меняют значение
+  (bool/enum), `Enter` переключает bool/enum или открывает текстовый редактор
+  для `Color/String/Int/Float/Asset` (Enter — commit, Esc — cancel, Backspace —
+  удалить). Цвет — `#RRGGBB`/`#RRGGBBAA` (решётка необязательна, нижний регистр).
+  `f` включает фильтр по label/id (Enter применить, Esc очистить); пока
+  `inspector_typing()` (редактор или фильтр), ввод не уходит клиенту.
+  `Ctrl+Z`/`Ctrl+Y` — undo/redo правок инспектора. Мышь выбирает строки,
+  повторный клик активирует атрибут; клики внутри overlay не уходят клиенту.
+  Source-правки идут через `set_inspector_attribute` (inline + autosave),
+  computed не сохраняется; `*` отмечает override. История undo — in-memory,
+  максимум 128, только правки инспектора (Lua `set` не записывается).
+  `List/Map` только читаются. Не добавляй отдельный привилегированный UI-слой.
+- **Hit-test: topmost = максимальный `(z, id)`.** `topmost_object` сортирует
+  окна по `(z, id)`, поэтому явный `set_z` поднимает окно выше; при равном z
+  побеждает более новый `ObjectId`. Не обходи дерево в другом месте. Клик по
+  окну двигает keyboard focus, координаты указателя переводятся в surface-local.
+- **Интерактивные окна — политика в Lua, Rust применяет координаты.** Заголовок,
+  края и минимальные размеры определяет `wm.behavior("window", ...)` в
+  `assets/default.lua`; обработчик возвращает `{ capture = true, rect = {...} }`.
+  Rust только hit-test'ит, шлёт `pointer_*` и применяет `rect`; захваченный
+  объект получает `pointer_move`/`pointer_up` до отпускания вне своего rect.
+  `event.screen` даёт размер root, `event.local_x`/`event.local_y` — координаты
+  внутри объекта. Толщина края — стилевой атрибут `window.resize_grip` (по
+  умолчанию 16 logical px, минимум 6), верхняя кромка принадлежит заголовку.
+  `Workspace.drag` и `interaction.rs` удалены — не возвращай зоны/кламп в Rust.
+  При ресайзе `Protocol::configure_window` шлёт `xdg_toplevel.configure` с новым
+  размером (throttle по последнему размеру), иначе клиентская текстура просто
+  растягивается и шрифт мылится.
+  Нажатие на клиентское окно фокусирует и поднимает его только если этого
+  потребовал Lua-обработчик (`focus=true`/`raise=true`); попапы не поднимаются
+  этим путём. Оформление окна (заголовок, рамка, фокусная подсветка, текстура
+  клиента) целиком задаётся `wm.behavior("window", { draw = ... })` в
+  `assets/default.lua`; `Workspace::scene` больше не имеет отдельной ветки для
+  клиентских окон. Обычная рамка — `border_color`/`border_width`, фокусная —
+  `focus_border`/`focus_width` из стиля. Кнопки titlebar (minimize/maximize/
+  close) — те же Lua-команды `draw`; их прямоугольники считает
+  `window_buttons(self)`, а `on_pointer_down` проверяет их до drag/resize и
+  возвращает соответствующие `windows`-действия. Не переноси эту геометрию в Rust.
+  `Alt+F4`/`Alt+Tab`/`Alt+1..9`/`Alt+F9`/`Alt+F10` не хардкодятся в Rust:
+  дефолтный `wm.global` возвращает `windows`-действия, а
+  `Protocol::drain_window_requests` шлёт `xdg_toplevel.close` через
+  `State.toplevels` и конфигурирует изменённые размеры. После dispatch
+  `sync_keyboard_focus_if_changed` зеркалит Lua-фокус в Smithay. Окно должно
+  оставаться в `toplevels` до `toplevel_destroyed`.
+- **Курсор — оверлей композитора.** Две заглушки-квада (тёмная рамка + светлое
+  тело) добавляются после `Workspace::scene` с `z = i32::MAX`; системный курсор
+  скрыт через `window.set_cursor_visible(false)`, видимость переключают
+  `CursorEntered`/`CursorLeft` (`App.cursor_visible`). Нет темы и
+  картинки-ассета — не считай это багом.
+- **Popup — обычный объект сцены.** `new_popup` находит родителя через
+  `get_parent_surface` + `windows`, строит rect из `positioner.get_geometry()`
+  относительно родителя, вызывает `Shell::spawn_popup`, кладёт z =
+  `parent.z + popup.z_offset` (стилевой атрибут, по умолчанию 1000) и шлёт
+  `send_configure`. `popup_destroyed` удаляет объект и
+  mapping. Popup живёт в том же `windows: HashMap<WlSurface, ObjectId>`, поэтому
+  shm-текстура, commit и hit-test работают без отдельного пути. Popup grab
+  хранится в `State.popup_grab`: `grab` фокусирует popup, клик вне его rect
+  шлёт `send_popup_done` и возвращает фокус родителю, `popup_destroyed` чистит
+  grab. Pointer constraints (locked/confined) реализованы в `compositor.rs`:
+`zwp_pointer_constraints_v1`, `State.constraints`, clamp/freeze в `pointer_motion`,
+popup grab имеет приоритет. IME реализован: `zwp_text_input_manager_v3` +
+`zwp_input_method_manager_v2`, фокус синхронизируется через
+`State::set_keyboard_focus`/`FocusState`; Smithay пересылает commit/preedit,
+своего IME UI нет.
+- **Layer-shell — такие же объекты сцены, без привилегированного слоя.**
+  `zwlr_layer_shell_v1` регистрируется через `WlrLayerShellState` в `State`.
+  `new_layer_surface` выбирает output (явный `wl_output`, иначе output под
+  курсором/ближайший/первый), создаёт объект типа `layer` под root, кладёт
+  surface→object в `State.windows` и запись в `State.layers`. Поэтому
+  shm-capture, commit, текстура, hit-test и frame callbacks идут общим путём, а
+  рисует объект обычный fallback `push_object` + `push_surface`.
+  Геометрия — чистая `layer_placement` (`output rect` + anchor + margin +
+  requested size; margin только у заякоренных краёв, размер клампится, 0 =
+  половина, оба параллельных якоря = растянуть). Z задаётся только слоем:
+  desktop-фон `-10000`, `background -2000`, `bottom -1000`, окна `0`, панель
+  `1000`, `top 2000`, `overlay 9000`, инспектор `10000`, курсор `i32::MAX`.
+  Initial configure уходит на первом commit (клиент успевает прислать set_*),
+  `ack_configure` и последующие commit пересчитывают rect и шлют новый
+  configure только при смене выбранного размера; `set_layer` меняет z; surface
+  без buffer скрыт и не участвует в hit-test. Resize единственного
+  window-выхода идёт через `Protocol::resize_output` (обновляет rect/mode и
+  пересчитывает layer-геометрию).
+  Схема `layer`: `namespace`, `layer`, `anchors` (`top|left|...`),
+  `margin_top|right|bottom|left`, `exclusive_zone` (-1 dont-care, 0 neutral,
+  >0 exclusive), `exclusive_edge`, `exclusive_inset` (дистанция с margin),
+  `keyboard_interactivity`, `output`. Protocol-значения пишутся как source
+  (как `title`/`app_id`), Lua читает их из layout-снапшота.
+  **Exclusive zone не двигает окна в Rust** — это политика Lua.
+  Keyboard: `exclusive` на `top`/`overlay` фокусируется при появлении buffer;
+  `none` не фокусируется кликом; `ondemand` отложен (клик фокусирует, но
+  автоматической политики нет). Layer popup создаётся через
+  `WlrLayerShellHandler::new_popup` и общий popup-путь: xdg `get_popup` с
+  parent=nil видит родителя только после layer `get_popup`.
+  При hot reload `State.layers` переживает пересборку, object id
+  переставляется из `State.windows`; `layer_destroyed`/`destroyed` чистят
+  mapping, grab и keyboard focus.
+- **XWayland — обычные объекты `window`.** `crates/ouroboroswm/src/xwayland.rs`
+  владеет `XWayland`, `X11Wm` и calloop-циклом X11-событий; фронтенды
+  (`--compositor`, `--window`, `--drm`) вызывают `Protocol::start_xwayland()` и
+  `poll_xwayland()` каждый тик, поэтому X11 не блокирует Wayland. `X11Wm`
+  стартует из `XWaylandEvent::Ready`. Каждый managed X11-объект создаётся через
+  `Shell::spawn_window`, получает `window_open`/`window_restore`, имя
+  `window:<class|instance|title>` и атрибуты `title`/`app_id` из
+  `property_notify`. `XWaylandShellState`/`surface_associated` связывают
+  `WlSurface` с `X11Surface`; только после этого commit/`shm`-текстура идут
+  общим путём через `State.windows`. Фокус — `FocusTarget::{Wayland,X11}`:
+  `X11Surface` реализует `KeyboardTarget`/`PointerTarget`, поэтому ввод нельзя
+  отправлять на его `wl_surface`. Lua-close и `Alt+F4` идут в
+  `X11Surface::close`; `configure_request` чтит явный размер клиента, но
+  позицию оставляет Lua. При hot reload X11-объекты входят в снапшот, включая
+  ещё не связанные с `wl_surface`; на выходе XWayland объекты удаляются, а
+  `X11Wm` не дропается до конца `State`, чтобы поздний commit не паниковал в
+  `xwm_state`. DnD для X11 проксируется, Wayland-DnD не реализован (нет
+  `wl_data_device_manager`).
+- **Screencopy — `zwlr_screencopy_unstable_v1`, только wl_shm.**
+  `ScreencopyState::new` регистрирует глобал версии 3 в `Protocol::new_inner`,
+  поэтому он есть на `--compositor`, `--window` и `--drm`. Клиент получает
+  `buffer`/`buffer_done` с `argb8888`; `copy`/`copy_with_damage` только ставит
+  кадр в очередь, а фронтенд после презентации рендерит регион вывода
+  (`output.rect + region`) тем же `SceneRenderer` в `OffscreenTarget` и копирует
+  пиксели в shm внутри `with_buffer_contents_mut`, затем вызывает `release()`.
+  `overlay_cursor` учитывается: курсор добавляется только при ненулевом флаге и
+  видимом курсоре. `copy_with_damage` отвечает сразу и присылает damage на весь
+  регион (внешнего damage-события он не ждёт). linux-dmabuf не рекламируется.
+  `--compositor` лениво создаёт offscreen-контекст при первом `copy` и держит
+  последний shm-кадр каждого объекта; без Vulkan кадры получают `failed`, а
+  композитор продолжает работу. Неверный буфер/размер — `failed`, повторный
+  `copy` — protocol error `already_used`. В `--window`/`--drm` захват идёт после
+  `present`, чтобы не задерживать видимый кадр.
+- **Frame pacing: idle-кадры не презентуются.** `Presenter` держит
+  `DamageTracker` + `dirty`-флаги `Protocol`/`State`; `prepare` возвращает
+  `Ok(None)`, если ничего не изменилось, и frontends пропускают `present`
+  (и frame callbacks). Любой ввод, commit, создание/удаление поверхности,
+  смена конфига и движение курсора (старый+новый rect) помечают damage. Не
+  вызывай `present` безусловно по таймеру. Сейчас damage только гейтит кадр:
+  сцена всё ещё перерисовывается целиком, инкрементальный present не сделан.
+- **Frame callbacks — только после успешного `present`.** `Protocol::
+  send_frame_callbacks` вручную обходит `with_surface_tree_downward` и вызывает
+  `frame_callbacks.drain(..).done(time)` после `Ok(())` из `Swapchain::present`;
+  на `SwapchainOutOfDate`/ошибке не отправляй. Не используй
+  `send_frames_surface_tree`: забранный до `on_commit_buffer_handler` буфер
+  делает surface «unmapped» для Smithay, и все callbacks молча теряются —
+  клиент зависает. Время — `start.elapsed().as_millis()`. Скрытые/свёрнутые
+  окна callbacks не получают: проверяй `tree.object(...).visible()` перед
+  отправкой, иначе клиент продолжает анимироваться в фоне.
+- GPU-smoke-тест в `renderer` пропускается, если нет Vulkan loader/device;
+  не делай его обязательным для headless CI.
+- **Hot-reload:** собери новое состояние, провалидируй, затем атомарно подмени;
+  ошибка — last-known-good конфиг. Базовый файл — `$XDG_CONFIG_HOME/ouroboroswm/
+  init.lua` (или `OUROBOROSWM_CONFIG`), при отсутствии берётся встроенный
+  `assets/default.lua`. mtime опрашивается в event loop; при перезагрузке
+  клиентские поверхности восстанавливаются по типу/имени/атрибутам, поэтому
+  окна не теряются, а `pending`-кадры сбрасываются.
+- **Autosave — отдельный `user.json`.** Правки инспектора пишутся по имени
+  объекта в sidecar рядом с конфигом (temp + rename, debounce в `settings.rs`),
+  а не в Lua и не в computed. Имя нужно для персистентности: безымянные объекты
+  переживут только сессию. При старте sidecar накладывается inline-правками
+  поверх каскада. Клиентские окна получают имя `window:<app_id>` в `commit`,
+  чтобы правки инспектора переживали перезапуск; несколько окон одного app_id
+  делят overrides.
+- Не блокируй calloop event loop: тяжёлое — в отдельные потоки/задачи.
+- Публичный API ядра меняй только при реальной потребности, не ради одного
+  потребителя. Новые зависимости — только под конкретную задачу (YAGNI).
+
+## TDD
+
+- Сначала падающий тест, потом реализация. Багфикс начинается с регрессионного теста.
+- Юнит-тесты — рядом с модулем (`#[cfg(test)]`), интеграционные — в `tests/`.
+- Каскад — golden-тесты computed-стилей; layout-модули гоняй через реальный `mlua`,
+  не мокай его.
+- Тестируй на чистых данных то, что не требует GPU/DRM: дерево, реестр атрибутов,
+  каскад, layout, `ui`-декларации, autosave, разбор конфига, инспектор.
+- Тонкие обёртки над Smithay/Vulkan покрывай smoke-тестом, а не моками ради
+  покрытия.
+
+## Проверка
+
+Рутинные прогоны вынесены в скиллы: `verify` (fmt/clippy/тесты, точечные
+фильтры, смоук композитора) и `shaders` (офлайн-сборка и `spirv-val`). Не
+дублируй их команды вручную и не выдумывай имена пакетов — смотри
+`crates/*/Cargo.toml`.
+
+GPU-тесты `renderer` пропускаются, если нет Vulkan loader/device; это норма, а
+не повод ставить `#[ignore]`.
+
+Реальная сессия требует DRM/TTY и прав; для разработки используй winit/headless
+бэкенд Smithay.
+
+Запуск:
+
+```sh
+cargo run -p ouroboroswm                   # демо-сборка графа объектов
+cargo run -p ouroboroswm -- --window       # nested winit-окно + Vulkan swapchain
+cargo run -p ouroboroswm -- --drm          # прямой DRM/KMS + Vulkan display plane
+cargo run -p ouroboroswm -- --compositor   # headless Wayland-сокет, печатает WAYLAND_DISPLAY
+cargo run -p ouroboroswm -- --capture frame.ppm  # кадр с shm-буфером клиента
+cargo run -p ouroboroswm -- --check-config path.lua
+cargo run -p ouroboroswm -- --dump-frame frame.ppm  # offscreen-кадр desktop+panel+window
+```
+
+`--window` и `--drm` — режимы с живым выводом: `--window` создаёт окно winit,
+Vulkan surface/swapchain и презентует тот же `Scene`; `--drm` открывает DRM и
+ввод через libseat, строит `VK_KHR_display` surface через
+`VK_EXT_acquire_drm_display` и презентует на KMS. Оба печатают
+`WAYLAND_DISPLAY` для клиентов. `--drm` требует активный seat/VT и работающий
+seatd или logind; при ошибке libseat падает до Vulkan с подсказкой.
+`OUROBOROSWM_DRM_DIRECT=1` — прямой TTY-путь без seat-менеджера. Scanout и
+VT pause/resume на свободном VT не покрыты автотестами.
+`--window` подстраивает размер сцены: `Resized` пересчитывает root/panel через
+`Workspace::resize`, клампит курсор и пересоздаёт swapchain; окна клиентов не
+масштабируются — раскладка принадлежит Lua.
+`--compositor`, `--window` и `--drm` также запускают XWayland (если `Xwayland`
+есть в `PATH`) и печатают `DISPLAY`; при отсутствии бинаря композитор
+продолжает без X11. `--capture` XWayland не стартует.
+
+`--dump-frame` и `--capture` — способы увидеть пиксели без output-бэкенда:
+рендерят `Scene` через Vulkan и пишут бинарный PPM. `--capture` ждёт первый
+shm-commit, затем ~400 мс собирает свежие кадры и пишет последний. Для смоука
+есть `crates/ouroboroswm/examples/shm_client.rs`
+(`cargo run -p ouroboroswm --example shm_client`). `kitty` тоже отдаёт `wl_shm`
+(композитор не рекламирует dmabuf), поэтому его содержимое попадает в кадр, но
+первый commit может быть только фоном. `--compositor` остаётся протокольным:
+принимает клиентов и xdg-toplevel, но без output и ввода. Это ожидаемый этап,
+а не баг.
+
+Тестовые SPIR-V лежат в `crates/renderer/tests/shaders/` вместе с исходниками.
+Пересобирай офлайн и коммить оба файла:
+
+```sh
+glslc -fshader-stage=vert -O -o basic.vert.spv basic.vert
+glslc -fshader-stage=frag -O -o basic.frag.spv basic.frag
+glslc -fshader-stage=vert -O -o textured.vert.spv textured.vert
+glslc -fshader-stage=frag -O -o textured.frag.spv textured.frag
+```
+
+## Открытые вопросы
+
+Пока не решены и требуют вопроса перед реализацией: multi-GPU, HDR, формат IPC
+для внешнего инспектора, политика фокуса.
+
+## Инженерные правила
+
+SOLID (SRP, OCP, DIP), DRY, KISS, YAGNI, composition вместо наследования,
+separation of concerns. Fail Fast: валидируй конфиг, атрибуты и SPIR-V на границе,
+возвращай `Result` с контекстом, не глотай ошибки. Исключение — геометрия layout:
+по решению пользователя ядро её не валидирует. Measure First: сначала профиль
+(frame time, damage, аллокации), потом оптимизация.

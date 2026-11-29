@@ -1,0 +1,135 @@
+---
+name: Verify
+description: Прогнать проверки OuroborosWM — fmt, clippy, все тесты или точечный пакет/тест. Использовать перед коммитом, после правок в crates/*, при запросах «прогони тесты», «проверь сборку», «всё зелёное?».
+---
+
+# Verify
+
+Порядок важен: сначала форматирование, потом clippy, потом тесты. Не считай
+сборку зелёной, если clippy упал.
+
+## Полный прогон
+
+```sh
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+Если `fmt --check` упал — выполни `cargo fmt --all` и повтори проверку. Не
+правь форматирование вручную.
+
+## Точечно
+
+```sh
+cargo test -p ouroboroswm-core
+cargo test -p ouroboroswm-renderer --all-targets
+cargo test -p ouroboroswm-renderer offscreen -- --nocapture
+cargo test -p ouroboroswm-style cascade -- --nocapture
+cargo test -p ouroboroswm-ui --all-targets
+cargo test -p ouroboroswm-inspect --all-targets
+cargo test -p ouroboroswm inspector -- --nocapture
+```
+
+Инспектор покрыт unit-тестами `demo.rs`: иерархия/fold, скролл, source/computed,
+фильтр, undo/redo, текстовый редактор. Визуальный смоук — `--drm` в свободном
+TTY или `--window`; автоматического скриншота нет.
+
+Имя пакета = `ouroboroswm-<crate>`; бинарник — `ouroboroswm`. Фильтр после `-p`
+идёт как подстрока имени теста.
+
+## Что считать нормой
+
+- GPU-тесты `renderer` (реальный Vulkan instance/pipeline/offscreen) при
+  отсутствии loader/device печатают `skipping ... Vulkan test` и проходят.
+  Это не ошибка и не повод ставить `#[ignore]`.
+- `--compositor` — протокольный этап: сокет и xdg-toplevel без рендера/ввода.
+  Его падение — баг, отсутствие картинки — нет.
+- Тесты не должны требовать DRM/TTY; для GPU достаточно доступного ICD.
+
+## Смоук композитора
+
+```sh
+cargo run -p ouroboroswm -- --check-config assets/default.lua
+cargo run -p ouroboroswm -- --dump-frame /tmp/opencode/frame.ppm
+timeout 2 cargo run -p ouroboroswm -- --compositor
+```
+
+`--dump-frame` использует реальный Vulkan; при отсутствии loader/device это
+ошибка, а не скип. Проверь размер файла (P6 header + width*height*3). Второй
+смоук печатает `WAYLAND_DISPLAY`; `timeout` завершает его с кодом 124 — это
+ожидаемо. Клиента запускай с этим `WAYLAND_DISPLAY`, например
+`WAYLAND_DISPLAY=wayland-N kitty --class smoke`.
+
+## Смоук shm → кадр
+
+`kitty` тоже работает через `wl_shm`, потому что композитор не рекламирует
+dmabuf, но его первый кадр может быть только фоном. `--capture` ждёт первый
+commit, затем ещё ~400 мс собирает свежие кадры и пишет последний. Для
+стабильного смоука используй пример-клиент:
+
+```sh
+cargo build -p ouroboroswm --example shm_client
+rm -f /tmp/opencode/cap.out /tmp/opencode/cap.ppm
+timeout 15 target/debug/ouroboroswm --capture /tmp/opencode/cap.ppm > /tmp/opencode/cap.out 2>&1 &
+pid=$!
+for i in $(seq 1 50); do grep -q listening /tmp/opencode/cap.out && break; sleep 0.1; done
+sock=$(sed -n 's/.*listening on \([^ ]*\).*/\1/p' /tmp/opencode/cap.out | head -1)
+WAYLAND_DISPLAY=$sock timeout 8 target/debug/examples/shm_client
+wait $pid
+```
+
+Композитор пишет PPM и выходит после первого shm-commit + короткого settle
+(последний полученный кадр). Проверь, что окно (100,100) красное, панель сверху
+тёмная, фон снаружи другой:
+
+```sh
+python3 - <<'PY'
+from pathlib import Path
+p=Path('/tmp/opencode/cap.ppm').read_bytes(); w,h=map(int,p.split(b'\n',3)[1].split()); d=p.split(b'\n',3)[3]
+px=lambda x,y: tuple(d[(y*w+x)*3:(y*w+x)*3+3])
+print(px(101,101), px(5,5), px(950,700))
+PY
+```
+
+Не выдумывай имена пакетов и фич: смотри `crates/*/Cargo.toml`.
+
+## Смоук окна (winit + swapchain)
+
+```sh
+cargo build -p ouroboroswm --example shm_client
+rm -f /tmp/opencode/win.out
+timeout 20 target/debug/ouroboroswm --window > /tmp/opencode/win.out 2>&1 &
+pid=$!
+for i in $(seq 1 50); do grep -q windowed /tmp/opencode/win.out && break; sleep 0.1; done
+sock=$(sed -n 's/.*WAYLAND_DISPLAY=\([^ ]*\).*/\1/p' /tmp/opencode/win.out | head -1)
+WAYLAND_DISPLAY=$sock timeout 8 target/debug/examples/shm_client
+sleep 1
+kill -0 $pid && echo "compositor alive"
+kill $pid; wait $pid 2>/dev/null
+cat /tmp/opencode/win.out
+```
+
+Успех: клиент печатает `configured` → `buffer committed` → `done`, композитор
+жив, в выводе нет Vulkan/swapchain ошибок. `grim`/`grimshot` в окружении нет,
+поэтому пиксельная проверка окна не обязательна; для неё используй внешний
+скриншот-инструмент, не добавляй зависимость в проект.
+
+## Смоук конфига и hot-reload
+
+```sh
+mkdir -p /tmp/opencode/owm
+cp assets/default.lua /tmp/opencode/owm/init.lua
+rm -f /tmp/opencode/owm/reload.out
+OUROBOROSWM_CONFIG=/tmp/opencode/owm/init.lua \
+  timeout 12 target/debug/ouroboroswm --compositor > /tmp/opencode/owm/reload.out 2>&1 &
+sleep 2
+printf '\n-- reload probe\n' >> /tmp/opencode/owm/init.lua
+sleep 2
+grep -q 'reloaded config' /tmp/opencode/owm/reload.out
+```
+
+Успех: в логе есть `reloaded config /tmp/opencode/owm/init.lua`, процесс жив.
+Ошибка Lua в файле не должна ронять композитор: в логе будет ошибка, а старое
+состояние останется. Sidecar `user.json` пишется только через
+`Workspace::set_style_attribute`/`save_overrides_now`; вручную его не редактируй.

@@ -1,0 +1,560 @@
+//! Real DRM/KMS output frontend.
+//!
+//! The backend crate owns DRM master acquisition, KMS snapshots/restoration,
+//! `VK_KHR_display` acquisition and libinput. This module is the composition
+//! root: it feeds the same `Protocol`/`Workspace`/`SceneRenderer` pipeline used
+//! by the windowed backend and presents through the same Vulkan `Swapchain`.
+//! There is no GLES/EGL fallback; if Vulkan display is unavailable, startup
+//! fails with an actionable error.
+
+use std::error::Error;
+use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+use ouroboroswm_backend_drm::login::LoginSession;
+use ouroboroswm_backend_drm::vulkan;
+use ouroboroswm_backend_drm::{
+    ConnectorCandidate, DrmSession, InputEvent, LibinputPump, ModeCandidate, SessionBackend,
+};
+use ouroboroswm_core::Rect;
+use ouroboroswm_renderer::{SceneRenderer, Swapchain, VulkanContext};
+use smithay::backend::session::Event as SessionEvent;
+use smithay::backend::session::libseat::LibSeatSession;
+use smithay::reexports::calloop::EventLoop;
+
+use crate::compositor::{OutputInfo, Protocol, global_bounds, left_to_right_positions};
+use crate::demo::DesktopConfig;
+use crate::presenter::{Presenter, present_scene};
+use crate::settings::ConfigInput;
+
+const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+const RESUME_INTERVAL: Duration = Duration::from_millis(500);
+
+pub fn run(desktop: &DesktopConfig, config: &ConfigInput) -> Result<(), Box<dyn Error>> {
+    let seat = std::env::var("XDG_SEAT").unwrap_or_else(|_| "seat0".to_owned());
+    let direct = std::env::var_os("OUROBOROSWM_DRM_DIRECT").is_some_and(|value| value != "0");
+    let (session_backend, session_loop) = if direct {
+        (SessionBackend::direct(), None)
+    } else {
+        let (session, notifier) = LibSeatSession::new().map_err(|error| {
+            io::Error::other(format!(
+                "cannot open a libseat session ({error}). Start seatd or logind and ensure \
+                 XDG_RUNTIME_DIR is set, or set OUROBOROSWM_DRM_DIRECT=1 for a direct TTY run"
+            ))
+        })?;
+        let event_loop = EventLoop::<Vec<SessionEvent>>::try_new()?;
+        event_loop
+            .handle()
+            .insert_source(notifier, |event, (), events| events.push(event))?;
+        (SessionBackend::libseat(session), Some(event_loop))
+    };
+    let session = if session_backend.is_libseat() {
+        DrmSession::open_with_session(&seat, session_backend.clone())?
+    } else {
+        DrmSession::open(&seat)?
+    };
+    let selected = session.select_outputs()?;
+    let connectors: Vec<ConnectorCandidate> = selected
+        .iter()
+        .map(|output| output.connector.clone())
+        .collect();
+    let requested_modes: Vec<ModeCandidate> = selected.iter().map(|output| output.mode).collect();
+
+    let extensions = vulkan::required_instance_extensions();
+    let (entry, instance) = VulkanContext::create_instance(&extensions).map_err(|error| {
+        std::io::Error::other(format!(
+            "Vulkan-native DRM output is unavailable: {error}. --drm requires \
+             VK_KHR_display + VK_EXT_acquire_drm_display; there is no GLES/EGL fallback"
+        ))
+    })?;
+    let requests: Vec<vulkan::AcquireRequest<'_>> = connectors
+        .iter()
+        .zip(&requested_modes)
+        .map(|(connector, mode)| vulkan::AcquireRequest { connector, mode })
+        .collect();
+    let targets = vulkan::acquire_displays(&entry, &instance, session.card(), &requests)?;
+    if !vulkan::same_physical_device(&targets) {
+        return Err(io::Error::other(
+            "DRM outputs map to different Vulkan physical devices; multi-GPU output is not \
+             supported, connect every output to one GPU",
+        )
+        .into());
+    }
+    let first = targets
+        .first()
+        .ok_or_else(|| io::Error::other("no DRM display target was acquired"))?;
+    let surface = first.create_surface(&entry, &instance)?;
+    let context = VulkanContext::from_instance_on_device(
+        entry,
+        instance,
+        first.physical_device,
+        Some(surface),
+    )?;
+    // The renderer, swapchains and display surfaces must outlive each other for
+    // the whole process. This is the same single-context leak the winit backend
+    // uses; VT resume recreates only surfaces/swapchains, never this context.
+    let context: &'static VulkanContext = Box::leak(Box::new(context));
+
+    // One global desktop: outputs are viewports arranged left-to-right in the
+    // deterministic selection order. Lua still owns all window placement.
+    let sizes: Vec<(i32, i32)> = targets
+        .iter()
+        .map(|target| (target.mode.width as i32, target.mode.height as i32))
+        .collect();
+    let positions = left_to_right_positions(&sizes);
+    let rects: Vec<Rect> = targets
+        .iter()
+        .zip(&positions)
+        .map(|(target, position)| {
+            Rect::new(
+                position.0 as f32,
+                position.1 as f32,
+                target.mode.width as f32,
+                target.mode.height as f32,
+            )
+        })
+        .collect();
+    let bounds = global_bounds(&rects);
+    let mut desktop = desktop.clone();
+    desktop.width = bounds.width;
+    desktop.height = bounds.height;
+
+    let outputs: Vec<OutputInfo> = selected
+        .iter()
+        .zip(&targets)
+        .zip(&positions)
+        .map(|((output, target), position)| OutputInfo {
+            name: output.connector.name.clone(),
+            make: "OuroborosWM".to_owned(),
+            model: output.connector.name.clone(),
+            physical_size: output.connector.size_mm.map_or((0, 0), |(width, height)| {
+                (
+                    i32::try_from(width).unwrap_or(i32::MAX),
+                    i32::try_from(height).unwrap_or(i32::MAX),
+                )
+            }),
+            position: *position,
+            width: target.mode.width as i32,
+            height: target.mode.height as i32,
+            refresh: i32::try_from(target.mode.refresh_mhz).unwrap_or(60_000),
+        })
+        .collect();
+    // Output frontends must copy client shm buffers into textures.
+    let mut protocol = Protocol::new_configured_multi(
+        &desktop,
+        true,
+        &outputs,
+        config.source.clone(),
+        &config.paths,
+        config.overrides.clone(),
+    )?;
+
+    let summary = protocol
+        .outputs()
+        .iter()
+        .map(|entry| {
+            format!(
+                "{} ({}x{}@{:.3} Hz at {}, {})",
+                entry.output.name(),
+                entry.info.width,
+                entry.info.height,
+                f64::from(entry.info.refresh) / 1000.0,
+                entry.info.position.0,
+                entry.info.position.1,
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+    println!(
+        "OuroborosWM DRM — {} on {} ({}x{} global) — WAYLAND_DISPLAY={}",
+        summary,
+        session.device_path().display(),
+        desktop.width,
+        desktop.height,
+        protocol.socket_name(),
+    );
+    if let Err(error) = protocol.start_xwayland() {
+        eprintln!("XWayland unavailable, continuing without X11 support: {error}");
+    }
+
+    let gpu = Gpu::new(context, &targets)?;
+    let input = LibinputPump::new_with_session(&seat, session_backend)?;
+
+    let terminate = Arc::new(AtomicBool::new(false));
+    for signal in [
+        signal_hook::consts::SIGINT,
+        signal_hook::consts::SIGTERM,
+        signal_hook::consts::SIGHUP,
+    ] {
+        signal_hook::flag::register(signal, Arc::clone(&terminate))?;
+    }
+
+    let mut presenter = Presenter::default();
+    presenter.set_cursor_visible(true);
+
+    let app = DrmApp {
+        desktop,
+        protocol,
+        connectors,
+        requested_modes,
+        context,
+        targets,
+        gpu: Some(gpu),
+        presenter,
+        input,
+        login: LoginSession::current(),
+        session,
+        session_loop,
+        terminate,
+        paused: false,
+        displays_acquired: true,
+        last_present: Instant::now(),
+        last_resume: Instant::now(),
+    };
+    app.run()
+}
+
+/// All swapchains plus the one scene renderer shared by every output.
+struct Gpu {
+    swapchains: Vec<Swapchain<'static>>,
+    renderer: SceneRenderer<'static>,
+}
+
+impl Gpu {
+    fn new(
+        context: &'static VulkanContext,
+        targets: &[vulkan::DisplayTarget],
+    ) -> Result<Self, Box<dyn Error>> {
+        let mut swapchains = Vec::with_capacity(targets.len());
+        let mut format = None;
+        for target in targets {
+            let surface = target.create_surface(context.entry(), context.instance())?;
+            let swapchain =
+                match Swapchain::new(context, surface, target.mode.width, target.mode.height) {
+                    Ok(swapchain) => swapchain,
+                    Err(error) => {
+                        vulkan::destroy_surface(context.entry(), context.instance(), surface);
+                        return Err(error.into());
+                    }
+                };
+            match format {
+                Some(expected) if swapchain.format() != expected => {
+                    return Err(io::Error::other(format!(
+                        "all DRM outputs must share one Vulkan format; `{}` reports {:?}, \
+                         expected {:?}",
+                        target.connector_name,
+                        swapchain.format(),
+                        expected,
+                    ))
+                    .into());
+                }
+                None => format = Some(swapchain.format()),
+                _ => {}
+            }
+            swapchains.push(swapchain);
+        }
+        let format = format.ok_or_else(|| io::Error::other("no DRM output was acquired"))?;
+        let renderer = SceneRenderer::new(context, format)?;
+        Ok(Self {
+            swapchains,
+            renderer,
+        })
+    }
+}
+
+struct DrmApp {
+    desktop: DesktopConfig,
+    protocol: Protocol,
+    connectors: Vec<ConnectorCandidate>,
+    requested_modes: Vec<ModeCandidate>,
+    context: &'static VulkanContext,
+    targets: Vec<vulkan::DisplayTarget>,
+    gpu: Option<Gpu>,
+    presenter: Presenter,
+    input: LibinputPump,
+    login: Option<LoginSession>,
+    terminate: Arc<AtomicBool>,
+    paused: bool,
+    displays_acquired: bool,
+    last_present: Instant,
+    last_resume: Instant,
+    /// Declared before `session_loop` so device fds close while the libseat
+    /// notifier (which owns the seat) is still alive.
+    session: DrmSession,
+    /// libseat event source; `None` in direct mode.
+    session_loop: Option<EventLoop<'static, Vec<SessionEvent>>>,
+}
+
+impl DrmApp {
+    fn run(mut self) -> Result<(), Box<dyn Error>> {
+        while !self.terminate.load(Ordering::Relaxed) {
+            self.poll_session()?;
+            if let Err(error) = self.protocol.poll_config() {
+                eprintln!("config reload failed: {error}");
+            }
+            if let Err(error) = self.protocol.state.workspace.autosave_tick() {
+                eprintln!("autosave failed: {error}");
+            }
+            if self.protocol.take_reloaded() {
+                self.presenter.clear_textures();
+                self.presenter.invalidate_full();
+            }
+            self.protocol.poll()?;
+            self.protocol.poll_xwayland();
+
+            if self.paused {
+                self.try_resume();
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
+
+            if !self.session_active() {
+                self.pause();
+                continue;
+            }
+
+            let width = self.desktop.width.max(1.0) as u32;
+            let height = self.desktop.height.max(1.0) as u32;
+            for event in self.input.dispatch(width, height)? {
+                self.handle_input(event);
+            }
+
+            if self.last_present.elapsed() >= FRAME_INTERVAL {
+                self.last_present = Instant::now();
+                self.present();
+            }
+            // Input and protocol polling stay responsive while active, but an
+            // idle desktop should not wake up at 250 Hz just to find no damage.
+            let idle = !self.presenter.needs_frame(&self.protocol);
+            std::thread::sleep(Duration::from_millis(if idle { 12 } else { 4 }));
+        }
+
+        self.shutdown();
+        Ok(())
+    }
+
+    fn session_active(&self) -> bool {
+        if self.session.is_managed() {
+            self.session.is_active()
+        } else {
+            self.login.as_ref().is_none_or(LoginSession::is_active)
+        }
+    }
+
+    /// Drains libseat enable/disable events. They are what trigger VT
+    /// pause/resume; polling `is_active` alone is not enough because libseat
+    /// must acknowledge the seat event.
+    fn poll_session(&mut self) -> Result<(), Box<dyn Error>> {
+        let mut events = Vec::new();
+        if let Some(event_loop) = self.session_loop.as_mut() {
+            event_loop.dispatch(Duration::ZERO, &mut events)?;
+        }
+        for event in events {
+            match event {
+                SessionEvent::PauseSession => {
+                    println!("OuroborosWM DRM — session paused");
+                    self.pause();
+                }
+                SessionEvent::ActivateSession => {
+                    println!("OuroborosWM DRM — session activated");
+                    self.last_resume = Instant::now() - RESUME_INTERVAL;
+                    self.try_resume();
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn handle_input(&mut self, event: InputEvent) {
+        match event {
+            InputEvent::Key { keycode, pressed } => self.protocol.key(keycode, pressed),
+            InputEvent::Motion { dx, dy } => {
+                let (x, y) = self.protocol.state.cursor;
+                let (x, y) = self.clamp_cursor(x + dx, y + dy);
+                self.protocol.pointer_motion(x, y);
+            }
+            InputEvent::MotionAbsolute { x, y } => {
+                let (x, y) = self.clamp_cursor(x, y);
+                self.protocol.pointer_motion(x, y);
+            }
+            InputEvent::Button { code, pressed } => {
+                self.protocol.pointer_button(code, pressed);
+            }
+            InputEvent::Axis {
+                horizontal,
+                vertical,
+            } => self.protocol.pointer_axis(horizontal, vertical),
+        }
+    }
+
+    fn clamp_cursor(&self, x: f64, y: f64) -> (f64, f64) {
+        let max_x = f64::from((self.desktop.width - 1.0).max(0.0));
+        let max_y = f64::from((self.desktop.height - 1.0).max(0.0));
+        (x.clamp(0.0, max_x), y.clamp(0.0, max_y))
+    }
+
+    fn present(&mut self) {
+        let result = {
+            let DrmApp {
+                gpu,
+                presenter,
+                protocol,
+                desktop,
+                ..
+            } = self;
+            let Some(gpu) = gpu.as_mut() else {
+                return;
+            };
+            match presenter.prepare(&mut gpu.renderer, protocol, desktop) {
+                Ok(Some(scene)) => present_scene(&gpu.swapchains, &gpu.renderer, protocol, &scene),
+                Ok(None) => Ok(()),
+                Err(error) => {
+                    eprintln!("cannot build DRM scene: {error}");
+                    return;
+                }
+            }
+        };
+        if let Err(error) = result {
+            eprintln!("DRM presentation failed: {error}");
+            self.pause();
+            return;
+        }
+
+        // Screencopy shares the presented scene and texture map. Render after
+        // KMS presentation so a capture never delays the visible frame.
+        let DrmApp {
+            gpu,
+            presenter,
+            protocol,
+            desktop,
+            context,
+            ..
+        } = self;
+        if let Some(gpu) = gpu.as_mut() {
+            presenter.capture_pending(context, &mut gpu.renderer, protocol, desktop);
+        }
+    }
+
+    /// Stops presentation while the session is inactive. KMS is left to the
+    /// VT that took over; the pre-compositor snapshot is restored only on a
+    /// normal, active-session shutdown.
+    fn pause(&mut self) {
+        if self.paused {
+            return;
+        }
+        self.paused = true;
+        self.gpu = None;
+        self.presenter.clear_textures();
+        self.presenter.invalidate_full();
+        self.input.suspend();
+        self.release_displays();
+        self.session.suspend();
+    }
+
+    fn try_resume(&mut self) {
+        if !self.paused || !self.session_active() || self.last_resume.elapsed() < RESUME_INTERVAL {
+            return;
+        }
+        self.last_resume = Instant::now();
+        match self.resume() {
+            Ok(()) => {
+                self.last_present = Instant::now();
+                let outputs = self
+                    .connectors
+                    .iter()
+                    .map(|connector| connector.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                println!("OuroborosWM DRM — session resumed on {outputs}");
+            }
+            Err(error) => eprintln!("cannot resume DRM output: {error}"),
+        }
+    }
+
+    fn resume(&mut self) -> Result<(), Box<dyn Error>> {
+        self.session.acquire_master()?;
+        let requests: Vec<vulkan::AcquireRequest<'_>> = self
+            .connectors
+            .iter()
+            .zip(&self.requested_modes)
+            .map(|(connector, mode)| vulkan::AcquireRequest { connector, mode })
+            .collect();
+        let targets = match vulkan::acquire_displays(
+            self.context.entry(),
+            self.context.instance(),
+            self.session.card(),
+            &requests,
+        ) {
+            Ok(targets) => targets,
+            Err(error) => {
+                self.session.suspend();
+                return Err(error.into());
+            }
+        };
+        if !vulkan::same_physical_device(&targets) {
+            self.release_targets(&targets);
+            self.session.suspend();
+            return Err(io::Error::other(
+                "DRM outputs map to different Vulkan physical devices; multi-GPU output is not \
+                 supported",
+            )
+            .into());
+        }
+        let gpu = match Gpu::new(self.context, &targets) {
+            Ok(gpu) => gpu,
+            Err(error) => {
+                self.release_targets(&targets);
+                self.session.suspend();
+                return Err(error);
+            }
+        };
+        if let Err(error) = self.input.resume() {
+            drop(gpu);
+            self.release_targets(&targets);
+            self.session.suspend();
+            return Err(error.into());
+        }
+        self.targets = targets;
+        self.gpu = Some(gpu);
+        self.displays_acquired = true;
+        self.paused = false;
+        Ok(())
+    }
+
+    fn release_targets(&self, targets: &[vulkan::DisplayTarget]) {
+        for target in targets {
+            if let Err(error) =
+                target.release_display(self.context.entry(), self.context.instance())
+            {
+                eprintln!("cannot release DRM display: {error}");
+            }
+        }
+    }
+
+    fn release_displays(&mut self) {
+        if !self.displays_acquired {
+            return;
+        }
+        self.displays_acquired = false;
+        self.release_targets(&self.targets);
+    }
+
+    fn shutdown(&mut self) {
+        self.protocol.flush_autosave();
+        self.gpu = None;
+        self.presenter.clear_textures();
+        self.release_displays();
+        if let Err(error) = self.session.shutdown() {
+            eprintln!("cannot restore DRM state: {error}");
+        }
+    }
+}
+
+impl Drop for DrmApp {
+    fn drop(&mut self) {
+        // Covers early `?` returns from `run`; all steps are idempotent.
+        self.shutdown();
+    }
+}

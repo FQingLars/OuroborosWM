@@ -1,0 +1,333 @@
+//! Shared frame composition for the windowed and DRM output frontends.
+//!
+//! Both backends upload client shm textures, build the same `Workspace` scene
+//! and cursor overlay, then present through the same Vulkan `Swapchain`. Only
+//! the event loop and surface creation differ.
+
+use std::collections::HashMap;
+use std::error::Error;
+
+use ouroboroswm_core::{ObjectId, Rect};
+use ouroboroswm_renderer::{
+    Color, DamageTracker, Scene, SceneRenderer, Swapchain, TextureId, VulkanContext, VulkanError,
+};
+
+use crate::compositor::Protocol;
+use crate::demo::{DesktopConfig, WindowDraw, quad};
+use crate::screencopy::{capture_bounds, deliver_frame, render_capture};
+
+pub(crate) struct Presenter {
+    textures: HashMap<ObjectId, TextureId>,
+    cursor_visible: bool,
+    damage: DamageTracker,
+    last_cursor: Option<(f64, f64)>,
+    /// The first frame after startup or a renderer rebuild must always draw.
+    force: bool,
+}
+
+impl Default for Presenter {
+    fn default() -> Self {
+        Self {
+            textures: HashMap::new(),
+            cursor_visible: false,
+            damage: DamageTracker::new(),
+            last_cursor: None,
+            force: true,
+        }
+    }
+}
+
+impl Presenter {
+    pub(crate) fn set_cursor_visible(&mut self, visible: bool) {
+        self.cursor_visible = visible;
+    }
+
+    /// Drops texture handles after the renderer itself was recreated.
+    pub(crate) fn clear_textures(&mut self) {
+        self.textures.clear();
+    }
+
+    /// Forces the next frame, e.g. after a swapchain or config rebuild.
+    pub(crate) fn invalidate_full(&mut self) {
+        self.damage.add_full();
+        self.force = true;
+    }
+
+    /// True when a frame would change anything. Also records cursor damage.
+    pub(crate) fn needs_frame(&mut self, protocol: &Protocol) -> bool {
+        self.note_cursor(protocol.state.cursor);
+        self.force || protocol.dirty() || !self.damage.is_empty()
+    }
+
+    fn note_cursor(&mut self, cursor: (f64, f64)) {
+        let current = if self.cursor_visible
+            && cursor.0.is_finite()
+            && cursor.1.is_finite()
+            && cursor.0 >= 0.0
+            && cursor.1 >= 0.0
+        {
+            Some(cursor)
+        } else {
+            None
+        };
+        if current == self.last_cursor {
+            return;
+        }
+        for rect in cursor_damage(self.last_cursor, current) {
+            self.damage.add(rect);
+        }
+        self.last_cursor = current;
+    }
+
+    /// Uploads pending shm frames and builds the composed scene for `desktop`.
+    /// Returns `None` when nothing changed, so callers can skip presentation.
+    pub(crate) fn prepare(
+        &mut self,
+        renderer: &mut SceneRenderer<'_>,
+        protocol: &mut Protocol,
+        desktop: &DesktopConfig,
+    ) -> Result<Option<Scene>, Box<dyn Error>> {
+        self.note_cursor(protocol.state.cursor);
+        if !self.force && !protocol.dirty() && self.damage.is_empty() {
+            return Ok(None);
+        }
+
+        self.upload_pending(renderer, protocol);
+        let mut scene = self.build_scene(renderer, protocol, desktop)?;
+        self.add_cursor(&mut scene, renderer, protocol, desktop);
+
+        self.force = false;
+        let _ = self.damage.take();
+        protocol.clear_dirty();
+        Ok(Some(scene))
+    }
+
+    /// Drains `State::pending` into GPU textures, replacing the previous frame
+    /// of the same object.
+    pub(crate) fn upload_pending(
+        &mut self,
+        renderer: &mut SceneRenderer<'_>,
+        protocol: &mut Protocol,
+    ) {
+        for frame in protocol.state.pending.drain(..) {
+            match renderer.textures_mut().upload(
+                frame.width,
+                frame.height,
+                frame.format,
+                &frame.pixels,
+            ) {
+                Ok(texture) => {
+                    if let Some(old) = self.textures.insert(frame.object, texture) {
+                        renderer.textures_mut().remove(old);
+                    }
+                }
+                Err(error) => eprintln!("cannot upload client frame: {error}"),
+            }
+        }
+    }
+
+    /// Builds the shared global scene without the compositor cursor.
+    ///
+    /// Cursor composition is separate so a screencopy request with
+    /// `overlay_cursor = 0` never contains the cursor even though the presented
+    /// scene does.
+    fn build_scene(
+        &self,
+        renderer: &mut SceneRenderer<'_>,
+        protocol: &mut Protocol,
+        desktop: &DesktopConfig,
+    ) -> Result<Scene, Box<dyn Error>> {
+        let windows: Vec<WindowDraw> = protocol
+            .state
+            .windows
+            .values()
+            .map(|object| WindowDraw::new(*object, self.textures.get(object).copied()))
+            .collect();
+        protocol.state.workspace.ensure_materials(renderer)?;
+        protocol
+            .state
+            .workspace
+            .scene(desktop, &windows, renderer.material())
+    }
+
+    /// Appends the two placeholder cursor quads when the cursor is on screen.
+    fn add_cursor(
+        &self,
+        scene: &mut Scene,
+        renderer: &SceneRenderer<'_>,
+        protocol: &Protocol,
+        desktop: &DesktopConfig,
+    ) {
+        if !self.cursor_visible {
+            return;
+        }
+        let (x, y) = protocol.state.cursor;
+        if !x.is_finite()
+            || !y.is_finite()
+            || x < 0.0
+            || y < 0.0
+            || x >= f64::from(desktop.width)
+            || y >= f64::from(desktop.height)
+        {
+            return;
+        }
+        let material = renderer.material();
+        let [border, body] = cursor_quads(x, y);
+        scene.push(quad(
+            border,
+            Color::new(0.05, 0.05, 0.08, 1.0),
+            material,
+            i32::MAX,
+        ));
+        scene.push(quad(
+            body,
+            Color::new(0.96, 0.96, 0.96, 1.0),
+            material,
+            i32::MAX,
+        ));
+    }
+
+    /// Renders queued `wlr-screencopy` frames from the current composed scene.
+    ///
+    /// Client shm buffers must already be uploaded as textures (through
+    /// [`Presenter::prepare`] or [`Presenter::upload_pending`]). Each request
+    /// is rendered once, into an offscreen target sized to the clipped output
+    /// region, then copied into the client buffer from the event loop (never
+    /// from the protocol handler).
+    pub(crate) fn capture_pending(
+        &mut self,
+        context: &VulkanContext,
+        renderer: &mut SceneRenderer<'_>,
+        protocol: &mut Protocol,
+        desktop: &DesktopConfig,
+    ) {
+        debug_assert!(
+            !protocol.state.screencopy.has_ready() || protocol.state.screencopy.has_pending()
+        );
+        let pending = protocol.state.screencopy.take_ready();
+        if pending.is_empty() {
+            return;
+        }
+
+        // Draw handlers run once per capture batch; only the cursor differs
+        // between `overlay_cursor` requests, so clone the plain scene for that.
+        let plain = match self.build_scene(renderer, protocol, desktop) {
+            Ok(scene) => scene,
+            Err(error) => {
+                eprintln!("screencopy: cannot build scene: {error}");
+                for request in pending {
+                    request.frame.failed();
+                }
+                return;
+            }
+        };
+        let with_cursor =
+            if self.cursor_visible && pending.iter().any(|request| request.overlay_cursor) {
+                let mut scene = plain.clone();
+                self.add_cursor(&mut scene, renderer, protocol, desktop);
+                Some(scene)
+            } else {
+                None
+            };
+
+        for request in pending {
+            let Some(entry) = protocol.state.outputs.get(request.output) else {
+                request.frame.failed();
+                continue;
+            };
+            let bounds = capture_bounds(entry, request.region);
+            let scene = if request.overlay_cursor {
+                with_cursor.as_ref().unwrap_or(&plain)
+            } else {
+                &plain
+            };
+            match render_capture(
+                context,
+                renderer,
+                scene,
+                (bounds.x, bounds.y),
+                request.region.size(),
+            ) {
+                Ok(frame) => deliver_frame(&request, &frame),
+                Err(error) => {
+                    eprintln!("screencopy: cannot render capture: {error}");
+                    request.frame.failed();
+                }
+            }
+        }
+    }
+}
+
+/// Presents the shared global scene to every output and notifies clients only
+/// after all outputs succeeded.
+///
+/// Each output gets a viewport-sized copy of `scene` translated by its global
+/// origin. The GPU viewport clips that copy, so the single global cursor and any
+/// window straddling a boundary appear on each output only where they belong.
+/// Client textures live in one map and are sampled by every output.
+pub(crate) fn present_scene(
+    swapchains: &[Swapchain<'_>],
+    renderer: &SceneRenderer<'_>,
+    protocol: &mut Protocol,
+    scene: &Scene,
+) -> Result<(), VulkanError> {
+    let outputs = protocol.outputs();
+    if swapchains.len() != outputs.len() {
+        return Err(VulkanError::OutputMismatch {
+            swapchains: swapchains.len(),
+            outputs: outputs.len(),
+        });
+    }
+
+    for (swapchain, output) in swapchains.iter().zip(outputs) {
+        if output.rect.x == 0.0 && output.rect.y == 0.0 {
+            swapchain.present(renderer, scene, Color::BLACK)?;
+        } else {
+            let local = scene.translated(-output.rect.x, -output.rect.y);
+            swapchain.present(renderer, &local, Color::BLACK)?;
+        }
+    }
+    protocol.send_frame_callbacks();
+    Ok(())
+}
+
+fn cursor_damage(old: Option<(f64, f64)>, new: Option<(f64, f64)>) -> Vec<Rect> {
+    let mut rects = Vec::with_capacity(4);
+    for cursor in [old, new].into_iter().flatten() {
+        let [border, body] = cursor_quads(cursor.0, cursor.1);
+        rects.push(border);
+        rects.push(body);
+    }
+    rects
+}
+
+fn cursor_quads(x: f64, y: f64) -> [Rect; 2] {
+    let x = x as f32;
+    let y = y as f32;
+    [
+        Rect::new(x - 1.0, y - 1.0, 12.0, 16.0),
+        Rect::new(x, y, 10.0, 14.0),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cursor_damage, cursor_quads};
+    use ouroboroswm_core::Rect;
+
+    #[test]
+    fn cursor_quads_places_a_border_around_the_pointer() {
+        let [border, body] = cursor_quads(100.0, 50.0);
+        assert_eq!(border, Rect::new(99.0, 49.0, 12.0, 16.0));
+        assert_eq!(body, Rect::new(100.0, 50.0, 10.0, 14.0));
+    }
+
+    #[test]
+    fn cursor_damage_covers_both_old_and_new_positions() {
+        let rects = cursor_damage(Some((10.0, 10.0)), Some((40.0, 20.0)));
+        assert_eq!(rects.len(), 4);
+        assert!(rects.contains(&Rect::new(9.0, 9.0, 12.0, 16.0)));
+        assert!(rects.contains(&Rect::new(39.0, 19.0, 12.0, 16.0)));
+        assert!(cursor_damage(None, None).is_empty());
+    }
+}

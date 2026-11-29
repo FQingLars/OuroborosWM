@@ -1,0 +1,22 @@
+//! Lua-authored declarative UI: object types, styles and tree construction.
+//!
+//! The crate is deliberately a bridge, not an interpreter embedded in the
+//! compositor. It executes a configuration source once, collects declarations
+//! made through the `wm` table, and applies them to an already existing tree
+//! and [`Shell`](ouroboroswm_shell::Shell).
+//!
+//! Layout stays in `ouroboroswm-layout`: the same source may define `layout(ctx)`
+//! and `ui()`, but only the UI loader calls `ui()`.
+
+mod behavior;
+mod config;
+mod error;
+mod style;
+
+pub use behavior::{
+    BehaviorNode, BehaviorOutcome, BehaviorOverride, BehaviorRuntime, EventKind, KeyMods,
+    UiDrawCommand, UiMaterial, WindowAction,
+};
+pub use config::{AppliedUi, UiConfig, UiNode, UiStyleRule, UiVariable};
+pub use error::UiError;
+pub use style::{StyleMeta, StyleRuntime};

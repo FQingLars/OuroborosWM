@@ -1,0 +1,550 @@
+use std::collections::HashMap;
+
+use ouroboroswm_core::{ObjectId, ObjectTree, Rect};
+use ouroboroswm_shell::Shell;
+use ouroboroswm_ui::{EventKind, KeyMods, UiConfig, UiDrawCommand};
+use serde_json::{Value, json};
+
+fn tree_and_shell() -> (ObjectTree, Shell, ouroboroswm_core::ObjectId) {
+    let mut tree = ObjectTree::new();
+    let root = tree
+        .create(None, Rect::new(0.0, 0.0, 100.0, 100.0))
+        .unwrap();
+    (tree, Shell::new().unwrap(), root)
+}
+
+const UI_SOURCE: &str = r##"
+    function ui()
+        wm.type("badge", {
+            attributes = {
+                { name = "label", kind = "string", default = "badge" },
+                { name = "tone", kind = "enum", values = { "info", "warn" } },
+            },
+        })
+        local panel = wm.spawn("panel", nil, {
+            name = "panel",
+            rect = { x = 0, y = 0, width = 100, height = 20 },
+            attributes = { thickness = 20 },
+        })
+        wm.spawn("badge", panel, {
+            name = "badge",
+            rect = { x = 2, y = 4, width = 30, height = 10 },
+            classes = { "hot" },
+            states = { "active" },
+            attributes = { label = "Hello" },
+        })
+        wm.style("theme", ".hot", { background = "#ff0000" })
+        wm.variable(nil, "pad", 4)
+    end
+"##;
+
+#[test]
+fn loads_and_applies_types_nodes_and_styles() {
+    let config = UiConfig::load(UI_SOURCE).unwrap();
+    assert!(!config.is_empty());
+    assert_eq!(config.nodes.len(), 2);
+    assert_eq!(config.nodes[1].parent, Some(1));
+
+    let (mut tree, mut shell, root) = tree_and_shell();
+    let applied = config.apply(&mut tree, &mut shell, root).unwrap();
+
+    assert_eq!(applied.nodes.len(), 2);
+    let panel = applied.by_name["panel"];
+    let badge = applied.by_name["badge"];
+    assert_eq!(tree.parent(badge).unwrap(), Some(panel));
+    assert_eq!(
+        shell.inspector().get(badge, "label").unwrap(),
+        json!("Hello")
+    );
+    assert_eq!(shell.inspector().get(badge, "tone").unwrap(), json!("info"));
+    assert_eq!(
+        tree.object(badge).unwrap().rect(),
+        Rect::new(2.0, 4.0, 30.0, 10.0)
+    );
+
+    let style = applied.styles.effective(badge).unwrap();
+    assert_eq!(
+        style.get("background").and_then(Value::as_str),
+        Some("#ff0000")
+    );
+    assert!(applied.styles.engine().global_variable("pad").is_some());
+}
+
+#[test]
+fn source_without_ui_is_empty() {
+    let config = UiConfig::load("function layout(ctx) return {} end").unwrap();
+    assert!(config.is_empty());
+}
+
+#[test]
+fn unknown_attribute_fails_before_mutating_the_tree() {
+    let source = r#"
+        function ui()
+            wm.spawn("panel", nil, {
+                rect = { x = 0, y = 0, width = 10, height = 10 },
+                attributes = { no_such_attribute = 1 },
+            })
+        end
+    "#;
+    let config = UiConfig::load(source).unwrap();
+    let (mut tree, mut shell, root) = tree_and_shell();
+    assert!(config.apply(&mut tree, &mut shell, root).is_err());
+    assert_eq!(tree.len(), 1);
+}
+
+#[test]
+fn rejects_bad_types_and_forward_parents() {
+    for source in [
+        r#"function ui() wm.type("x", { attributes = { { name = "a", kind = "enum" } } }) end"#,
+        r#"function ui() wm.type("x", { attributes = { { name = "a", kind = "nope" } } }) end"#,
+        r#"function ui() wm.spawn("panel", 1, {}) end"#,
+        r#"function ui() wm.spawn("panel", nil, { name = "a" }) wm.spawn("panel", nil, { name = "a" }) end"#,
+    ] {
+        assert!(
+            UiConfig::load(source).is_err(),
+            "source should fail: {source}"
+        );
+    }
+}
+
+#[test]
+fn default_config_declares_the_shell_ui() {
+    let config = UiConfig::load(include_str!("../../../assets/default.lua")).unwrap();
+    assert_eq!(config.nodes.len(), 5);
+
+    let (mut tree, mut shell, root) = tree_and_shell();
+    let applied = config.apply(&mut tree, &mut shell, root).unwrap();
+    let panel = applied.by_name["panel"];
+    let badge = applied.by_name["badge"];
+    assert!(applied.by_name.contains_key("workspaces"));
+
+    assert_eq!(
+        shell.inspector().get(panel, "thickness").unwrap(),
+        json!(32.0)
+    );
+    let panel_style = applied.styles.effective(panel).unwrap();
+    assert_eq!(
+        panel_style.get("background").and_then(Value::as_str),
+        Some("#1e1e2e")
+    );
+    let badge_style = applied.styles.effective(badge).unwrap();
+    assert_eq!(
+        badge_style.get("color").and_then(Value::as_str),
+        Some("#11111b")
+    );
+}
+
+fn names(applied: &ouroboroswm_ui::AppliedUi) -> HashMap<ObjectId, String> {
+    applied
+        .by_name
+        .iter()
+        .map(|(name, id)| (*id, name.clone()))
+        .collect()
+}
+
+#[test]
+fn node_handler_wins_and_bubbles_to_type_handler() {
+    let source = r##"
+        function ui()
+            wm.type("row", {
+                attributes = { { name = "background", kind = "color", default = "#000000" } },
+                on_click = function(self, event)
+                    return { consume = true, set = { background = "#00ff00" } }
+                end,
+            })
+            wm.type("badge", {
+                attributes = { { name = "label", kind = "string", default = "x" } },
+                on_click = function(self, event)
+                    return { consume = true, set = { background = "#ff0000" } }
+                end,
+            })
+            local row = wm.spawn("row", nil, { name = "row", rect = { x = 0, y = 0, width = 40, height = 20 } })
+            wm.spawn("badge", row, {
+                name = "child",
+                rect = { x = 1, y = 1, width = 10, height = 10 },
+                on_click = function(self, event)
+                    return { consume = false }
+                end,
+            })
+        end
+    "##;
+    let config = UiConfig::load(source).unwrap();
+    let (mut tree, mut shell, root) = tree_and_shell();
+    let applied = config.apply(&mut tree, &mut shell, root).unwrap();
+    let names = names(&applied);
+    let child = applied.by_name["child"];
+    let row = applied.by_name["row"];
+
+    let outcome = applied.behavior.dispatch(
+        &tree,
+        shell.inspector(),
+        Some(&applied.styles),
+        &names,
+        EventKind::Click,
+        child,
+        5.0,
+        5.0,
+        Some(1),
+        None,
+    );
+    assert!(outcome.consumed);
+    assert_eq!(
+        outcome.mutations,
+        vec![(row, "background".to_owned(), json!("#00ff00"))]
+    );
+}
+
+#[test]
+fn type_draw_returns_local_commands_and_bad_commands_isolate() {
+    let source = r##"
+        function ui()
+            wm.type("badge", {
+                attributes = { { name = "label", kind = "string", default = "x" } },
+                draw = function(self, ctx)
+                    return {
+                        { x = 1, y = 2, width = 5, height = 6, color = "#ff0000" },
+                        { text = self.attributes.label, x = 1, y = 2, size = 10, color = "#ffffff", z = 1 },
+                    }
+                end,
+            })
+            wm.spawn("badge", nil, {
+                name = "badge",
+                rect = { x = 10, y = 20, width = 30, height = 40 },
+                attributes = { label = "hi" },
+            })
+        end
+    "##;
+    let config = UiConfig::load(source).unwrap();
+    let (mut tree, mut shell, root) = tree_and_shell();
+    let applied = config.apply(&mut tree, &mut shell, root).unwrap();
+    let badge = applied.by_name["badge"];
+    let names = names(&applied);
+
+    let commands = applied
+        .behavior
+        .draw(
+            &tree,
+            shell.inspector(),
+            Some(&applied.styles),
+            &names,
+            badge,
+            100.0,
+            100.0,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(matches!(commands[0], UiDrawCommand::Rect { .. }));
+    assert!(matches!(commands[1], UiDrawCommand::Text { .. }));
+
+    let bad = r##"
+        function ui()
+            wm.type("badge", {
+                draw = function(self, ctx)
+                    return { { x = 0, y = 0, width = 1, height = 1, color = "not-a-color" } }
+                end,
+            })
+            wm.spawn("badge", nil, { rect = { x = 0, y = 0, width = 10, height = 10 } })
+        end
+    "##;
+    let bad = UiConfig::load(bad).unwrap();
+    let (mut tree, mut shell, root) = tree_and_shell();
+    let applied = bad.apply(&mut tree, &mut shell, root).unwrap();
+    let badge = applied.nodes[0];
+    assert!(
+        applied
+            .behavior
+            .draw(
+                &tree,
+                shell.inspector(),
+                Some(&applied.styles),
+                &HashMap::new(),
+                badge,
+                10.0,
+                10.0,
+            )
+            .unwrap()
+            .is_err()
+    );
+}
+
+#[test]
+fn builtin_window_behavior_controls_open_draw_and_keys() {
+    use ouroboroswm_ui::KeyMods;
+
+    let source = r##"
+        function ui()
+            wm.behavior("window", {
+                draw = function(self, ctx)
+                    return { { texture = true, x = 1, y = 2, width = 10, height = 20, z = 3 } }
+                end,
+                on_window_open = function(self, event)
+                    return { rect = { x = 7, y = 8, width = 300, height = 200 }, focus = true, raise = true }
+                end,
+                on_key_down = function(self, event)
+                    if event.alt and event.key == 62 then
+                        return { close = true, consume = true }
+                    end
+                end,
+            })
+            wm.spawn("window", nil, {
+                name = "w",
+                rect = { x = 0, y = 0, width = 100, height = 100 },
+            })
+        end
+    "##;
+    let config = UiConfig::load(source).unwrap();
+    let (mut tree, mut shell, root) = tree_and_shell();
+    let applied = config.apply(&mut tree, &mut shell, root).unwrap();
+    let window = applied.by_name["w"];
+    let names = names(&applied);
+
+    let opened = applied.behavior.dispatch(
+        &tree,
+        shell.inspector(),
+        Some(&applied.styles),
+        &names,
+        EventKind::WindowOpen,
+        window,
+        0.0,
+        0.0,
+        None,
+        None,
+    );
+    assert!(opened.focus);
+    assert!(opened.raise);
+    assert_eq!(opened.rect, Some(Rect::new(7.0, 8.0, 300.0, 200.0)));
+
+    let commands = applied
+        .behavior
+        .draw(
+            &tree,
+            shell.inspector(),
+            Some(&applied.styles),
+            &names,
+            window,
+            100.0,
+            100.0,
+        )
+        .unwrap()
+        .unwrap();
+    assert!(matches!(commands[0], UiDrawCommand::Surface { .. }));
+
+    let keyed = applied.behavior.dispatch_with_mods(
+        &tree,
+        shell.inspector(),
+        Some(&applied.styles),
+        &names,
+        EventKind::KeyDown,
+        window,
+        0.0,
+        0.0,
+        None,
+        Some(62),
+        KeyMods {
+            alt: true,
+            shift: false,
+        },
+    );
+    assert!(keyed.consumed);
+    assert!(keyed.close);
+}
+
+#[test]
+fn global_handlers_receive_windows_and_return_actions() {
+    let source = r##"
+        function ui()
+            wm.spawn("window", nil, {
+                name = "w",
+                rect = { x = 3, y = 4, width = 50, height = 40 },
+            })
+            wm.global({
+                on_key_down = function(event)
+                    local first = event.windows[1]
+                    return {
+                        consume = true,
+                        focus = true,
+                        windows = {
+                            { id = first.id, visible = false },
+                            { id = 0, focus = true },
+                        },
+                    }
+                end,
+            })
+        end
+    "##;
+    let config = UiConfig::load(source).unwrap();
+    let (mut tree, mut shell, root) = tree_and_shell();
+    let applied = config.apply(&mut tree, &mut shell, root).unwrap();
+    let window = applied.by_name["w"];
+    tree.set_focus(Some(window)).unwrap();
+    let names = names(&applied);
+
+    let outcome = applied.behavior.dispatch_global(
+        &tree,
+        shell.inspector(),
+        &names,
+        EventKind::KeyDown,
+        10.0,
+        10.0,
+        None,
+        Some(15),
+        KeyMods {
+            alt: true,
+            shift: false,
+        },
+    );
+    assert!(outcome.consumed);
+    assert!(outcome.focus);
+    assert_eq!(outcome.windows.len(), 2);
+    assert_eq!(outcome.windows[0].id, window);
+    assert_eq!(outcome.windows[0].visible, Some(false));
+    assert_eq!(outcome.windows[1].id, ObjectId::from_raw(0));
+    assert!(outcome.windows[1].focus);
+}
+
+#[test]
+fn global_handlers_see_shift_and_window_attributes_and_return_sets() {
+    let source = r##"
+        function ui()
+            wm.spawn("window", nil, {
+                name = "w",
+                rect = { x = 3, y = 4, width = 50, height = 40 },
+                attributes = { workspace = 2, minimized = true },
+            })
+            wm.global({
+                on_key_down = function(event)
+                    local first = event.windows[1]
+                    return {
+                        consume = event.shift,
+                        windows = {
+                            {
+                                id = first.id,
+                                set = {
+                                    workspace = first.attributes.workspace + 1,
+                                    minimized = not first.attributes.minimized,
+                                },
+                            },
+                        },
+                    }
+                end,
+            })
+        end
+    "##;
+    let config = UiConfig::load(source).unwrap();
+    let (mut tree, mut shell, root) = tree_and_shell();
+    let applied = config.apply(&mut tree, &mut shell, root).unwrap();
+    let window = applied.by_name["w"];
+    tree.set_focus(Some(window)).unwrap();
+    let names = names(&applied);
+
+    let outcome = applied.behavior.dispatch_global(
+        &tree,
+        shell.inspector(),
+        &names,
+        EventKind::KeyDown,
+        10.0,
+        10.0,
+        None,
+        Some(15),
+        KeyMods {
+            alt: true,
+            shift: true,
+        },
+    );
+    assert!(outcome.consumed);
+    assert_eq!(outcome.windows.len(), 1);
+    assert_eq!(outcome.windows[0].id, window);
+    assert_eq!(outcome.windows[0].set.get("workspace"), Some(&json!(3)));
+    assert_eq!(outcome.windows[0].set.get("minimized"), Some(&json!(false)));
+}
+
+#[test]
+fn pointer_capture_and_screen_size_reach_lua_handlers() {
+    let source = r##"
+        function ui()
+            wm.type("grip", {
+                attributes = {
+                    { name = "seen_width", kind = "float", default = 0 },
+                },
+                on_pointer_down = function(self, event)
+                    return {
+                        capture = true,
+                        consume = true,
+                        set = { seen_width = event.screen.width },
+                    }
+                end,
+            })
+            wm.spawn("grip", nil, {
+                name = "grip",
+                rect = { x = 10, y = 10, width = 50, height = 50 },
+            })
+        end
+    "##;
+    let config = UiConfig::load(source).unwrap();
+    let (mut tree, mut shell, root) = tree_and_shell();
+    let applied = config.apply(&mut tree, &mut shell, root).unwrap();
+    let grip = applied.by_name["grip"];
+    let names = names(&applied);
+
+    let outcome = applied.behavior.dispatch(
+        &tree,
+        shell.inspector(),
+        Some(&applied.styles),
+        &names,
+        EventKind::PointerDown,
+        grip,
+        20.0,
+        20.0,
+        Some(0x110),
+        None,
+    );
+    assert!(outcome.consumed);
+    assert!(outcome.capture);
+    assert_eq!(outcome.mutations.len(), 1);
+    assert_eq!(outcome.mutations[0].2, json!(100.0));
+}
+
+#[test]
+fn behavior_for_an_unknown_type_fails_at_apply() {
+    let config =
+        UiConfig::load(r#"function ui() wm.behavior("nope", { on_click = function() end }) end"#)
+            .unwrap();
+    let (mut tree, mut shell, root) = tree_and_shell();
+    assert!(config.apply(&mut tree, &mut shell, root).is_err());
+}
+
+#[test]
+fn materials_are_read_through_the_asset_whitelist() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("ouroboroswm-ui-{}-{stamp}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("v.spv"), [1_u8, 2, 3, 4]).unwrap();
+    std::fs::write(dir.join("f.spv"), [5_u8, 6, 7, 8]).unwrap();
+
+    let source = r#"
+        function ui()
+            wm.material("solid", { vertex = "v.spv", fragment = "f.spv" })
+        end
+    "#;
+    let config = UiConfig::load_with_assets(source, Some(dir.clone())).unwrap();
+    assert_eq!(config.materials().len(), 1);
+    assert_eq!(config.materials()[0].vertex_spv, vec![1, 2, 3, 4]);
+
+    assert!(
+        UiConfig::load_with_assets(
+            r#"function ui() wm.material("x", { vertex = "../v.spv", fragment = "f.spv" }) end"#,
+            Some(dir.clone())
+        )
+        .is_err()
+    );
+    assert!(UiConfig::load_with_assets(
+        r#"function ui() wm.material("x", { vertex = "v.spv", fragment = "f.spv" }) wm.material("x", { vertex = "v.spv", fragment = "f.spv" }) end"#,
+        Some(dir.clone())
+    )
+    .is_err());
+    let _ = std::fs::remove_dir_all(dir);
+}

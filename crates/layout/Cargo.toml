@@ -1,0 +1,16 @@
+[package]
+name = "ouroboroswm-layout"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+mlua.workspace = true
+ouroboroswm-config.workspace = true
+ouroboroswm-core.workspace = true
+ouroboroswm-inspect.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
