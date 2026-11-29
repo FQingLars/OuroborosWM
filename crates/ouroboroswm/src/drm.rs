@@ -7,6 +7,7 @@
 //! There is no GLES/EGL fallback; if Vulkan display is unavailable, startup
 //! fails with an actionable error.
 
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::io;
 use std::sync::Arc;
@@ -117,7 +118,7 @@ pub fn run(desktop: &DesktopConfig, config: &ConfigInput) -> Result<(), Box<dyn 
 
     // One global desktop: outputs are viewports arranged left-to-right in the
     // deterministic selection order. Lua still owns all window placement.
-    let (positions, _, bounds) = layout_outputs(&targets, desktop.scale);
+    let (positions, _, bounds) = layout_outputs(&targets, &desktop.output_scales, desktop.scale);
     let mut desktop = desktop.clone();
     desktop.width = bounds.width;
     desktop.height = bounds.height;
@@ -127,6 +128,7 @@ pub fn run(desktop: &DesktopConfig, config: &ConfigInput) -> Result<(), Box<dyn 
         &requested_modes,
         &targets,
         &positions,
+        &desktop.output_scales,
         desktop.scale,
     );
     // Output frontends must copy client shm buffers into textures.
@@ -257,11 +259,13 @@ impl Gpu {
 /// Left-to-right viewport geometry for every acquired display.
 fn layout_outputs(
     targets: &[vulkan::DisplayTarget],
-    scale: f64,
+    scales: &BTreeMap<String, f64>,
+    fallback: f64,
 ) -> (Vec<(i32, i32)>, Vec<Rect>, Rect) {
     let sizes: Vec<(i32, i32)> = targets
         .iter()
         .map(|target| {
+            let scale = output_scale(&target.connector_name, scales, fallback);
             (
                 (f64::from(target.mode.width) / scale).round() as i32,
                 (f64::from(target.mode.height) / scale).round() as i32,
@@ -290,7 +294,8 @@ fn output_infos(
     modes: &[ModeCandidate],
     targets: &[vulkan::DisplayTarget],
     positions: &[(i32, i32)],
-    scale: f64,
+    scales: &BTreeMap<String, f64>,
+    fallback: f64,
 ) -> Vec<OutputInfo> {
     connectors
         .iter()
@@ -310,10 +315,14 @@ fn output_infos(
             position: *position,
             width: target.mode.width as i32,
             height: target.mode.height as i32,
-            scale,
+            scale: output_scale(&connector.name, scales, fallback),
             refresh: i32::try_from(target.mode.refresh_mhz).unwrap_or(60_000),
         })
         .collect()
+}
+
+fn output_scale(name: &str, scales: &BTreeMap<String, f64>, fallback: f64) -> f64 {
+    scales.get(name).copied().unwrap_or(fallback)
 }
 
 /// True when connector names or selected timings differ from the active set.
@@ -495,12 +504,14 @@ impl DrmApp {
                 return Err(error);
             }
         };
-        let (positions, _, bounds) = layout_outputs(&targets, self.desktop.scale);
+        let (positions, _, bounds) =
+            layout_outputs(&targets, &self.desktop.output_scales, self.desktop.scale);
         let outputs = output_infos(
             &connectors,
             &requested_modes,
             &targets,
             &positions,
+            &self.desktop.output_scales,
             self.desktop.scale,
         );
         if let Err(error) = self.protocol.replace_outputs(outputs) {
@@ -736,12 +747,17 @@ impl DrmApp {
         self.gpu = Some(gpu);
         self.displays_acquired = true;
         self.paused = false;
-        let (positions, _, bounds) = layout_outputs(&self.targets, self.desktop.scale);
+        let (positions, _, bounds) = layout_outputs(
+            &self.targets,
+            &self.desktop.output_scales,
+            self.desktop.scale,
+        );
         let outputs = output_infos(
             &self.connectors,
             &self.requested_modes,
             &self.targets,
             &positions,
+            &self.desktop.output_scales,
             self.desktop.scale,
         );
         if let Err(error) = self.protocol.replace_outputs(outputs) {

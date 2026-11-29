@@ -380,7 +380,11 @@ popup grab имеет приоритет. IME реализован: `zwp_text_in
   получает `Scale::Fractional`, а `wp_fractional_scale_v1` сообщает preferred
   scale новым поверхностям и обновляет существующие при `replace_outputs`.
   В winit host `scale_factor` меняет масштаб через `Protocol::set_output_scale`.
-  Масштаб пока один на все выходы; per-output scale — следующий шаг.
+  `config.outputs.<name>.scale` задаёт per-output override (глобальный
+  `config.desktop.scale` — fallback); DRM раскладывает выходы по их logical
+  ширине, `OutputInfo.scale` и `wl_output` получают своё значение.
+  `State::preferred_scale` всё ещё берёт первый выход — привязка surface к
+  конкретному output не сделана.
 - **XWayland — обычные объекты `window`.** `crates/ouroboroswm/src/xwayland.rs`
   владеет `XWayland`, `X11Wm` и calloop-циклом X11-событий; фронтенды
   (`--compositor`, `--window`, `--drm`) вызывают `Protocol::start_xwayland()` и

@@ -34,8 +34,10 @@
 - Hotplug слушает udev-события `drm` и сразу реагирует на `Add|Remove|Change`;
   раз в секунду остаётся fallback-опрос на случай пропущенных событий. При
   ошибке применяется только старый набор, без частичного отката.
-- Fractional scaling есть в глобальном виде (`config.desktop.scale`); per-output
-  scale и per-output damage не сделаны.
+- Per-output scale настраивается (`config.outputs.<name>.scale`, fallback
+  `config.desktop.scale`); preferred fractional scale поверхности всё ещё
+  берётся с первого выхода, без привязки к конкретному output. Per-output
+  damage сверх frame gating и scissor/KMS partial update не сделаны.
 - Screencopy только `wl_shm`, без dmabuf; `copy_with_damage` присылает damage
   на весь регион, а не инкрементально.
 

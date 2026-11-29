@@ -90,6 +90,28 @@ fn config_scale_defaults_to_one_and_rejects_invalid_values() {
 }
 
 #[test]
+fn per_output_scales_are_parsed_and_validated() {
+    let source = format!(
+        "{}\nconfig.outputs = {{ [\"eDP-1\"] = {{ scale = 1.5 }}, [\"DP-1\"] = {{ scale = 2 }} }}",
+        include_str!("../../../../assets/default.lua")
+    );
+    let mut config = ouroboroswm_config::ReloadableConfig::new().unwrap();
+    config.load(&source).unwrap();
+    let desktop = DesktopConfig::from_runtime(config.current()).unwrap();
+    assert_eq!(desktop.scale, 1.0);
+    assert_eq!(desktop.output_scales.get("eDP-1"), Some(&1.5));
+    assert_eq!(desktop.output_scales.get("DP-1"), Some(&2.0));
+
+    let invalid = format!(
+        "{}\nconfig.outputs = {{ [\"eDP-1\"] = {{ scale = 0 }} }}",
+        include_str!("../../../../assets/default.lua")
+    );
+    let mut broken = ouroboroswm_config::ReloadableConfig::new().unwrap();
+    broken.load(&invalid).unwrap();
+    assert!(DesktopConfig::from_runtime(broken.current()).is_err());
+}
+
+#[test]
 fn theme_rule_computes_panel_style() {
     let mut config = ouroboroswm_config::ReloadableConfig::new().unwrap();
     config
@@ -122,6 +144,7 @@ fn desktop() -> DesktopConfig {
         focus_border: "#89b4fa".into(),
         focus_width: 2.0,
         scale: 1.0,
+        output_scales: std::collections::BTreeMap::new(),
     }
 }
 

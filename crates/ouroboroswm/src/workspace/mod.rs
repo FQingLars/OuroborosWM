@@ -1,7 +1,7 @@
 //! Shared demo/workspace setup and scene composition used by the binary and the
 //! headless compositor capture path.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
 use std::path::PathBuf;
 use std::time::Instant;
@@ -69,6 +69,8 @@ pub struct DesktopConfig {
     pub focus_width: f32,
     /// Physical pixels per logical workspace unit.
     pub scale: f64,
+    /// Optional per-connector scale overrides keyed by output name.
+    pub output_scales: BTreeMap<String, f64>,
 }
 
 impl DesktopConfig {
@@ -91,6 +93,7 @@ impl DesktopConfig {
                 }
                 f64::from(scale)
             },
+            output_scales: parse_output_scales(runtime)?,
         })
     }
 
@@ -1092,6 +1095,35 @@ fn optional_number(runtime: &ConfigRuntime, expression: &str) -> Option<f32> {
         .ok()
         .and_then(|value| value.as_f64())
         .map(|number| number as f32)
+}
+
+fn parse_output_scales(runtime: &ConfigRuntime) -> Result<BTreeMap<String, f64>, Box<dyn Error>> {
+    let Ok(value) = runtime.eval("config.outputs") else {
+        return Ok(BTreeMap::new());
+    };
+    if value.is_null() {
+        return Ok(BTreeMap::new());
+    }
+    let Some(outputs) = value.as_object() else {
+        return Err("config.outputs must be a table keyed by output name".into());
+    };
+    let mut scales = BTreeMap::new();
+    for (name, entry) in outputs {
+        let Some(entry) = entry.as_object() else {
+            return Err(format!("config.outputs.{name} must be a table").into());
+        };
+        let Some(value) = entry.get("scale") else {
+            continue;
+        };
+        let Some(scale) = value.as_f64() else {
+            return Err(format!("config.outputs.{name}.scale must be a number").into());
+        };
+        if !scale.is_finite() || scale <= 0.0 {
+            return Err(format!("config.outputs.{name}.scale must be finite and positive").into());
+        }
+        scales.insert(name.clone(), scale);
+    }
+    Ok(scales)
 }
 
 pub(crate) fn dimension(value: f32, name: &str) -> Result<u32, Box<dyn Error>> {
