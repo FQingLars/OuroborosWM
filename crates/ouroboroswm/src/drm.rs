@@ -25,9 +25,9 @@ use smithay::backend::session::libseat::LibSeatSession;
 use smithay::reexports::calloop::EventLoop;
 
 use crate::compositor::{OutputInfo, Protocol, global_bounds, left_to_right_positions};
-use crate::demo::DesktopConfig;
 use crate::presenter::{Presenter, present_scene};
 use crate::settings::ConfigInput;
+use crate::workspace::DesktopConfig;
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 const RESUME_INTERVAL: Duration = Duration::from_millis(500);

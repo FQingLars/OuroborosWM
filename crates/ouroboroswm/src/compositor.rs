@@ -63,7 +63,6 @@ use ouroboroswm_ui::EventKind;
 
 use crate::xwayland::{FocusTarget, XWaylandHost, XWaylandState, configure_surface};
 
-use crate::demo::{DesktopConfig, WindowDraw, Workspace, dimension, ppm_bytes};
 use crate::layer::{
     anchor_names, edge_name, exclusive_zone_value, keyboard_interactivity_name, layer_name,
     layer_placement, layer_strut, layer_z, output_index_for_point,
@@ -71,6 +70,7 @@ use crate::layer::{
 use crate::presenter::Presenter;
 use crate::screencopy::ScreencopyState;
 use crate::settings::{ConfigInput, ConfigPaths, Overrides};
+use crate::workspace::{DesktopConfig, WindowDraw, Workspace, dimension, ppm_bytes};
 
 pub fn run(
     desktop: &DesktopConfig,
@@ -2907,7 +2907,7 @@ mod tests {
         copy_shm, global_bounds, ime_parent_geometry, left_to_right_positions, popup_rect,
         topmost_object,
     };
-    use crate::demo::{DesktopConfig, Workspace};
+    use crate::workspace::{DesktopConfig, Workspace};
     use ash::vk;
     use ouroboroswm_core::Rect;
     use smithay::reexports::wayland_server::protocol::wl_shm;
@@ -3256,7 +3256,7 @@ mod tests {
             return;
         }
 
-        let desktop = crate::demo::DesktopConfig {
+        let desktop = crate::workspace::DesktopConfig {
             name: "test".into(),
             width: 32.0,
             height: 32.0,

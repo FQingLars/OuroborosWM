@@ -16,9 +16,9 @@ use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
 use crate::compositor::Protocol;
-use crate::demo::DesktopConfig;
 use crate::presenter::{Presenter, present_scene};
 use crate::settings::ConfigInput;
+use crate::workspace::DesktopConfig;
 
 pub fn run(desktop: &DesktopConfig, config: &ConfigInput) -> Result<(), Box<dyn Error>> {
     let event_loop = EventLoop::new()?;

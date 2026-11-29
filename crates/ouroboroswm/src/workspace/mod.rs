@@ -1,0 +1,788 @@
+//! Shared demo/workspace setup and scene composition used by the binary and the
+//! headless compositor capture path.
+
+use std::collections::{HashMap, HashSet};
+use std::error::Error;
+use std::path::PathBuf;
+use std::time::Instant;
+
+use serde_json::json;
+use smithay::input::keyboard::keysyms;
+
+use ouroboroswm_config::ConfigRuntime;
+use ouroboroswm_core::{ObjectId, ObjectTree, Point, Rect};
+use ouroboroswm_inspect::AttributeKind;
+use ouroboroswm_layout::{LayoutEngine, LayoutScene, apply_assignments};
+use ouroboroswm_renderer::{
+    Color, DEFAULT_FORMAT, DrawCommand, MaterialId, OffscreenTarget, RenderedFrame, Scene,
+    SceneRenderer, TextureId, VulkanContext,
+};
+use ouroboroswm_shell::{PANEL_TYPE, Shell, WINDOW_TYPE};
+use ouroboroswm_style::{
+    ComputedStyle, Layer, PropertyDefinition, Rule, Selector, StyleEngine, StyleSheet,
+};
+use ouroboroswm_ui::{
+    BehaviorOutcome, BehaviorRuntime, EventKind, KeyMods, StyleMeta, StyleRuntime, UiConfig,
+    UiDrawCommand, WindowAction,
+};
+
+use crate::settings::Overrides;
+
+pub const DEMO_WINDOW_BACKGROUND: &str = "#313244";
+
+/// Layout source shipped with the binary. `Workspace::new` builds its layout
+/// engine from this file, so the default config really drives root and panel
+/// geometry instead of Rust constants.
+const DEFAULT_LAYOUT: &str = include_str!("../../../../assets/default.lua");
+
+mod inspector;
+mod scene_builder;
+#[cfg(test)]
+mod tests;
+
+#[allow(unused_imports)]
+pub(crate) use self::inspector::INSPECTOR_LINE_HEIGHT;
+use self::inspector::{InspectorChange, InspectorUi};
+use self::scene_builder::first_panel;
+
+#[allow(unused_imports)]
+pub(crate) use self::inspector::parse_edit_value;
+#[allow(unused_imports)]
+pub(crate) use self::scene_builder::borders;
+#[cfg(test)]
+pub(crate) use self::scene_builder::window_title_rect;
+pub use self::scene_builder::{Demo, WindowDraw, quad};
+
+#[derive(Clone, Debug)]
+pub struct DesktopConfig {
+    pub name: String,
+    pub width: f32,
+    pub height: f32,
+    pub panel_height: f32,
+    pub background: String,
+    pub panel_background: String,
+    pub panel_foreground: String,
+    pub focus_border: String,
+    pub focus_width: f32,
+}
+
+impl DesktopConfig {
+    pub fn from_runtime(runtime: &ConfigRuntime) -> Result<Self, Box<dyn Error>> {
+        Ok(Self {
+            name: string(runtime, "config.name")?,
+            width: number(runtime, "config.desktop.width")?,
+            height: number(runtime, "config.desktop.height")?,
+            panel_height: number(runtime, "config.panel.height")?,
+            background: string(runtime, "config.desktop.background")?,
+            panel_background: string(runtime, "config.panel.background")?,
+            panel_foreground: string(runtime, "config.panel.foreground")?,
+            focus_border: optional_string(runtime, "config.focus.border")
+                .unwrap_or_else(|| "#89b4fa".to_owned()),
+            focus_width: optional_number(runtime, "config.focus.width").unwrap_or(2.0),
+        })
+    }
+
+    pub fn theme(&self) -> Result<StyleEngine, Box<dyn Error>> {
+        let mut engine = StyleEngine::new();
+        engine.registry_mut().register(PropertyDefinition::new(
+            "background",
+            false,
+            json!(self.background),
+        ))?;
+        engine.registry_mut().register(PropertyDefinition::new(
+            "foreground",
+            true,
+            json!("#ffffff"),
+        ))?;
+        engine.registry_mut().register(PropertyDefinition::new(
+            "thickness",
+            false,
+            json!(self.panel_height),
+        ))?;
+
+        let mut sheet = StyleSheet::new();
+        sheet.push(Rule::new(
+            Selector::parse("panel")?,
+            vec![
+                ("background".into(), json!(self.panel_background)),
+                ("foreground".into(), json!(self.panel_foreground)),
+                ("thickness".into(), json!(self.panel_height)),
+            ],
+        ));
+        sheet.push(Rule::new(
+            Selector::parse("window")?,
+            vec![
+                ("focus_border".into(), json!(self.focus_border)),
+                ("focus_width".into(), json!(self.focus_width)),
+            ],
+        ));
+        engine.set_sheet(Layer::Theme, sheet);
+        Ok(engine)
+    }
+}
+
+/// Root + UI objects. Client windows are added by the caller.
+pub struct Workspace {
+    pub tree: ObjectTree,
+    pub shell: Shell,
+    pub root: ObjectId,
+    pub panel: ObjectId,
+    pub panel_style: ComputedStyle,
+    styles: StyleRuntime,
+    behavior: BehaviorRuntime,
+    material_ids: HashMap<String, Option<MaterialId>>,
+    layout: LayoutEngine,
+    names: HashMap<ObjectId, String>,
+    overrides: Overrides,
+    overrides_path: Option<PathBuf>,
+    inspector: Option<InspectorUi>,
+    close_requests: Vec<ObjectId>,
+    resized_windows: Vec<ObjectId>,
+    history: Vec<InspectorChange>,
+    redo: Vec<InspectorChange>,
+}
+
+/// Result of a Lua pointer dispatch: whether the handler consumed the event and
+/// whether it asked to keep receiving the pointer gesture until release.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DispatchOutcome {
+    pub consumed: bool,
+    pub capture: bool,
+}
+
+impl DispatchOutcome {
+    #[must_use]
+    pub const fn handled(self) -> bool {
+        self.consumed || self.capture
+    }
+}
+
+impl Workspace {
+    /// Builds the default workspace, with geometry driven by the shipped
+    /// `assets/default.lua` layout function.
+    pub fn new(desktop: &DesktopConfig) -> Result<Self, Box<dyn Error>> {
+        Self::with_layout(desktop, DEFAULT_LAYOUT)
+    }
+
+    /// Builds a workspace from the UI declarations and layout engine compiled
+    /// from `layout_source`.
+    ///
+    /// Sources without `ui()` keep the Rust fallback panel/theme so existing
+    /// custom layout-only configs continue to work.
+    pub fn with_layout(
+        desktop: &DesktopConfig,
+        layout_source: &str,
+    ) -> Result<Self, Box<dyn Error>> {
+        Self::with_source(
+            desktop,
+            layout_source,
+            Overrides::default(),
+            None::<PathBuf>,
+        )
+    }
+
+    /// Builds a workspace from a config source plus persisted inspector edits.
+    pub fn with_source(
+        desktop: &DesktopConfig,
+        layout_source: &str,
+        overrides: Overrides,
+        overrides_path: Option<PathBuf>,
+    ) -> Result<Self, Box<dyn Error>> {
+        Self::with_source_and_assets(
+            desktop,
+            layout_source,
+            overrides,
+            overrides_path,
+            None::<PathBuf>,
+        )
+    }
+
+    /// Like [`Workspace::with_source`], with an asset root for `wm.material`.
+    pub fn with_source_and_assets(
+        desktop: &DesktopConfig,
+        layout_source: &str,
+        overrides: Overrides,
+        overrides_path: Option<PathBuf>,
+        asset_root: Option<PathBuf>,
+    ) -> Result<Self, Box<dyn Error>> {
+        let mut tree = ObjectTree::new();
+        let root = tree.create(None, Rect::new(0.0, 0.0, desktop.width, desktop.height))?;
+
+        let mut shell = Shell::new()?;
+        let ui = UiConfig::load_with_assets(layout_source, asset_root)?;
+        let mut names = HashMap::new();
+        let mut by_name = HashMap::new();
+        let mut behavior = BehaviorRuntime::empty();
+        let mut styles = if ui.is_empty() {
+            let panel = shell.spawn_panel(
+                &mut tree,
+                Some(root),
+                Rect::new(0.0, 0.0, desktop.width, desktop.panel_height),
+            )?;
+            shell
+                .inspector_mut()
+                .set(panel, "thickness", json!(desktop.panel_height))?;
+            tree.set_z(panel, 1000)?;
+            let mut meta = std::collections::HashMap::new();
+            meta.insert(panel, StyleMeta::default());
+            StyleRuntime::from_engine(desktop.theme()?, meta)
+        } else {
+            let applied = ui.apply(&mut tree, &mut shell, root)?;
+            for (name, id) in applied.by_name {
+                names.insert(id, name.clone());
+                by_name.insert(name, id);
+            }
+            behavior = applied.behavior;
+            applied.styles
+        };
+
+        let panel = match first_panel(&tree, &shell)? {
+            Some(panel) => panel,
+            None => {
+                let panel = shell.spawn_panel(
+                    &mut tree,
+                    Some(root),
+                    Rect::new(0.0, 0.0, desktop.width, desktop.panel_height),
+                )?;
+                let inspector = shell.inspector_mut();
+                inspector.set(panel, "thickness", json!(desktop.panel_height))?;
+                inspector.set(panel, "background", json!(desktop.panel_background))?;
+                inspector.set(panel, "foreground", json!(desktop.panel_foreground))?;
+                tree.set_z(panel, 1000)?;
+                names.insert(panel, "panel".to_owned());
+                by_name.insert("panel".to_owned(), panel);
+                panel
+            }
+        };
+
+        for (name, properties) in overrides.iter() {
+            let Some(id) = by_name.get(name).copied() else {
+                continue;
+            };
+            for (property, value) in properties {
+                styles.set_inline(id, property.clone(), value.clone());
+            }
+        }
+
+        let layout = LayoutEngine::new(layout_source)?;
+        let mut workspace = Self {
+            tree,
+            shell,
+            root,
+            panel,
+            panel_style: ComputedStyle::default(),
+            styles,
+            behavior,
+            material_ids: HashMap::new(),
+            layout,
+            names,
+            overrides,
+            overrides_path,
+            inspector: None,
+            close_requests: Vec::new(),
+            resized_windows: Vec::new(),
+            history: Vec::new(),
+            redo: Vec::new(),
+        };
+        workspace.refresh_styles()?;
+        workspace.relayout(desktop.width, desktop.height)?;
+        workspace.ensure_inspector(desktop)?;
+        Ok(workspace)
+    }
+
+    /// Recomputes geometry for a new desktop size by running the Lua layout.
+    ///
+    /// Client windows move only if the Lua layout returns new rectangles for
+    /// them; the Rust core has no resize policy of its own.
+    pub fn resize(&mut self, width: f32, height: f32) -> Result<(), Box<dyn Error>> {
+        if !width.is_finite() || !height.is_finite() || width <= 0.0 || height <= 0.0 {
+            return Err("workspace size must be positive and finite".into());
+        }
+        self.relayout(width, height)?;
+        self.resize_inspector(width, height)
+    }
+
+    /// Raises a client window above the other client windows.
+    pub fn raise_window(&mut self, object: ObjectId) -> Result<(), Box<dyn Error>> {
+        let mut top = 0;
+        for id in self.tree.preorder() {
+            if self.is_window(id)
+                && let Ok(node) = self.tree.object(id)
+            {
+                top = top.max(node.z());
+            }
+        }
+        self.tree.set_z(object, top.saturating_add(1).min(999))?;
+        Ok(())
+    }
+
+    /// Focuses and raises a client window.
+    pub fn focus_window(&mut self, object: ObjectId) -> Result<(), Box<dyn Error>> {
+        self.tree.set_focus(Some(object))?;
+        self.raise_window(object)?;
+        Ok(())
+    }
+
+    fn is_window(&self, object: ObjectId) -> bool {
+        let Ok(type_id) = self.shell.inspector().bound_type(object) else {
+            return false;
+        };
+        self.shell
+            .inspector()
+            .registry()
+            .name(type_id)
+            .is_ok_and(|name| name == WINDOW_TYPE)
+    }
+
+    /// Whether `object` is a client window (not a popup or shell object).
+    #[must_use]
+    pub fn is_window_object(&self, object: ObjectId) -> bool {
+        self.is_window(object)
+    }
+
+    pub fn refresh_styles(&mut self) -> Result<(), Box<dyn Error>> {
+        self.styles
+            .compute(&self.tree, self.shell.inspector_mut())?;
+        if let Some(style) = self.styles.effective(self.panel) {
+            self.panel_style = style.clone();
+        }
+        Ok(())
+    }
+
+    /// Registers the SPIR-V materials declared by the Lua UI once per renderer.
+    /// A broken material is isolated to the object/type that uses it.
+    pub fn ensure_materials(
+        &mut self,
+        renderer: &mut SceneRenderer<'_>,
+    ) -> Result<(), Box<dyn Error>> {
+        for material in self.behavior.materials().to_vec() {
+            if self.material_ids.contains_key(&material.name) {
+                continue;
+            }
+            match renderer.register_material(
+                &material.vertex_spv,
+                &material.fragment_spv,
+                &material.vertex_entry,
+                &material.fragment_entry,
+            ) {
+                Ok(id) => {
+                    self.material_ids.insert(material.name, Some(id));
+                }
+                Err(error) => {
+                    eprintln!("cannot register material '{}': {error}", material.name);
+                    self.material_ids.insert(material.name, None);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether a Lua object (or ancestor) owns pointer press/release/click.
+    #[must_use]
+    pub fn wants_pointer(&self, object: ObjectId) -> bool {
+        self.behavior.wants_pointer(&self.tree, object)
+    }
+
+    /// Logs the laid-out tree to stderr for pointer-debug sessions.
+    pub fn debug_objects(&self) {
+        for id in self.tree.preorder() {
+            let Ok(node) = self.tree.object(id) else {
+                continue;
+            };
+            eprintln!(
+                "object {:?} name={:?} rect=({:.1},{:.1},{:.1},{:.1}) z={} visible={}",
+                id,
+                self.object_name(id),
+                node.rect().x,
+                node.rect().y,
+                node.rect().width,
+                node.rect().height,
+                node.z(),
+                node.visible()
+            );
+        }
+    }
+
+    /// Topmost visible bound object under a scene point, ordered by `(z, id)`.
+    #[must_use]
+    pub fn object_at(&self, x: f64, y: f64) -> Option<ObjectId> {
+        if self.inspector_contains(x, y) {
+            return None;
+        }
+        let point = Point::new(x as f32, y as f32);
+        self.tree
+            .preorder()
+            .into_iter()
+            .filter(|id| *id != self.root)
+            .filter(|id| {
+                self.tree
+                    .object(*id)
+                    .is_ok_and(|node| node.visible() && node.rect().contains(point))
+            })
+            .filter(|id| self.shell.inspector().is_bound(*id))
+            .max_by_key(|id| {
+                self.tree
+                    .object(*id)
+                    .map_or((i32::MIN, 0), |node| (node.z(), id.get()))
+            })
+    }
+
+    /// Dispatches a pointer event to the topmost Lua object.
+    pub fn dispatch_pointer(
+        &mut self,
+        kind: EventKind,
+        x: f64,
+        y: f64,
+        button: Option<u32>,
+    ) -> Result<DispatchOutcome, Box<dyn Error>> {
+        let Some(target) = self.object_at(x, y) else {
+            return Ok(DispatchOutcome::default());
+        };
+        self.dispatch_pointer_to(kind, target, x, y, button)
+    }
+
+    /// Dispatches a pointer event to a specific object. Used to keep
+    /// `pointer_up`/`click`/`pointer_move` on the object that received
+    /// `pointer_down` and requested capture.
+    pub fn dispatch_pointer_to(
+        &mut self,
+        kind: EventKind,
+        target: ObjectId,
+        x: f64,
+        y: f64,
+        button: Option<u32>,
+    ) -> Result<DispatchOutcome, Box<dyn Error>> {
+        if !self.shell.inspector().is_bound(target) {
+            return Ok(DispatchOutcome::default());
+        }
+        let outcome = self.behavior.dispatch(
+            &self.tree,
+            self.shell.inspector(),
+            Some(&self.styles),
+            &self.names,
+            kind,
+            target,
+            x,
+            y,
+            button,
+            None,
+        );
+        self.apply_outcome(target, outcome)
+    }
+
+    /// Dispatches a key event to the global handler first, then to the focused
+    /// object. Returns `true` when either handler consumed it.
+    pub fn dispatch_key(
+        &mut self,
+        kind: EventKind,
+        key: u32,
+        x: f64,
+        y: f64,
+        alt: bool,
+        shift: bool,
+    ) -> Result<bool, Box<dyn Error>> {
+        let target = self
+            .tree
+            .focused()
+            .or_else(|| self.object_at(x, y))
+            .unwrap_or(self.root);
+        let global = self.behavior.dispatch_global(
+            &self.tree,
+            self.shell.inspector(),
+            &self.names,
+            kind,
+            x,
+            y,
+            None,
+            Some(key),
+            KeyMods { alt, shift },
+        );
+        if self.apply_outcome(target, global)?.consumed {
+            return Ok(true);
+        }
+        if target == self.root {
+            return Ok(false);
+        }
+        let (x, y) = center(
+            self.tree
+                .object(target)
+                .map_or(Rect::new(0.0, 0.0, 0.0, 0.0), |node| node.rect()),
+        );
+        let outcome = self.behavior.dispatch_with_mods(
+            &self.tree,
+            self.shell.inspector(),
+            Some(&self.styles),
+            &self.names,
+            kind,
+            target,
+            x,
+            y,
+            None,
+            Some(key),
+            KeyMods { alt, shift },
+        );
+        Ok(self.apply_outcome(target, outcome)?.consumed)
+    }
+
+    /// Emits `window_open` to the newly created client window.
+    ///
+    /// Placement, focus and raise are Lua policy; the engine only applies the
+    /// returned outcome.
+    pub fn dispatch_window_open(&mut self, target: ObjectId) -> Result<bool, Box<dyn Error>> {
+        self.dispatch_window_event(target, EventKind::WindowOpen)
+    }
+
+    /// Emits `window_restore` after persisted attributes are applied, so Lua can
+    /// sync visibility and focus with workspace/minimized state on restart.
+    pub fn dispatch_window_restore(&mut self, target: ObjectId) -> Result<bool, Box<dyn Error>> {
+        self.dispatch_window_event(target, EventKind::WindowRestore)
+    }
+
+    fn dispatch_window_event(
+        &mut self,
+        target: ObjectId,
+        kind: EventKind,
+    ) -> Result<bool, Box<dyn Error>> {
+        let (x, y) = self.tree.object(target).map_or((0.0, 0.0), |node| {
+            let rect = node.rect();
+            (
+                f64::from(rect.x + rect.width / 2.0),
+                f64::from(rect.y + rect.height / 2.0),
+            )
+        });
+        let outcome = self.behavior.dispatch(
+            &self.tree,
+            self.shell.inspector(),
+            Some(&self.styles),
+            &self.names,
+            kind,
+            target,
+            x,
+            y,
+            None,
+            None,
+        );
+        Ok(self.apply_outcome(target, outcome)?.consumed)
+    }
+
+    fn apply_outcome(
+        &mut self,
+        target: ObjectId,
+        outcome: BehaviorOutcome,
+    ) -> Result<DispatchOutcome, Box<dyn Error>> {
+        let result = DispatchOutcome {
+            consumed: outcome.consumed,
+            capture: outcome.capture,
+        };
+        for error in outcome.errors {
+            eprintln!("lua handler: {error}");
+        }
+        for (object, property, value) in outcome.mutations {
+            self.set_style_attribute(object, &property, value)?;
+        }
+        if outcome.focus && outcome.raise {
+            self.focus_window(target)?;
+        } else {
+            if outcome.focus {
+                self.tree.set_focus(Some(target))?;
+            }
+            if outcome.raise {
+                self.raise_window(target)?;
+            }
+        }
+        if let Some(rect) = outcome.rect {
+            self.tree.set_rect(target, rect)?;
+            self.note_resize(target);
+        }
+        if outcome.close {
+            self.close_requests.push(target);
+        }
+        self.apply_window_actions(outcome.windows)?;
+        Ok(result)
+    }
+
+    fn apply_window_actions(&mut self, actions: Vec<WindowAction>) -> Result<(), Box<dyn Error>> {
+        for action in actions {
+            if !self.tree.contains(action.id) {
+                continue;
+            }
+            for (property, value) in action.set {
+                self.set_style_attribute(action.id, &property, value)?;
+            }
+            if let Some(visible) = action.visible {
+                self.tree.set_visible(action.id, visible)?;
+            }
+            if let Some(rect) = action.rect {
+                self.tree.set_rect(action.id, rect)?;
+                self.note_resize(action.id);
+            }
+            if action.focus && action.raise && action.id != self.root {
+                self.focus_window(action.id)?;
+            } else {
+                if action.focus {
+                    self.tree.set_focus(Some(action.id))?;
+                }
+                if action.raise {
+                    self.raise_window(action.id)?;
+                }
+            }
+            if action.close {
+                self.close_requests.push(action.id);
+            }
+        }
+        Ok(())
+    }
+
+    fn note_resize(&mut self, object: ObjectId) {
+        if self.is_window(object) && !self.resized_windows.contains(&object) {
+            self.resized_windows.push(object);
+        }
+    }
+
+    /// Window objects whose Lua handler changed `rect` since the last drain.
+    ///
+    /// The compositor uses this to send a new `xdg_toplevel.configure`, so the
+    /// client redraws at the new size instead of stretching the old texture.
+    pub fn take_resized_windows(&mut self) -> Vec<ObjectId> {
+        std::mem::take(&mut self.resized_windows)
+    }
+
+    /// Object ids that returned `{ close = true }` since the last drain.
+    pub fn take_close_requests(&mut self) -> Vec<ObjectId> {
+        std::mem::take(&mut self.close_requests)
+    }
+
+    /// Applies an inspector-style inline edit and recomputes computed styles.
+    /// Named objects also persist the edit for autosave.
+    pub fn set_style_attribute(
+        &mut self,
+        object: ObjectId,
+        property: &str,
+        value: serde_json::Value,
+    ) -> Result<(), Box<dyn Error>> {
+        self.apply_style_value(object, property, Some(value))
+    }
+
+    /// Applies an edit initiated by the inspector and records undo history.
+    pub fn object_name(&self, object: ObjectId) -> Option<&str> {
+        self.names.get(&object).map(String::as_str)
+    }
+
+    /// Assigns a stable persistence name to a tree object. Existing overrides
+    /// for that name are applied immediately (used for client windows, which
+    /// are created outside the Lua UI).
+    pub fn name_object(&mut self, object: ObjectId, name: String) -> Result<(), Box<dyn Error>> {
+        if self.names.get(&object) == Some(&name) {
+            return Ok(());
+        }
+        self.names.insert(object, name.clone());
+        if let Some(properties) = self.overrides.get(&name).cloned() {
+            for (property, value) in properties {
+                self.styles.set_inline(object, property, value);
+            }
+        }
+        self.refresh_styles()?;
+        if self.is_window(object) {
+            self.dispatch_window_restore(object)?;
+        }
+        Ok(())
+    }
+
+    /// Flushes pending inspector edits after the autosave debounce.
+    pub fn autosave_tick(&mut self) -> Result<bool, Box<dyn Error>> {
+        let Some(path) = self.overrides_path.as_deref() else {
+            return Ok(false);
+        };
+        Ok(self.overrides.save_if_due(path, Instant::now())?)
+    }
+
+    /// Persists pending inspector edits immediately (shutdown/tests).
+    pub fn save_overrides_now(&mut self) -> Result<(), Box<dyn Error>> {
+        let Some(path) = self.overrides_path.as_deref() else {
+            return Ok(());
+        };
+        self.overrides.save_now(path)?;
+        Ok(())
+    }
+
+    /// Persisted inspector edits, used when rebuilding the workspace.
+    #[must_use]
+    pub fn overrides(&self) -> &Overrides {
+        &self.overrides
+    }
+
+    /// Path of the sidecar autosave file, if persistence is enabled.
+    #[must_use]
+    pub fn overrides_path(&self) -> Option<&std::path::Path> {
+        self.overrides_path.as_deref()
+    }
+
+    fn relayout(&mut self, width: f32, height: f32) -> Result<(), Box<dyn Error>> {
+        self.refresh_styles()?;
+        let scene = LayoutScene::from_tree(&self.tree, self.shell.inspector(), width, height);
+        let assignments = self.layout.layout(&scene)?;
+        apply_assignments(&mut self.tree, &assignments)?;
+        Ok(())
+    }
+}
+
+#[allow(dead_code)]
+fn center(rect: Rect) -> (f64, f64) {
+    (
+        f64::from(rect.x + rect.width / 2.0),
+        f64::from(rect.y + rect.height / 2.0),
+    )
+}
+
+/// Encodes an RGBA readback as a binary P6 PPM (alpha is dropped).
+pub fn ppm_bytes(frame: &RenderedFrame) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(16 + frame.width() as usize * frame.height() as usize * 3);
+    bytes.extend_from_slice(format!("P6\n{} {}\n255\n", frame.width(), frame.height()).as_bytes());
+    for y in 0..frame.height() {
+        for x in 0..frame.width() {
+            let [red, green, blue, _] = frame
+                .pixel_rgba(x, y)
+                .expect("readback dimensions match the frame");
+            bytes.extend_from_slice(&[red, green, blue]);
+        }
+    }
+    bytes
+}
+
+pub fn string(runtime: &ConfigRuntime, expression: &str) -> Result<String, Box<dyn Error>> {
+    runtime
+        .eval(expression)?
+        .as_str()
+        .map(str::to_owned)
+        .ok_or_else(|| format!("{expression} must be a string").into())
+}
+
+pub fn number(runtime: &ConfigRuntime, expression: &str) -> Result<f32, Box<dyn Error>> {
+    let value = runtime.eval(expression)?;
+    value
+        .as_f64()
+        .map(|number| number as f32)
+        .ok_or_else(|| format!("{expression} must be a number").into())
+}
+
+fn optional_string(runtime: &ConfigRuntime, expression: &str) -> Option<String> {
+    runtime
+        .eval(expression)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_owned))
+}
+
+fn optional_number(runtime: &ConfigRuntime, expression: &str) -> Option<f32> {
+    runtime
+        .eval(expression)
+        .ok()
+        .and_then(|value| value.as_f64())
+        .map(|number| number as f32)
+}
+
+pub(crate) fn dimension(value: f32, name: &str) -> Result<u32, Box<dyn Error>> {
+    if !value.is_finite() || value <= 0.0 || value > u32::MAX as f32 {
+        return Err(format!("{name} must be a positive finite dimension").into());
+    }
+    Ok(value.round() as u32)
+}

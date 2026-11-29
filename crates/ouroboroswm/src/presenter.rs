@@ -13,8 +13,8 @@ use ouroboroswm_renderer::{
 };
 
 use crate::compositor::Protocol;
-use crate::demo::{DesktopConfig, WindowDraw, quad};
 use crate::screencopy::{capture_bounds, deliver_frame, render_capture};
+use crate::workspace::{DesktopConfig, WindowDraw, quad};
 
 pub(crate) struct Presenter {
     textures: HashMap<ObjectId, TextureId>,

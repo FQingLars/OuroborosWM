@@ -4,19 +4,19 @@ use std::path::PathBuf;
 use serde_json::Value;
 
 mod compositor;
-mod demo;
 mod drm;
 mod layer;
 mod presenter;
 mod screencopy;
 mod settings;
 mod window;
+mod workspace;
 mod xwayland;
 
-use demo::{Demo, DesktopConfig, ppm_bytes};
 use ouroboroswm_config::ReloadableConfig;
 use ouroboroswm_renderer::DamageTracker;
 use settings::{ConfigInput, ConfigPaths};
+use workspace::{Demo, DesktopConfig, ppm_bytes};
 
 const DEFAULT_CONFIG: &str = include_str!("../../../assets/default.lua");
 

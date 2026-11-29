@@ -2,7 +2,7 @@
 //!
 //! X11 clients are ordinary scene objects: every managed X11 window gets a
 //! built-in `window` object through the same [`Shell`](ouroboroswm_shell::Shell)
-//! and [`Workspace`](crate::demo::Workspace) APIs as xdg toplevels. Rendering,
+//! and [`Workspace`](crate::workspace::Workspace) APIs as xdg toplevels. Rendering,
 //! hit-testing, focus, inspector edits, autosave and hot reload reuse the
 //! regular object path; this module only translates X11 lifecycle events and
 //! owns the X11 window manager connection.

@@ -1,0 +1,1469 @@
+use super::{
+    DEFAULT_LAYOUT, DesktopConfig, WindowDraw, Workspace, borders, parse_edit_value,
+    window_title_rect,
+};
+use crate::settings::Overrides;
+use ouroboroswm_core::{ObjectId, Rect};
+use ouroboroswm_inspect::AttributeKind;
+use ouroboroswm_ui::EventKind;
+use serde_json::json;
+
+#[test]
+fn color_text_parsing_accepts_hex_with_or_without_hash() {
+    assert_eq!(
+        parse_edit_value("#0AFF0A", &AttributeKind::Color),
+        Ok(json!("#0aff0a"))
+    );
+    assert_eq!(
+        parse_edit_value("89b4fa", &AttributeKind::Color),
+        Ok(json!("#89b4fa"))
+    );
+    assert_eq!(
+        parse_edit_value("#00000000", &AttributeKind::Color),
+        Ok(json!("#00000000"))
+    );
+    assert!(parse_edit_value("#12345", &AttributeKind::Color).is_err());
+    assert!(parse_edit_value("#zzzzzz", &AttributeKind::Color).is_err());
+}
+
+#[test]
+fn default_config_provides_desktop_values() {
+    let mut config = ouroboroswm_config::ReloadableConfig::new().unwrap();
+    config
+        .load(include_str!("../../../../assets/default.lua"))
+        .unwrap();
+    let desktop = DesktopConfig::from_runtime(config.current()).unwrap();
+    assert_eq!(desktop.name, "OuroborosWM");
+    assert_eq!(desktop.width, 1920.0);
+    assert_eq!(desktop.height, 1080.0);
+    assert_eq!(desktop.panel_height, 32.0);
+}
+
+#[test]
+fn theme_rule_computes_panel_style() {
+    let mut config = ouroboroswm_config::ReloadableConfig::new().unwrap();
+    config
+        .load(include_str!("../../../../assets/default.lua"))
+        .unwrap();
+    let desktop = DesktopConfig::from_runtime(config.current()).unwrap();
+    let styles = desktop.theme().unwrap();
+    let style = styles
+        .compute(&ouroboroswm_style::StyleTarget::new(1, "panel"), None)
+        .unwrap();
+    assert_eq!(
+        style.get("background").and_then(|value| value.as_str()),
+        Some("#1e1e2e")
+    );
+    assert_eq!(
+        style.get("thickness").and_then(|value| value.as_f64()),
+        Some(32.0)
+    );
+}
+
+fn desktop() -> DesktopConfig {
+    DesktopConfig {
+        name: "test".into(),
+        width: 1920.0,
+        height: 1080.0,
+        panel_height: 32.0,
+        background: "#111111".into(),
+        panel_background: "#222222".into(),
+        panel_foreground: "#ffffff".into(),
+        focus_border: "#89b4fa".into(),
+        focus_width: 2.0,
+    }
+}
+
+#[test]
+fn inline_style_edit_updates_the_panel_computed_style() {
+    let workspace = super::Workspace::new(&desktop()).unwrap();
+    let original = workspace.panel_style.get("background").cloned();
+    let mut workspace = workspace;
+    workspace
+        .set_style_attribute(workspace.panel, "background", serde_json::json!("#abcdef"))
+        .unwrap();
+    assert_ne!(workspace.panel_style.get("background").cloned(), original);
+    assert_eq!(
+        workspace
+            .panel_style
+            .get("background")
+            .and_then(serde_json::Value::as_str),
+        Some("#abcdef")
+    );
+}
+
+#[test]
+fn lua_click_mutates_the_object_style() {
+    let source = r##"
+            function ui()
+                local panel = wm.spawn("panel", nil, {
+                    name = "panel",
+                    rect = { x = 0, y = 0, width = 200, height = 32 },
+                    attributes = { thickness = 32 },
+                })
+                wm.spawn("button", panel, {
+                    name = "menu",
+                    rect = { x = 4, y = 4, width = 40, height = 24 },
+                    attributes = { label = "Menu" },
+                    on_click = function(self, event)
+                        return { consume = true, set = { background = "#ff0000" } }
+                    end,
+                })
+            end
+
+            function layout(ctx) return {} end
+        "##;
+    let mut workspace = Workspace::with_layout(&desktop(), source).unwrap();
+    let menu = workspace
+        .tree
+        .preorder()
+        .into_iter()
+        .find(|id| workspace.object_name(*id) == Some("menu"))
+        .unwrap();
+    let rect = workspace.tree.object(menu).unwrap().rect();
+    assert!(workspace.wants_pointer(menu));
+    let consumed = workspace
+        .dispatch_pointer(
+            ouroboroswm_ui::EventKind::Click,
+            f64::from(rect.x + rect.width / 2.0),
+            f64::from(rect.y + rect.height / 2.0),
+            Some(1),
+        )
+        .unwrap();
+    assert!(consumed.consumed);
+    assert_eq!(
+        workspace
+            .styles
+            .effective(menu)
+            .unwrap()
+            .get("background")
+            .and_then(serde_json::Value::as_str),
+        Some("#ff0000")
+    );
+}
+
+#[test]
+fn client_window_is_the_pointer_target_and_has_no_lua_handler() {
+    let mut demo = super::Demo::build(&desktop()).unwrap();
+    assert_eq!(demo.workspace.object_at(500.0, 400.0), Some(demo.window));
+    assert!(!demo.workspace.wants_pointer(demo.window));
+    let consumed = demo
+        .workspace
+        .dispatch_pointer(
+            ouroboroswm_ui::EventKind::PointerDown,
+            500.0,
+            400.0,
+            Some(0x110),
+        )
+        .unwrap();
+    assert!(!consumed.consumed);
+}
+
+fn opened_window(workspace: &mut super::Workspace) -> ObjectId {
+    let window = workspace
+        .shell
+        .spawn_window(
+            &mut workspace.tree,
+            Some(workspace.root),
+            Rect::new(0.0, 0.0, 100.0, 100.0),
+        )
+        .unwrap();
+    workspace.refresh_styles().unwrap();
+    workspace.dispatch_window_open(window).unwrap();
+    window
+}
+
+#[test]
+fn lua_title_drag_moves_and_clamps_the_window() {
+    let mut workspace = super::Workspace::new(&desktop()).unwrap();
+    let window = opened_window(&mut workspace);
+    assert_eq!(
+        workspace.tree.object(window).unwrap().rect(),
+        Rect::new(100.0, 100.0, 800.0, 600.0)
+    );
+
+    let down = workspace
+        .dispatch_pointer(EventKind::PointerDown, 200.0, 110.0, Some(0x110))
+        .unwrap();
+    assert!(down.consumed);
+    assert!(down.capture);
+
+    let moved = workspace
+        .dispatch_pointer_to(EventKind::PointerMove, window, 250.0, 160.0, None)
+        .unwrap();
+    assert!(moved.consumed);
+    assert_eq!(
+        workspace.tree.object(window).unwrap().rect(),
+        Rect::new(150.0, 150.0, 800.0, 600.0)
+    );
+
+    workspace
+        .dispatch_pointer_to(EventKind::PointerMove, window, -10_000.0, -10_000.0, None)
+        .unwrap();
+    assert_eq!(
+        workspace.tree.object(window).unwrap().rect(),
+        Rect::new(0.0, 0.0, 800.0, 600.0)
+    );
+
+    let up = workspace
+        .dispatch_pointer_to(EventKind::PointerUp, window, 0.0, 0.0, Some(0x110))
+        .unwrap();
+    assert!(up.consumed);
+}
+
+#[test]
+fn lua_right_edge_resize_respects_the_minimum_size() {
+    let mut workspace = super::Workspace::new(&desktop()).unwrap();
+    let window = opened_window(&mut workspace);
+
+    let down = workspace
+        .dispatch_pointer(EventKind::PointerDown, 897.0, 400.0, Some(0x110))
+        .unwrap();
+    assert!(down.capture);
+
+    workspace
+        .dispatch_pointer_to(EventKind::PointerMove, window, 957.0, 400.0, None)
+        .unwrap();
+    assert_eq!(
+        workspace.tree.object(window).unwrap().rect(),
+        Rect::new(100.0, 100.0, 860.0, 600.0)
+    );
+
+    workspace
+        .dispatch_pointer_to(EventKind::PointerMove, window, -10_000.0, 400.0, None)
+        .unwrap();
+    assert_eq!(
+        workspace.tree.object(window).unwrap().rect(),
+        Rect::new(100.0, 100.0, 64.0, 600.0)
+    );
+}
+
+#[test]
+fn lua_body_press_focuses_without_capturing_the_pointer() {
+    let mut workspace = super::Workspace::new(&desktop()).unwrap();
+    let window = opened_window(&mut workspace);
+
+    let down = workspace
+        .dispatch_pointer(EventKind::PointerDown, 400.0, 400.0, Some(0x110))
+        .unwrap();
+    assert!(!down.consumed);
+    assert!(!down.capture);
+    assert_eq!(workspace.tree.focused(), Some(window));
+    assert_eq!(
+        workspace.tree.object(window).unwrap().rect(),
+        Rect::new(100.0, 100.0, 800.0, 600.0)
+    );
+}
+
+#[test]
+fn lua_shift_tab_cycles_the_stack_backwards() {
+    let mut workspace = super::Workspace::new(&desktop()).unwrap();
+    let first = opened_window(&mut workspace);
+    let _second = opened_window(&mut workspace);
+    let third = opened_window(&mut workspace);
+    assert_eq!(workspace.tree.focused(), Some(third));
+
+    assert!(
+        workspace
+            .dispatch_key(EventKind::KeyDown, 15, 0.0, 0.0, true, true)
+            .unwrap()
+    );
+    assert_eq!(workspace.tree.focused(), Some(first));
+}
+
+#[test]
+fn workspace_bar_click_switches_workspaces() {
+    let mut workspace = super::Workspace::new(&desktop()).unwrap();
+    let window = opened_window(&mut workspace);
+    let bar = workspace
+        .tree
+        .preorder()
+        .into_iter()
+        .find(|id| workspace.object_name(*id) == Some("workspaces"))
+        .unwrap();
+    let rect = workspace.tree.object(bar).unwrap().rect();
+    let slot = rect.width / 9.0;
+    let center_y = f64::from(rect.y + rect.height / 2.0);
+
+    let switched = workspace
+        .dispatch_pointer(
+            ouroboroswm_ui::EventKind::Click,
+            f64::from(rect.x + slot * 1.5),
+            center_y,
+            Some(0x110),
+        )
+        .unwrap();
+    assert!(switched.consumed);
+    assert!(!workspace.tree.object(window).unwrap().visible());
+
+    let restored = workspace
+        .dispatch_pointer(
+            ouroboroswm_ui::EventKind::Click,
+            f64::from(rect.x + slot * 0.5),
+            center_y,
+            Some(0x110),
+        )
+        .unwrap();
+    assert!(restored.consumed);
+    assert!(workspace.tree.object(window).unwrap().visible());
+    assert_eq!(workspace.tree.focused(), Some(window));
+}
+
+#[test]
+fn lua_maximize_uses_attributes_and_tracks_output_resize() {
+    let mut workspace = super::Workspace::new(&desktop()).unwrap();
+    let window = opened_window(&mut workspace);
+    let original = workspace.tree.object(window).unwrap().rect();
+
+    assert!(
+        workspace
+            .dispatch_key(EventKind::KeyDown, 68, 0.0, 0.0, true, false)
+            .unwrap()
+    );
+    let inspector = workspace.shell.inspector();
+    assert_eq!(
+        inspector.get_computed(window, "maximized").unwrap(),
+        serde_json::json!(true)
+    );
+    assert!(
+        inspector
+            .get_computed(window, "restore_rect")
+            .unwrap()
+            .as_str()
+            .is_some_and(|value| !value.is_empty())
+    );
+
+    workspace.resize(1280.0, 720.0).unwrap();
+    assert_eq!(
+        workspace.tree.object(window).unwrap().rect(),
+        Rect::new(0.0, 40.0, 1280.0, 672.0)
+    );
+
+    assert!(
+        workspace
+            .dispatch_key(EventKind::KeyDown, 68, 0.0, 0.0, true, false)
+            .unwrap()
+    );
+    assert_eq!(workspace.tree.object(window).unwrap().rect(), original);
+}
+
+#[test]
+fn lua_workspaces_hide_and_restore_windows() {
+    let mut workspace = super::Workspace::new(&desktop()).unwrap();
+    let first = opened_window(&mut workspace);
+    let second = opened_window(&mut workspace);
+
+    assert!(workspace.tree.object(first).unwrap().visible());
+    assert!(workspace.tree.object(second).unwrap().visible());
+
+    assert!(
+        workspace
+            .dispatch_key(EventKind::KeyDown, 3, 0.0, 0.0, true, false)
+            .unwrap()
+    );
+    assert!(!workspace.tree.object(first).unwrap().visible());
+    assert!(!workspace.tree.object(second).unwrap().visible());
+    assert_eq!(workspace.tree.focused(), Some(workspace.root));
+
+    assert!(
+        workspace
+            .dispatch_key(EventKind::KeyDown, 2, 0.0, 0.0, true, false)
+            .unwrap()
+    );
+    assert!(workspace.tree.object(first).unwrap().visible());
+    assert!(workspace.tree.object(second).unwrap().visible());
+    assert_eq!(workspace.tree.focused(), Some(second));
+}
+
+#[test]
+fn lua_maximize_toggles_the_window_rect() {
+    let mut workspace = super::Workspace::new(&desktop()).unwrap();
+    let window = opened_window(&mut workspace);
+    let original = workspace.tree.object(window).unwrap().rect();
+
+    assert!(
+        workspace
+            .dispatch_key(EventKind::KeyDown, 68, 0.0, 0.0, true, false)
+            .unwrap()
+    );
+    let maximized = workspace.tree.object(window).unwrap().rect();
+    assert_eq!(maximized.x, 0.0);
+    assert_eq!(maximized.y, 32.0 + 8.0);
+    assert_eq!(maximized.width, 1920.0);
+    assert_eq!(maximized.height, 1080.0 - 40.0 - 8.0);
+    assert_eq!(workspace.take_resized_windows(), vec![window]);
+
+    assert!(
+        workspace
+            .dispatch_key(EventKind::KeyDown, 68, 0.0, 0.0, true, false)
+            .unwrap()
+    );
+    assert_eq!(workspace.tree.object(window).unwrap().rect(), original);
+}
+
+#[test]
+fn lua_titlebar_close_button_queues_a_close_request() {
+    let mut workspace = super::Workspace::new(&desktop()).unwrap();
+    let window = opened_window(&mut workspace);
+    let down = workspace
+        .dispatch_pointer(EventKind::PointerDown, 883.0, 112.0, Some(0x110))
+        .unwrap();
+    assert!(down.consumed);
+    assert_eq!(workspace.take_close_requests(), vec![window]);
+}
+
+#[test]
+fn lua_titlebar_minimize_button_hides_the_window() {
+    let mut workspace = super::Workspace::new(&desktop()).unwrap();
+    let window = opened_window(&mut workspace);
+    let down = workspace
+        .dispatch_pointer(EventKind::PointerDown, 835.0, 112.0, Some(0x110))
+        .unwrap();
+    assert!(down.consumed);
+    assert!(!workspace.tree.object(window).unwrap().visible());
+    assert_eq!(workspace.tree.focused(), Some(workspace.root));
+}
+
+#[test]
+fn lua_titlebar_maximize_button_toggles_the_window_rect() {
+    let mut workspace = super::Workspace::new(&desktop()).unwrap();
+    let window = opened_window(&mut workspace);
+    let original = workspace.tree.object(window).unwrap().rect();
+
+    assert!(
+        workspace
+            .dispatch_pointer(EventKind::PointerDown, 859.0, 112.0, Some(0x110))
+            .unwrap()
+            .consumed
+    );
+    assert_eq!(
+        workspace.tree.object(window).unwrap().rect(),
+        Rect::new(0.0, 40.0, 1920.0, 1032.0)
+    );
+    assert_eq!(workspace.take_resized_windows(), vec![window]);
+
+    assert!(
+        workspace
+            .dispatch_pointer(EventKind::PointerDown, 1879.0, 52.0, Some(0x110))
+            .unwrap()
+            .consumed
+    );
+    assert_eq!(workspace.tree.object(window).unwrap().rect(), original);
+}
+
+#[test]
+fn lua_minimize_and_cycle_restore_the_window() {
+    let mut workspace = super::Workspace::new(&desktop()).unwrap();
+    let window = opened_window(&mut workspace);
+
+    assert!(
+        workspace
+            .dispatch_key(EventKind::KeyDown, 67, 0.0, 0.0, true, false)
+            .unwrap()
+    );
+    assert!(!workspace.tree.object(window).unwrap().visible());
+    assert_eq!(
+        workspace
+            .shell
+            .inspector()
+            .get_computed(window, "minimized")
+            .unwrap(),
+        serde_json::json!(true)
+    );
+    assert_eq!(workspace.tree.focused(), Some(workspace.root));
+
+    assert!(
+        workspace
+            .dispatch_key(EventKind::KeyDown, 15, 0.0, 0.0, true, false)
+            .unwrap()
+    );
+    assert!(workspace.tree.object(window).unwrap().visible());
+    assert_eq!(
+        workspace
+            .shell
+            .inspector()
+            .get_computed(window, "minimized")
+            .unwrap(),
+        serde_json::json!(false)
+    );
+    assert_eq!(workspace.tree.focused(), Some(window));
+}
+
+#[test]
+fn lua_window_restore_applies_persisted_workspace_and_minimized_state() {
+    let mut workspace = super::Workspace::new(&desktop()).unwrap();
+    let window = opened_window(&mut workspace);
+    workspace
+        .name_object(window, "window:test".to_owned())
+        .unwrap();
+
+    workspace
+        .set_style_attribute(window, "workspace", serde_json::json!(2))
+        .unwrap();
+    assert!(workspace.tree.object(window).unwrap().visible());
+    workspace.dispatch_window_restore(window).unwrap();
+    assert!(!workspace.tree.object(window).unwrap().visible());
+    assert_eq!(workspace.tree.focused(), Some(workspace.root));
+
+    workspace
+        .set_style_attribute(window, "workspace", serde_json::json!(1))
+        .unwrap();
+    workspace.dispatch_window_restore(window).unwrap();
+    assert!(workspace.tree.object(window).unwrap().visible());
+
+    workspace
+        .set_style_attribute(window, "minimized", serde_json::json!(true))
+        .unwrap();
+    workspace.dispatch_window_restore(window).unwrap();
+    assert!(!workspace.tree.object(window).unwrap().visible());
+}
+
+#[test]
+fn lua_alt_f4_queues_a_close_request() {
+    let mut workspace = super::Workspace::new(&desktop()).unwrap();
+    let window = opened_window(&mut workspace);
+
+    assert!(
+        workspace
+            .dispatch_key(EventKind::KeyDown, 62, 0.0, 0.0, true, false)
+            .unwrap()
+    );
+    assert_eq!(workspace.take_close_requests(), vec![window]);
+}
+
+#[test]
+fn focusing_a_window_raises_it_above_the_others() {
+    let mut workspace = super::Workspace::new(&desktop()).unwrap();
+    let first = workspace
+        .shell
+        .spawn_window(
+            &mut workspace.tree,
+            Some(workspace.root),
+            Rect::new(100.0, 100.0, 400.0, 300.0),
+        )
+        .unwrap();
+    let second = workspace
+        .shell
+        .spawn_window(
+            &mut workspace.tree,
+            Some(workspace.root),
+            Rect::new(150.0, 150.0, 300.0, 200.0),
+        )
+        .unwrap();
+
+    workspace.focus_window(first).unwrap();
+    workspace.focus_window(second).unwrap();
+    assert_eq!(workspace.tree.focused(), Some(second));
+    assert!(workspace.tree.object(second).unwrap().z() > workspace.tree.object(first).unwrap().z());
+
+    workspace.focus_window(first).unwrap();
+    assert_eq!(workspace.tree.focused(), Some(first));
+    assert!(workspace.tree.object(first).unwrap().z() > workspace.tree.object(second).unwrap().z());
+}
+
+#[test]
+fn lua_window_open_places_focuses_and_queues_close() {
+    let mut workspace = super::Workspace::new(&desktop()).unwrap();
+    let window = workspace
+        .shell
+        .spawn_window(
+            &mut workspace.tree,
+            Some(workspace.root),
+            Rect::new(0.0, 0.0, 100.0, 100.0),
+        )
+        .unwrap();
+    workspace.refresh_styles().unwrap();
+
+    workspace.dispatch_window_open(window).unwrap();
+    assert_eq!(workspace.tree.focused(), Some(window));
+    assert_eq!(
+        workspace.tree.object(window).unwrap().rect(),
+        Rect::new(100.0, 100.0, 800.0, 600.0)
+    );
+
+    assert!(
+        workspace
+            .dispatch_key(EventKind::KeyDown, 62, 0.0, 0.0, true, false)
+            .unwrap()
+    );
+    assert_eq!(workspace.take_close_requests(), vec![window]);
+}
+
+#[test]
+fn default_layout_computes_root_and_panel_geometry() {
+    let workspace = super::Workspace::new(&desktop()).unwrap();
+    assert_eq!(
+        workspace.tree.object(workspace.root).unwrap().rect(),
+        Rect::new(0.0, 0.0, 1920.0, 1080.0)
+    );
+    assert_eq!(
+        workspace.tree.object(workspace.panel).unwrap().rect(),
+        Rect::new(0.0, 0.0, 1920.0, 32.0)
+    );
+}
+
+#[test]
+fn resize_runs_the_lua_layout() {
+    let source = r#"
+            function layout(ctx)
+                local rects = {}
+                for _, object in ipairs(ctx.objects) do
+                    if object.type == "root" then
+                        rects[#rects + 1] = {
+                            id = object.id, x = 0, y = 0,
+                            width = ctx.width, height = ctx.height,
+                        }
+                    elseif object.type == "panel" then
+                        rects[#rects + 1] = {
+                            id = object.id, x = 0, y = ctx.height - ctx.width / 10,
+                            width = ctx.width, height = ctx.width / 10,
+                        }
+                    end
+                end
+                return rects
+            end
+        "#;
+    let mut workspace = super::Workspace::with_layout(&desktop(), source).unwrap();
+    assert_eq!(
+        workspace.tree.object(workspace.panel).unwrap().rect(),
+        Rect::new(0.0, 888.0, 1920.0, 192.0)
+    );
+
+    workspace.resize(800.0, 600.0).unwrap();
+
+    assert_eq!(
+        workspace.tree.object(workspace.root).unwrap().rect(),
+        Rect::new(0.0, 0.0, 800.0, 600.0)
+    );
+    assert_eq!(
+        workspace.tree.object(workspace.panel).unwrap().rect(),
+        Rect::new(0.0, 520.0, 800.0, 80.0)
+    );
+}
+
+#[test]
+fn failing_layout_leaves_geometry_untouched() {
+    let source = r#"
+            function layout(ctx)
+                if ctx.width < 200 then
+                    error("desktop is too narrow")
+                end
+                local rects = {}
+                for _, object in ipairs(ctx.objects) do
+                    if object.type == "root" then
+                        rects[#rects + 1] = {
+                            id = object.id, x = 0, y = 0,
+                            width = ctx.width, height = ctx.height,
+                        }
+                    elseif object.type == "panel" then
+                        rects[#rects + 1] = {
+                            id = object.id, x = 0, y = 0,
+                            width = ctx.width, height = 32,
+                        }
+                    end
+                end
+                return rects
+            end
+        "#;
+    let mut workspace = super::Workspace::with_layout(&desktop(), source).unwrap();
+    let root_before = workspace.tree.object(workspace.root).unwrap().rect();
+    let panel_before = workspace.tree.object(workspace.panel).unwrap().rect();
+
+    assert!(workspace.resize(100.0, 100.0).is_err());
+
+    assert_eq!(
+        workspace.tree.object(workspace.root).unwrap().rect(),
+        root_before
+    );
+    assert_eq!(
+        workspace.tree.object(workspace.panel).unwrap().rect(),
+        panel_before
+    );
+}
+
+#[test]
+fn lua_layout_can_place_client_windows() {
+    let source = r#"
+            function layout(ctx)
+                local rects = {}
+                local windows = {}
+                for _, object in ipairs(ctx.objects) do
+                    if object.type == "root" then
+                        rects[#rects + 1] = {
+                            id = object.id, x = 0, y = 0,
+                            width = ctx.width, height = ctx.height,
+                        }
+                    elseif object.type == "panel" then
+                        rects[#rects + 1] = {
+                            id = object.id, x = 0, y = 0,
+                            width = ctx.width, height = 32,
+                        }
+                    elseif object.type == "window" then
+                        table.insert(windows, object)
+                    end
+                end
+                for index, object in ipairs(windows) do
+                    rects[#rects + 1] = {
+                        id = object.id,
+                        x = 0,
+                        y = 32 + (index - 1) * 100,
+                        width = ctx.width,
+                        height = 100,
+                    }
+                end
+                return rects
+            end
+        "#;
+    let mut workspace = super::Workspace::with_layout(&desktop(), source).unwrap();
+    let first = workspace
+        .shell
+        .spawn_window(
+            &mut workspace.tree,
+            Some(workspace.root),
+            Rect::new(10.0, 10.0, 50.0, 50.0),
+        )
+        .unwrap();
+    let second = workspace
+        .shell
+        .spawn_window(
+            &mut workspace.tree,
+            Some(workspace.root),
+            Rect::new(20.0, 20.0, 50.0, 50.0),
+        )
+        .unwrap();
+
+    workspace.resize(800.0, 600.0).unwrap();
+
+    assert_eq!(
+        workspace.tree.object(first).unwrap().rect(),
+        Rect::new(0.0, 32.0, 800.0, 100.0)
+    );
+    assert_eq!(
+        workspace.tree.object(second).unwrap().rect(),
+        Rect::new(0.0, 132.0, 800.0, 100.0)
+    );
+}
+
+#[test]
+fn resize_updates_root_and_panel_but_keeps_windows() {
+    let mut config = ouroboroswm_config::ReloadableConfig::new().unwrap();
+    config
+        .load(include_str!("../../../../assets/default.lua"))
+        .unwrap();
+    let desktop = DesktopConfig::from_runtime(config.current()).unwrap();
+    let mut workspace = super::Workspace::new(&desktop).unwrap();
+    let window = workspace
+        .shell
+        .spawn_window(
+            &mut workspace.tree,
+            Some(workspace.root),
+            Rect::new(50.0, 60.0, 320.0, 200.0),
+        )
+        .unwrap();
+
+    workspace.resize(1280.0, 720.0).unwrap();
+
+    assert_eq!(
+        workspace.tree.object(workspace.root).unwrap().rect(),
+        Rect::new(0.0, 0.0, 1280.0, 720.0)
+    );
+    let panel = workspace.tree.object(workspace.panel).unwrap().rect();
+    assert_eq!(panel.width, 1280.0);
+    assert_eq!(panel.height, desktop.panel_height);
+    assert_eq!(
+        workspace.tree.object(window).unwrap().rect(),
+        Rect::new(50.0, 60.0, 320.0, 200.0)
+    );
+    assert!(workspace.resize(0.0, 720.0).is_err());
+}
+
+#[test]
+fn borders_surround_the_window_without_gaps() {
+    let rect = Rect::new(10.0, 20.0, 100.0, 50.0);
+    let borders = borders(rect, 2.0);
+    assert_eq!(borders[0], Rect::new(10.0, 20.0, 100.0, 2.0));
+    assert_eq!(borders[1], Rect::new(10.0, 68.0, 100.0, 2.0));
+    assert_eq!(borders[2], Rect::new(10.0, 20.0, 2.0, 50.0));
+    assert_eq!(borders[3], Rect::new(108.0, 20.0, 2.0, 50.0));
+}
+
+#[test]
+fn title_bar_spans_the_top_of_the_window() {
+    let rect = Rect::new(10.0, 20.0, 100.0, 50.0);
+    assert_eq!(
+        window_title_rect(rect, 24.0),
+        Rect::new(10.0, 20.0, 100.0, 24.0)
+    );
+}
+
+#[test]
+fn window_chrome_comes_from_lua_draw_not_a_special_scene_branch() {
+    use ouroboroswm_renderer::{DrawCommand, MaterialId};
+
+    let mut workspace = super::Workspace::new(&desktop()).unwrap();
+    let window = workspace
+        .shell
+        .spawn_window(
+            &mut workspace.tree,
+            Some(workspace.root),
+            Rect::new(100.0, 100.0, 400.0, 300.0),
+        )
+        .unwrap();
+    workspace
+        .shell
+        .inspector_mut()
+        .set(window, "app_id", json!("kitty"))
+        .unwrap();
+    workspace.refresh_styles().unwrap();
+
+    let scene = workspace
+        .scene(
+            &desktop(),
+            &[WindowDraw::new(window, None)],
+            MaterialId::from_raw(0),
+        )
+        .unwrap();
+    assert!(scene.commands().iter().any(|command| matches!(
+        command,
+        DrawCommand::Text { text, .. } if text == "kitty"
+    )));
+    assert!(
+        scene
+            .commands()
+            .iter()
+            .filter(|command| matches!(command, DrawCommand::Quad { .. }))
+            .count()
+            >= 5
+    );
+}
+
+#[test]
+fn persisted_overrides_outrank_the_base_styles() {
+    let mut config = ouroboroswm_config::ReloadableConfig::new().unwrap();
+    config.load(DEFAULT_LAYOUT).unwrap();
+    let desktop = DesktopConfig::from_runtime(config.current()).unwrap();
+
+    let mut overrides = Overrides::default();
+    overrides.set("panel", "background", json!("#123456"));
+    let workspace = Workspace::with_source(&desktop, DEFAULT_LAYOUT, overrides, None).unwrap();
+    assert_eq!(
+        workspace.panel_style.get("background"),
+        Some(&json!("#123456"))
+    );
+}
+
+#[test]
+fn inspector_edit_is_recorded_for_autosave() {
+    let mut config = ouroboroswm_config::ReloadableConfig::new().unwrap();
+    config.load(DEFAULT_LAYOUT).unwrap();
+    let desktop = DesktopConfig::from_runtime(config.current()).unwrap();
+    let mut workspace = Workspace::new(&desktop).unwrap();
+
+    workspace
+        .set_style_attribute(workspace.panel, "background", json!("#abcdef"))
+        .unwrap();
+    assert_eq!(
+        workspace.panel_style.get("background"),
+        Some(&json!("#abcdef"))
+    );
+    assert_eq!(
+        workspace
+            .overrides()
+            .get("panel")
+            .and_then(|properties| properties.get("background")),
+        Some(&json!("#abcdef"))
+    );
+}
+
+#[test]
+fn autosave_writes_overrides_to_the_sidecar_file() {
+    let dir = std::env::temp_dir().join(format!("ouroboroswm-autosave-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("user.json");
+
+    let mut config = ouroboroswm_config::ReloadableConfig::new().unwrap();
+    config.load(DEFAULT_LAYOUT).unwrap();
+    let desktop = DesktopConfig::from_runtime(config.current()).unwrap();
+    let mut workspace = Workspace::with_source(
+        &desktop,
+        DEFAULT_LAYOUT,
+        Overrides::default(),
+        Some(path.clone()),
+    )
+    .unwrap();
+    workspace
+        .set_style_attribute(workspace.panel, "background", json!("#0f0f0f"))
+        .unwrap();
+    workspace.save_overrides_now().unwrap();
+
+    let saved: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(
+        saved.get("panel").and_then(|panel| panel.get("background")),
+        Some(&json!("#0f0f0f"))
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn inspector_toggles_and_lists_every_bound_object() {
+    let desktop = desktop();
+    let mut workspace = Workspace::new(&desktop).unwrap();
+
+    assert!(!workspace.inspector_visible());
+    assert!(workspace.handle_inspector_key(88, false).unwrap());
+    assert!(workspace.inspector_visible());
+
+    let inspector = workspace.inspector.as_ref().unwrap();
+    assert!(inspector.objects.contains(&workspace.panel));
+    assert!(!inspector.objects.contains(&inspector.object));
+
+    assert!(workspace.handle_inspector_key(1, false).unwrap());
+    assert!(!workspace.inspector_visible());
+}
+
+#[test]
+fn inspector_toggle_adds_high_z_scene_commands() {
+    let desktop = desktop();
+    let mut workspace = Workspace::new(&desktop).unwrap();
+    let material = ouroboroswm_renderer::MaterialId::from_raw(0);
+    let hidden = workspace.scene(&desktop, &[], material).unwrap();
+    let hidden_count = hidden.commands().len();
+
+    workspace.handle_inspector_key(88, false).unwrap();
+    let visible = workspace.scene(&desktop, &[], material).unwrap();
+
+    assert!(visible.commands().len() > hidden_count);
+    assert!(
+        visible
+            .commands()
+            .iter()
+            .map(ouroboroswm_renderer::DrawCommand::z)
+            .max()
+            .is_some_and(|z| z >= 40_000)
+    );
+}
+
+#[test]
+fn inspector_renders_over_the_desktop() {
+    let desktop = desktop();
+    let mut demo = super::Demo::build(&desktop).unwrap();
+    demo.workspace.handle_inspector_key(88, false).unwrap();
+    let frame = match demo.render(&desktop) {
+        Ok(frame) => frame,
+        Err(error) => {
+            eprintln!("skipping Vulkan inspector render: {error}");
+            return;
+        }
+    };
+    let pixel = frame.pixel_rgba(1900, 100).expect("in-bounds pixel");
+    assert_ne!(pixel, [0x11, 0x11, 0x11, 255]);
+}
+
+#[test]
+fn inspector_pointer_selects_object_and_attribute_rows() {
+    let desktop = desktop();
+    let mut workspace = Workspace::new(&desktop).unwrap();
+    workspace.handle_inspector_key(88, false).unwrap();
+
+    let panel_index = workspace
+        .inspector
+        .as_ref()
+        .unwrap()
+        .objects
+        .iter()
+        .position(|id| *id == workspace.panel)
+        .unwrap();
+    let list = workspace.inspector.as_ref().unwrap().list;
+    let list_rect = workspace.tree.object(list).unwrap().rect();
+    let row_y = list_rect.y + ((panel_index + 1) as f32 + 0.5) * super::INSPECTOR_LINE_HEIGHT;
+    assert!(
+        workspace
+            .handle_inspector_pointer(f64::from(list_rect.x) + 8.0, f64::from(row_y))
+            .unwrap()
+    );
+    assert_eq!(
+        workspace.inspector.as_ref().unwrap().object_index,
+        panel_index
+    );
+
+    let details = workspace.inspector.as_ref().unwrap().details;
+    let details_rect = workspace.tree.object(details).unwrap().rect();
+    let names = workspace.attribute_names(workspace.panel);
+    let background = names.iter().position(|name| name == "background").unwrap();
+    let attribute_y = details_rect.y + (background as f32 + 2.5) * super::INSPECTOR_LINE_HEIGHT;
+    workspace
+        .handle_inspector_pointer(f64::from(details_rect.x) + 8.0, f64::from(attribute_y))
+        .unwrap();
+    assert_eq!(
+        workspace.inspector.as_ref().unwrap().attribute_index,
+        background
+    );
+
+    // Clicks outside the overlay are not consumed.
+    assert!(!workspace.handle_inspector_pointer(1.0, 1000.0).unwrap());
+}
+
+#[test]
+fn inspector_text_editor_commits_string_attributes() {
+    let desktop = desktop();
+    let mut workspace = Workspace::new(&desktop).unwrap();
+    let window = workspace
+        .shell
+        .spawn_window(
+            &mut workspace.tree,
+            Some(workspace.root),
+            Rect::new(10.0, 10.0, 200.0, 150.0),
+        )
+        .unwrap();
+    workspace
+        .name_object(window, "window:test".to_owned())
+        .unwrap();
+    workspace.refresh_inspector().unwrap();
+    workspace.handle_inspector_key(88, false).unwrap();
+
+    let window_index = workspace
+        .inspector
+        .as_ref()
+        .unwrap()
+        .objects
+        .iter()
+        .position(|id| *id == window)
+        .unwrap();
+    let title_index = workspace
+        .attribute_names(window)
+        .iter()
+        .position(|name| name == "title")
+        .unwrap();
+    {
+        let inspector = workspace.inspector.as_mut().unwrap();
+        inspector.object_index = window_index;
+        inspector.attribute_index = title_index;
+    }
+
+    assert!(workspace.handle_inspector_key(28, false).unwrap());
+    assert!(workspace.inspector_editing());
+    workspace
+        .inspector
+        .as_mut()
+        .unwrap()
+        .editing
+        .as_mut()
+        .unwrap()
+        .buffer
+        .clear();
+    workspace.handle_inspector_text('h').unwrap();
+    workspace.handle_inspector_text('i').unwrap();
+    assert!(
+        workspace
+            .handle_inspector_edit_sym(smithay::input::keyboard::keysyms::KEY_Return.into())
+            .unwrap()
+    );
+
+    assert!(!workspace.inspector_editing());
+    assert_eq!(
+        workspace
+            .shell
+            .inspector()
+            .get_computed(window, "title")
+            .unwrap(),
+        json!("hi")
+    );
+    assert_eq!(
+        workspace
+            .overrides()
+            .get("window:test")
+            .and_then(|properties| properties.get("title")),
+        Some(&json!("hi"))
+    );
+}
+
+#[test]
+fn inspector_number_editor_rejects_invalid_input() {
+    let desktop = desktop();
+    let mut workspace = Workspace::new(&desktop).unwrap();
+    let window = workspace
+        .shell
+        .spawn_window(
+            &mut workspace.tree,
+            Some(workspace.root),
+            Rect::new(10.0, 10.0, 200.0, 150.0),
+        )
+        .unwrap();
+    workspace.refresh_inspector().unwrap();
+    workspace.handle_inspector_key(88, false).unwrap();
+
+    let window_index = workspace
+        .inspector
+        .as_ref()
+        .unwrap()
+        .objects
+        .iter()
+        .position(|id| *id == window)
+        .unwrap();
+    let width_index = workspace
+        .attribute_names(window)
+        .iter()
+        .position(|name| name == "border_width")
+        .unwrap();
+    {
+        let inspector = workspace.inspector.as_mut().unwrap();
+        inspector.object_index = window_index;
+        inspector.attribute_index = width_index;
+    }
+
+    assert!(workspace.handle_inspector_key(28, false).unwrap());
+    {
+        let edit = workspace
+            .inspector
+            .as_mut()
+            .unwrap()
+            .editing
+            .as_mut()
+            .unwrap();
+        edit.buffer.clear();
+        edit.buffer.push_str("not-a-number");
+    }
+    workspace
+        .handle_inspector_edit_sym(smithay::input::keyboard::keysyms::KEY_Return.into())
+        .unwrap();
+    assert!(workspace.inspector_editing());
+    assert!(
+        workspace
+            .inspector
+            .as_ref()
+            .unwrap()
+            .editing
+            .as_ref()
+            .unwrap()
+            .error
+            .is_some()
+    );
+
+    {
+        let edit = workspace
+            .inspector
+            .as_mut()
+            .unwrap()
+            .editing
+            .as_mut()
+            .unwrap();
+        edit.buffer.clear();
+        edit.buffer.push_str("6.5");
+    }
+    workspace
+        .handle_inspector_edit_sym(smithay::input::keyboard::keysyms::KEY_Return.into())
+        .unwrap();
+    assert!(!workspace.inspector_editing());
+    assert_eq!(
+        workspace
+            .shell
+            .inspector()
+            .get_computed(window, "border_width")
+            .unwrap(),
+        json!(6.5)
+    );
+}
+
+#[test]
+fn inspector_color_editor_commits_hex_and_persists_it() {
+    let desktop = desktop();
+    let mut workspace = Workspace::new(&desktop).unwrap();
+    workspace.handle_inspector_key(88, false).unwrap();
+
+    let panel_index = workspace
+        .inspector
+        .as_ref()
+        .unwrap()
+        .objects
+        .iter()
+        .position(|id| *id == workspace.panel)
+        .unwrap();
+    let names = workspace.attribute_names(workspace.panel);
+    let background = names.iter().position(|name| name == "background").unwrap();
+    {
+        let inspector = workspace.inspector.as_mut().unwrap();
+        inspector.object_index = panel_index;
+        inspector.attribute_index = background;
+    }
+
+    // Enter opens a text editor for colors instead of cycling a palette.
+    assert!(workspace.handle_inspector_key(28, false).unwrap());
+    assert!(workspace.inspector_editing());
+
+    {
+        let edit = workspace
+            .inspector
+            .as_mut()
+            .unwrap()
+            .editing
+            .as_mut()
+            .unwrap();
+        edit.buffer.clear();
+        edit.buffer.push_str("zzz");
+    }
+    workspace
+        .handle_inspector_edit_sym(smithay::input::keyboard::keysyms::KEY_Return.into())
+        .unwrap();
+    assert!(workspace.inspector_editing());
+    assert!(
+        workspace
+            .inspector
+            .as_ref()
+            .unwrap()
+            .editing
+            .as_ref()
+            .unwrap()
+            .error
+            .is_some()
+    );
+
+    {
+        let edit = workspace
+            .inspector
+            .as_mut()
+            .unwrap()
+            .editing
+            .as_mut()
+            .unwrap();
+        edit.buffer.clear();
+        edit.buffer.push_str("0AFF0A");
+    }
+    workspace
+        .handle_inspector_edit_sym(smithay::input::keyboard::keysyms::KEY_Return.into())
+        .unwrap();
+    assert!(!workspace.inspector_editing());
+    assert_eq!(
+        workspace
+            .shell
+            .inspector()
+            .get_computed(workspace.panel, "background")
+            .unwrap(),
+        json!("#0aff0a")
+    );
+    assert_eq!(
+        workspace
+            .overrides()
+            .get("panel")
+            .and_then(|properties| properties.get("background")),
+        Some(&json!("#0aff0a"))
+    );
+}
+
+#[test]
+fn inspector_hierarchy_collapses_and_expands_descendants() {
+    let desktop = desktop();
+    let mut workspace = Workspace::new(&desktop).unwrap();
+    workspace.handle_inspector_key(88, false).unwrap();
+
+    let child = *workspace
+        .tree
+        .children(workspace.panel)
+        .unwrap()
+        .first()
+        .unwrap();
+    let panel_index = workspace
+        .inspector
+        .as_ref()
+        .unwrap()
+        .objects
+        .iter()
+        .position(|id| *id == workspace.panel)
+        .unwrap();
+    workspace.inspector.as_mut().unwrap().object_index = panel_index;
+
+    assert!(workspace.handle_inspector_key(57, false).unwrap());
+    assert!(
+        workspace
+            .inspector
+            .as_ref()
+            .unwrap()
+            .collapsed
+            .contains(&workspace.panel)
+    );
+    assert!(
+        !workspace
+            .inspector
+            .as_ref()
+            .unwrap()
+            .objects
+            .contains(&child)
+    );
+
+    assert!(workspace.handle_inspector_key(57, false).unwrap());
+    assert!(
+        workspace
+            .inspector
+            .as_ref()
+            .unwrap()
+            .objects
+            .contains(&child)
+    );
+}
+
+#[test]
+fn inspector_toggles_source_and_computed_details() {
+    let desktop = desktop();
+    let mut workspace = Workspace::new(&desktop).unwrap();
+    workspace.handle_inspector_key(88, false).unwrap();
+    let details = workspace.inspector.as_ref().unwrap().details;
+
+    let source = workspace
+        .shell
+        .inspector()
+        .get(details, "content")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(source.contains("SOURCE"));
+
+    assert!(workspace.handle_inspector_key(46, false).unwrap());
+    let computed = workspace
+        .shell
+        .inspector()
+        .get(details, "content")
+        .unwrap()
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(computed.contains("COMPUTED"));
+    assert!(
+        workspace
+            .shell
+            .inspector()
+            .get(
+                workspace.inspector.as_ref().unwrap().object,
+                "show_computed"
+            )
+            .unwrap()
+            .as_bool()
+            .unwrap()
+    );
+
+    assert!(workspace.handle_inspector_key(46, false).unwrap());
+    let source_again = workspace.shell.inspector().get(details, "content").unwrap();
+    assert!(source_again.as_str().unwrap().contains("SOURCE"));
+}
+
+#[test]
+fn inspector_undo_and_redo_restore_the_previous_source_value() {
+    let desktop = desktop();
+    let mut workspace = Workspace::new(&desktop).unwrap();
+    workspace.handle_inspector_key(88, false).unwrap();
+
+    workspace
+        .set_inspector_attribute(workspace.panel, "background", json!("#abcdef"))
+        .unwrap();
+    assert_eq!(
+        workspace
+            .shell
+            .inspector()
+            .get_computed(workspace.panel, "background")
+            .unwrap(),
+        json!("#abcdef")
+    );
+    assert_eq!(
+        workspace
+            .overrides()
+            .get("panel")
+            .and_then(|properties| properties.get("background")),
+        Some(&json!("#abcdef"))
+    );
+
+    assert!(workspace.handle_inspector_key(44, true).unwrap());
+    assert_eq!(
+        workspace
+            .shell
+            .inspector()
+            .get_computed(workspace.panel, "background")
+            .unwrap(),
+        json!("#1e1e2e")
+    );
+    assert!(
+        workspace
+            .overrides()
+            .get("panel")
+            .and_then(|properties| properties.get("background"))
+            .is_none()
+    );
+
+    assert!(workspace.handle_inspector_key(21, true).unwrap());
+    assert_eq!(
+        workspace
+            .shell
+            .inspector()
+            .get_computed(workspace.panel, "background")
+            .unwrap(),
+        json!("#abcdef")
+    );
+    assert_eq!(
+        workspace
+            .overrides()
+            .get("panel")
+            .and_then(|properties| properties.get("background")),
+        Some(&json!("#abcdef"))
+    );
+}
+
+#[test]
+fn inspector_filter_limits_the_object_list_and_accepts_text() {
+    let desktop = desktop();
+    let mut workspace = Workspace::new(&desktop).unwrap();
+    workspace.handle_inspector_key(88, false).unwrap();
+    let badge = workspace
+        .names
+        .iter()
+        .find_map(|(id, name)| (name == "badge").then_some(*id))
+        .unwrap();
+
+    assert!(workspace.begin_filter().unwrap());
+    for character in "badge".chars() {
+        workspace.handle_inspector_filter_text(character).unwrap();
+    }
+    assert_eq!(workspace.inspector.as_ref().unwrap().filter, "badge");
+    assert_eq!(workspace.inspector.as_ref().unwrap().objects, vec![badge]);
+
+    workspace.inspector.as_mut().unwrap().filter.clear();
+    workspace.refresh_inspector().unwrap();
+    assert!(workspace.inspector.as_ref().unwrap().objects.len() > 1);
+}
+
+#[test]
+fn hiding_the_inspector_stops_filter_typing() {
+    let desktop = desktop();
+    let mut workspace = Workspace::new(&desktop).unwrap();
+    workspace.handle_inspector_key(88, false).unwrap();
+    assert!(workspace.begin_filter().unwrap());
+    assert!(workspace.inspector_filtering());
+
+    workspace.handle_inspector_key(88, false).unwrap();
+    assert!(!workspace.inspector_visible());
+    assert!(!workspace.inspector_filtering());
+    assert!(!workspace.inspector_typing());
+}
+
+#[test]
+fn inspector_wheel_scroll_moves_the_visible_window() {
+    let desktop = desktop();
+    let mut workspace = Workspace::new(&desktop).unwrap();
+    for index in 0..60 {
+        workspace
+            .shell
+            .spawn_text(
+                &mut workspace.tree,
+                Some(workspace.root),
+                Rect::new(0.0, 40.0 + index as f32, 100.0, 20.0),
+            )
+            .unwrap();
+    }
+    workspace.refresh_inspector().unwrap();
+    workspace.handle_inspector_key(88, false).unwrap();
+    assert_eq!(workspace.inspector.as_ref().unwrap().list_start, 0);
+
+    assert!(workspace.handle_inspector_scroll(5.0).unwrap());
+    assert_eq!(workspace.inspector.as_ref().unwrap().list_start, 5);
+    assert!(workspace.handle_inspector_scroll(-100.0).unwrap());
+    assert_eq!(workspace.inspector.as_ref().unwrap().list_start, 0);
+}

@@ -21,7 +21,7 @@ pub(crate) const TOP_Z: i32 = 2_000;
 /// below the built-in inspector (10 000) and the compositor cursor.
 pub(crate) const OVERLAY_Z: i32 = 9_000;
 
-/// Z used by the desktop backdrop in [`crate::demo::Workspace::scene`].
+/// Z used by the desktop backdrop in [`crate::workspace::Workspace::scene`].
 ///
 /// It must be lower than [`BACKGROUND_Z`] so a wallpaper layer can cover the
 /// configured desktop colour.
