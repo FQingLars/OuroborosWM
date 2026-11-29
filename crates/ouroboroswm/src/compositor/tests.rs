@@ -1,14 +1,14 @@
 use super::{
     ActiveConstraint, ConstraintKind, FocusState, OutputInfo, PointerMotion, Protocol,
-    RectangleKind, RegionAttributes, apply_layer_attributes, confine_local, constraint_motion,
-    copy_shm, global_bounds, ime_parent_geometry, left_to_right_positions, popup_rect,
-    topmost_object,
+    apply_layer_attributes, confine_local, constraint_motion, copy_shm, global_bounds,
+    ime_parent_geometry, left_to_right_positions, popup_rect, topmost_object,
 };
 use crate::workspace::{DesktopConfig, Workspace};
 use ash::vk;
 use ouroboroswm_core::Rect;
 use smithay::reexports::wayland_server::protocol::wl_shm;
 use smithay::utils::{Logical, Point, Rectangle, Size};
+use smithay::wayland::compositor::{RectangleKind, RegionAttributes};
 use smithay::wayland::shell::wlr_layer::{
     Anchor, ExclusiveZone, KeyboardInteractivity, Layer, LayerSurfaceCachedState, Margins,
 };
