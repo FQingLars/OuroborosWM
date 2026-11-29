@@ -472,6 +472,11 @@ function ui()
             end
             return { windows = actions }
         end,
+        -- Client-initiated minimize (e.g. X11 WM_CHANGE_STATE). Policy lives
+        -- here, not in Rust: reuse the same action as Alt+F9 / titlebar.
+        on_window_minimize_request = function(self, event)
+            return minimize_window(event, self)
+        end,
         on_pointer_down = function(self, event)
             local a = self.attributes
             local r = self.rect

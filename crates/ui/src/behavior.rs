@@ -16,7 +16,7 @@ use serde_json::Value as JsonValue;
 
 use crate::StyleRuntime;
 
-/// Pointer and keyboard events dispatched to Lua handlers.
+/// Pointer, keyboard and window-lifecycle events dispatched to Lua handlers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EventKind {
     Click,
@@ -27,6 +27,7 @@ pub enum EventKind {
     KeyUp,
     WindowOpen,
     WindowRestore,
+    WindowMinimizeRequest,
     WindowCloseRequest,
     Focus,
     Frame,
@@ -44,6 +45,7 @@ impl EventKind {
             Self::KeyUp => "key_up",
             Self::WindowOpen => "window_open",
             Self::WindowRestore => "window_restore",
+            Self::WindowMinimizeRequest => "window_minimize_request",
             Self::WindowCloseRequest => "window_close_request",
             Self::Focus => "focus",
             Self::Frame => "frame",
@@ -61,6 +63,7 @@ impl EventKind {
             Self::KeyUp => "on_key_up",
             Self::WindowOpen => "on_window_open",
             Self::WindowRestore => "on_window_restore",
+            Self::WindowMinimizeRequest => "on_window_minimize_request",
             Self::WindowCloseRequest => "on_window_close_request",
             Self::Focus => "on_focus",
             Self::Frame => "on_frame",
@@ -458,16 +461,70 @@ impl BehaviorRuntime {
         key: Option<u32>,
         mods: KeyMods,
     ) -> BehaviorOutcome {
+        self.dispatch_chain(
+            tree, inspector, styles, names, kind, target, x, y, button, key, mods, true,
+        )
+    }
+
+    /// Dispatches an event to exactly one object, never to its ancestors.
+    ///
+    /// Used for client-initiated window protocol requests: the request belongs
+    /// to that window, so bubbling it into shell objects would invent policy
+    /// the Lua config never declared.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_direct(
+        &self,
+        tree: &ObjectTree,
+        inspector: &Inspector,
+        styles: Option<&StyleRuntime>,
+        names: &HashMap<ObjectId, String>,
+        kind: EventKind,
+        target: ObjectId,
+        x: f64,
+        y: f64,
+        button: Option<u32>,
+        key: Option<u32>,
+        mods: KeyMods,
+    ) -> BehaviorOutcome {
+        self.dispatch_chain(
+            tree, inspector, styles, names, kind, target, x, y, button, key, mods, false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_chain(
+        &self,
+        tree: &ObjectTree,
+        inspector: &Inspector,
+        styles: Option<&StyleRuntime>,
+        names: &HashMap<ObjectId, String>,
+        kind: EventKind,
+        target: ObjectId,
+        x: f64,
+        y: f64,
+        button: Option<u32>,
+        key: Option<u32>,
+        mods: KeyMods,
+        bubble: bool,
+    ) -> BehaviorOutcome {
         let mut outcome = BehaviorOutcome::default();
         let Some(runtime) = &self.runtime else {
             return outcome;
+        };
+
+        let next = |id: ObjectId| {
+            if bubble {
+                tree.parent(id).ok().flatten()
+            } else {
+                None
+            }
         };
 
         let mut current = Some(target);
         while let Some(id) = current {
             let function = self.handler_for(inspector, id, kind);
             let Some(function) = function else {
-                current = tree.parent(id).ok().flatten();
+                current = next(id);
                 continue;
             };
 
@@ -492,7 +549,7 @@ impl BehaviorRuntime {
                 Ok(value) => value,
                 Err(error) => {
                     outcome.errors.push(error.to_string());
-                    current = tree.parent(id).ok().flatten();
+                    current = next(id);
                     continue;
                 }
             };
@@ -516,7 +573,7 @@ impl BehaviorRuntime {
                 Err(error) => outcome.errors.push(error.to_string()),
             }
 
-            current = tree.parent(id).ok().flatten();
+            current = next(id);
         }
 
         outcome
@@ -1101,6 +1158,7 @@ pub(crate) fn parse_behavior(lua: &mlua::Lua, table: &Table) -> mlua::Result<Beh
         EventKind::KeyUp,
         EventKind::WindowOpen,
         EventKind::WindowRestore,
+        EventKind::WindowMinimizeRequest,
         EventKind::WindowCloseRequest,
         EventKind::Focus,
         EventKind::Frame,

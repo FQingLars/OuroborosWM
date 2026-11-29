@@ -61,11 +61,13 @@
   переходов для workspace switch/maximize/minimize/open-close в конфиге нет, их
   нужно описывать в Lua. Анимации идут только в `--window`/`--drm` (в
   `--compositor`/`--capture`/`--dump-frame` нет presentation loop).
-- Свёрнутые xdg-окна скрыты на уровне сцены и не получают frame callbacks —
-  это корректное поведение: compositor не может приказать xdg_toplevel
-  размапиться. `XDG_TOPLEVEL_STATE_SUSPENDED` (v6) — только advisory, не unmap.
-  X11-окна можно скрывать через `X11Surface::set_hidden`, это пока не подключено
-  к Lua-minimize.
+- Свёрнутые xdg-окна скрыты на уровне сцены и не получают frame callbacks.
+  `visible=false` из Lua-действия шлёт advisory `xdg_toplevel` configure с
+  `XDG_TOPLEVEL_STATE_SUSPENDED` (v6), но не unmap; клиент может продолжать
+  рендерить. X11-окно при том же действии получает `X11Surface::set_hidden`.
+  Клиентский `WM_CHANGE_STATE` (`XwmHandler::minimize_request`) диспатчится как
+  `on_window_minimize_request` только целевому окну; решение и видимость
+  задаёт Lua, Rust политику не хардкодит.
 - Политика фокуса не формализована в AGENTS: текущее поведение задаёт
   `assets/default.lua`.
 - `wm.api_version = 1` есть, но внешних пользователей и гарантий стабильности

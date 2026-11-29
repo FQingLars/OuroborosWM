@@ -233,8 +233,6 @@ pub(crate) struct Protocol {
     ctrl_pressed: bool,
     /// Shift modifier state, used for reverse window cycling.
     shift_pressed: bool,
-    /// Last size sent to a client during a Lua-driven resize.
-    configured_size: Option<(i32, i32)>,
     /// External inspector JSON socket, absent in tests/one-shot dumps.
     inspector: Option<crate::ipc::InspectorServer>,
     /// Set by input/config/protocol changes; consumed by the presenter.
@@ -382,6 +380,10 @@ impl Protocol {
         }
         self.display.dispatch_clients(&mut self.state)?;
         self.state.screencopy.prune();
+        // Window creation, app-id renames and `window_restore` run from protocol
+        // handlers, not only from input dispatch; apply their queued configures
+        // before the flush so a hidden workspace window gets `Suspended` now.
+        self.drain_window_requests();
         self.display.flush_clients()?;
         if let Some(inspector) = &mut self.inspector
             && inspector.poll(&mut self.state.workspace)
@@ -410,10 +412,14 @@ impl Protocol {
     }
 
     /// Dispatches queued XWayland/X11 events without blocking the frame loop.
+    ///
+    /// X11 `map_window_request` runs `window_restore`, which may hide the window
+    /// object; draining here applies the queued configure before the next frame.
     pub(crate) fn poll_xwayland(&mut self) {
         if let Some(host) = self.xwayland_host.as_mut() {
             host.poll(&mut self.state);
         }
+        self.drain_window_requests();
     }
 
     /// True once after a hot reload; frontends clear stale texture ids.
@@ -464,6 +470,7 @@ impl Protocol {
 }
 
 mod capture;
+mod configure;
 mod constraints;
 mod focus;
 mod geometry;
@@ -503,6 +510,9 @@ pub(crate) struct State {
     /// Physical outputs as viewports into the shared global desktop.
     pub(crate) outputs: Vec<OutputEntry>,
     pub(crate) windows: HashMap<WlSurface, ObjectId>,
+    /// Last configure sent to each client window. `Activated`/`Suspended`
+    /// differences are included so a same-size show/hide still sends one.
+    pub(crate) configured_windows: HashMap<ObjectId, configure::WindowConfigure>,
     /// Layer surfaces keyed by their `wl_surface`.
     layers: HashMap<WlSurface, LayerRecord>,
     /// Toplevel protocol handles for buttons the compositor sends itself.

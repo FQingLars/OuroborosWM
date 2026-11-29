@@ -120,6 +120,11 @@ impl Protocol {
         self.state.pending.clear();
         self.config_modified = Some(modified);
         self.reloaded = true;
+        // Restored windows get fresh object ids and the persisted `visible`
+        // value is applied directly, without Lua window actions. Reconfigure
+        // every client so a window that is now visible drops a stale
+        // `Suspended`/`_NET_WM_STATE_HIDDEN` from before the reload.
+        self.resync_window_configures();
         self.mark_dirty();
         Ok(())
     }

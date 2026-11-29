@@ -271,6 +271,7 @@ impl XdgShellHandler for State {
             self.set_keyboard_focus(None, Serial::from(0));
         }
         if let Some(object) = self.windows.remove(surface.wl_surface()) {
+            self.configured_windows.remove(&object);
             let _ = self.workspace.tree.remove(object);
         }
     }

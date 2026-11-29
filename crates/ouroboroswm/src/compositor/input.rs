@@ -231,50 +231,6 @@ impl Protocol {
         }
     }
 
-    /// Sends `xdg_toplevel.configure` or an X11 configure with the current
-    /// tree geometry so the client redraws instead of being stretched.
-    fn configure_window(&mut self, object: ObjectId) {
-        let Ok(node) = self.state.workspace.tree.object(object) else {
-            return;
-        };
-        let rect = node.rect();
-        let width = rect.width.round().max(1.0) as i32;
-        let height = rect.height.round().max(1.0) as i32;
-        if let Some(surface) = self.state.xwayland.surface_for_object(object).cloned() {
-            // X11 windows need a ConfigureNotify for moves as well as resizes;
-            // dedupe against the surface's own last configure instead of the
-            // size-only throttle used for xdg toplevels.
-            let target = Rectangle::<i32, Logical>::new(
-                Point::from((rect.x.round() as i32, rect.y.round() as i32)),
-                Size::from((width, height)),
-            );
-            if surface.last_configure() != target {
-                configure_surface(&surface, rect);
-            }
-            return;
-        }
-        if self.configured_size == Some((width, height)) {
-            return;
-        }
-        let Some(surface) = self
-            .state
-            .windows
-            .iter()
-            .find_map(|(surface, candidate)| (*candidate == object).then(|| surface.clone()))
-        else {
-            return;
-        };
-        let Some(toplevel) = self.state.toplevels.get(&surface) else {
-            return;
-        };
-        toplevel.with_pending_state(|state| {
-            state.states.set(xdg_toplevel::State::Activated);
-            state.size = Some(Size::<i32, Logical>::new(width, height));
-        });
-        toplevel.send_configure();
-        self.configured_size = Some((width, height));
-    }
-
     /// Sends `xdg_toplevel.close` or the X11 WM_DELETE_WINDOW message to the
     /// given client window.
     fn close_window(&mut self, object: ObjectId) {
@@ -297,10 +253,19 @@ impl Protocol {
         }
     }
 
-    /// Applies close and resize requests returned by Lua handlers.
-    fn drain_window_requests(&mut self) {
+    /// Applies close, resize and visibility requests returned by Lua handlers.
+    ///
+    /// Visibility is drained before geometry because a restore can request a
+    /// re-sync without changing the tree; dropping the cached configure for the
+    /// object forces that configure through. A resize of the same object then
+    /// dedupes against the freshly sent state instead of sending twice.
+    pub(crate) fn drain_window_requests(&mut self) {
         for object in self.state.workspace.take_close_requests() {
             self.close_window(object);
+        }
+        for change in self.state.workspace.take_visibility_changes() {
+            self.state.configured_windows.remove(&change.object);
+            self.configure_window(change.object);
         }
         for object in self.state.workspace.take_resized_windows() {
             self.configure_window(object);
@@ -308,18 +273,23 @@ impl Protocol {
     }
 
     /// Mirrors a Lua-driven tree focus change to the Smithay keyboard.
+    ///
+    /// `Activated` is derived from tree focus, so the window that lost and the
+    /// window that gained focus both get a configure if they are client
+    /// windows. The per-object cache keeps this from resending identical state.
     fn sync_keyboard_focus_if_changed(&mut self, before: Option<ObjectId>) {
-        if self.state.workspace.tree.focused() == before {
+        let after = self.state.workspace.tree.focused();
+        if after == before {
             return;
         }
         let serial = self.next_serial();
-        let target = self
-            .state
-            .workspace
-            .tree
-            .focused()
-            .and_then(|object| self.state.focus_target_for_object(object));
+        let target = after.and_then(|object| self.state.focus_target_for_object(object));
         self.state.set_keyboard_focus(target, serial);
+        for object in [before, after].into_iter().flatten() {
+            if self.state.workspace.is_window_object(object) {
+                self.configure_window(object);
+            }
+        }
     }
 
     /// Sends a mouse button event; a press also focuses the window under it.
@@ -378,7 +348,9 @@ impl Protocol {
                         // release, even outside its rect.
                         self.pointer_capture = Some(target);
                         self.lua_pressed = None;
-                        self.configured_size = None;
+                        // Force the first drag configure even if the size is
+                        // unchanged; the next identical configure dedupes.
+                        self.state.configured_windows.remove(&target);
                         self.dismiss_popup_grab();
                         self.drain_window_requests();
                         self.sync_keyboard_focus_if_changed(focus_before);
@@ -412,7 +384,7 @@ impl Protocol {
             if self.state.workspace.is_window_object(target) {
                 self.configure_window(target);
             }
-            self.configured_size = None;
+            self.state.configured_windows.remove(&target);
             self.drain_window_requests();
             self.sync_keyboard_focus_if_changed(focus_before);
             return;

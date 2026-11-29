@@ -708,6 +708,23 @@ impl XwmHandler for State {
         self.mark_dirty();
     }
 
+    fn minimize_request(&mut self, _xwm: XwmId, window: X11Surface) {
+        // A client-initiated `WM_CHANGE_STATE` iconify request belongs to this
+        // window. Dispatch it to the object without bubbling; Lua decides the
+        // resulting visibility/focus (`on_window_minimize_request`), Rust only
+        // applies the outcome. Queued window actions drain in `poll_xwayland`.
+        let Some(object) = self.xwayland.object_for_window(window.window_id()) else {
+            return;
+        };
+        if !self.workspace.tree.contains(object) {
+            return;
+        }
+        if let Err(error) = self.workspace.dispatch_window_minimize_request(object) {
+            eprintln!("lua window_minimize_request failed: {error}");
+        }
+        self.mark_dirty();
+    }
+
     fn mapped_override_redirect_window(&mut self, _xwm: XwmId, window: X11Surface) {
         if let Some(object) = self.ensure_x11_object(&window, false) {
             let _ = self.workspace.tree.set_visible(object, true);
@@ -969,6 +986,7 @@ impl State {
         }
         self.clear_x11_focus(window);
         if let Some(object) = object {
+            self.configured_windows.remove(&object);
             let _ = self.workspace.tree.remove(object);
         }
         self.mark_dirty();

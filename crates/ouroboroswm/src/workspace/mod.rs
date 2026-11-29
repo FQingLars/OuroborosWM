@@ -153,6 +153,7 @@ pub struct Workspace {
     inspector: Option<InspectorUi>,
     close_requests: Vec<ObjectId>,
     resized_windows: Vec<ObjectId>,
+    visibility_changes: Vec<VisibilityChange>,
     history: Vec<InspectorChange>,
     redo: Vec<InspectorChange>,
     frames: FrameClock,
@@ -184,6 +185,17 @@ const MAX_FRAME_DT_MS: f64 = 100.0;
 pub struct DispatchOutcome {
     pub consumed: bool,
     pub capture: bool,
+}
+
+/// One Lua-driven visibility transition for a client window.
+///
+/// The compositor turns it into an advisory `xdg_toplevel` configure
+/// (`Suspended`) or an X11 `_NET_WM_STATE_HIDDEN` update. Intermediary values
+/// are not queued: only the last visibility per object is kept until drain.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct VisibilityChange {
+    pub object: ObjectId,
+    pub visible: bool,
 }
 
 impl DispatchOutcome {
@@ -305,6 +317,7 @@ impl Workspace {
             inspector: None,
             close_requests: Vec::new(),
             resized_windows: Vec::new(),
+            visibility_changes: Vec::new(),
             history: Vec::new(),
             redo: Vec::new(),
             frames: FrameClock::default(),
@@ -649,18 +662,49 @@ impl Workspace {
         self.dispatch_window_event(target, EventKind::WindowRestore)
     }
 
-    fn dispatch_window_event(
+    /// Emits `window_minimize_request` to the target window only.
+    ///
+    /// An X11 client's `WM_CHANGE_STATE` request belongs to that window, so it
+    /// does not bubble to shell objects. Minimize policy stays in Lua: the
+    /// returned outcome (`windows`, `set`, `visible`, `rect`, `focus`, ...) is
+    /// applied through the normal outcome path.
+    pub fn dispatch_window_minimize_request(
         &mut self,
         target: ObjectId,
-        kind: EventKind,
     ) -> Result<bool, Box<dyn Error>> {
-        let (x, y) = self.tree.object(target).map_or((0.0, 0.0), |node| {
+        let (x, y) = self.window_event_point(target);
+        let outcome = self.behavior.dispatch_direct(
+            &self.tree,
+            self.shell.inspector(),
+            Some(&self.styles),
+            &self.names,
+            EventKind::WindowMinimizeRequest,
+            target,
+            x,
+            y,
+            None,
+            None,
+            KeyMods::default(),
+        );
+        Ok(self.apply_outcome(target, outcome)?.consumed)
+    }
+
+    fn window_event_point(&self, target: ObjectId) -> (f64, f64) {
+        self.tree.object(target).map_or((0.0, 0.0), |node| {
             let rect = node.rect();
             (
                 f64::from(rect.x + rect.width / 2.0),
                 f64::from(rect.y + rect.height / 2.0),
             )
-        });
+        })
+    }
+
+    fn dispatch_window_event(
+        &mut self,
+        target: ObjectId,
+        kind: EventKind,
+    ) -> Result<bool, Box<dyn Error>> {
+        let (x, y) = self.window_event_point(target);
         let outcome = self.behavior.dispatch(
             &self.tree,
             self.shell.inspector(),
@@ -673,7 +717,18 @@ impl Workspace {
             None,
             None,
         );
-        Ok(self.apply_outcome(target, outcome)?.consumed)
+        let consumed = self.apply_outcome(target, outcome)?.consumed;
+        if kind == EventKind::WindowRestore
+            && let Ok(node) = self.tree.object(target)
+        {
+            // Restore reconciles the surface with the persisted state, which
+            // may already match the tree (e.g. an X11 remap after the object
+            // stayed hidden). Queue the current value unconditionally so the
+            // compositor re-syncs and a stale `Suspended`/hidden state clears.
+            let visible = node.visible();
+            self.note_visibility(target, visible);
+        }
+        Ok(consumed)
     }
 
     fn apply_outcome(
@@ -729,7 +784,14 @@ impl Workspace {
                 self.set_style_attribute(action.id, &property, value)?;
             }
             if let Some(visible) = action.visible {
+                let changed = self
+                    .tree
+                    .object(action.id)
+                    .is_ok_and(|node| node.visible() != visible);
                 self.tree.set_visible(action.id, visible)?;
+                if changed {
+                    self.note_visibility(action.id, visible);
+                }
             }
             if let Some(rect) = action.rect {
                 self.tree.set_rect(action.id, rect)?;
@@ -756,6 +818,36 @@ impl Workspace {
         if self.is_window(object) && !self.resized_windows.contains(&object) {
             self.resized_windows.push(object);
         }
+    }
+
+    /// Queues a visibility transition for a client window.
+    ///
+    /// Repeated transitions for one object collapse into the last value, so a
+    /// hide-then-show sequence that never reached the client does not send an
+    /// obsolete `Suspended` configure.
+    fn note_visibility(&mut self, object: ObjectId, visible: bool) {
+        if !self.is_window(object) {
+            return;
+        }
+        if let Some(change) = self
+            .visibility_changes
+            .iter_mut()
+            .find(|change| change.object == object)
+        {
+            change.visible = visible;
+            return;
+        }
+        self.visibility_changes
+            .push(VisibilityChange { object, visible });
+    }
+
+    /// Client windows whose Lua-driven visibility changed since the last drain.
+    ///
+    /// The compositor mirrors this into the protocol state: an advisory
+    /// `xdg_toplevel` `Suspended` configure for Wayland and
+    /// `_NET_WM_STATE_HIDDEN` for X11.
+    pub(crate) fn take_visibility_changes(&mut self) -> Vec<VisibilityChange> {
+        std::mem::take(&mut self.visibility_changes)
     }
 
     /// Window objects whose Lua handler changed `rect` since the last drain.

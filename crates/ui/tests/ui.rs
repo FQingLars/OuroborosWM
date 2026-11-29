@@ -350,6 +350,71 @@ fn builtin_window_behavior_controls_open_draw_and_keys() {
 }
 
 #[test]
+fn window_minimize_request_is_parsed_dispatched_and_does_not_bubble() {
+    let source = r##"
+        function ui()
+            local panel = wm.spawn("panel", nil, {
+                name = "panel",
+                rect = { x = 0, y = 0, width = 100, height = 100 },
+                on_window_minimize_request = function(self, event)
+                    -- Must not run: the request belongs to the window object.
+                    return { close = true, consume = true }
+                end,
+            })
+            wm.spawn("window", panel, {
+                name = "w",
+                rect = { x = 0, y = 10, width = 100, height = 90 },
+                on_window_minimize_request = function(self, event)
+                    return {
+                        consume = true,
+                        windows = {
+                            { id = self.id, visible = false, set = { minimized = true } },
+                        },
+                    }
+                end,
+            })
+        end
+    "##;
+    let config = UiConfig::load(source).unwrap();
+    let (mut tree, mut shell, root) = tree_and_shell();
+    let applied = config.apply(&mut tree, &mut shell, root).unwrap();
+    let window = applied.by_name["w"];
+    let names = names(&applied);
+
+    assert_eq!(
+        EventKind::WindowMinimizeRequest.name(),
+        "window_minimize_request"
+    );
+    assert_eq!(
+        EventKind::WindowMinimizeRequest.declaration_key(),
+        "on_window_minimize_request"
+    );
+
+    let outcome = applied.behavior.dispatch_direct(
+        &tree,
+        shell.inspector(),
+        Some(&applied.styles),
+        &names,
+        EventKind::WindowMinimizeRequest,
+        window,
+        50.0,
+        50.0,
+        None,
+        None,
+        KeyMods::default(),
+    );
+    assert!(outcome.consumed);
+    assert!(
+        !outcome.close,
+        "the panel handler must not receive the event"
+    );
+    assert_eq!(outcome.windows.len(), 1);
+    assert_eq!(outcome.windows[0].id, window);
+    assert_eq!(outcome.windows[0].visible, Some(false));
+    assert_eq!(outcome.windows[0].set.get("minimized"), Some(&json!(true)));
+}
+
+#[test]
 fn global_handlers_receive_windows_and_return_actions() {
     let source = r##"
         function ui()

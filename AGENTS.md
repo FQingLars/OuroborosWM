@@ -309,6 +309,27 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   `State.toplevels` и конфигурирует изменённые размеры. После dispatch
   `sync_keyboard_focus_if_changed` зеркалит Lua-фокус в Smithay. Окно должно
   оставаться в `toplevels` до `toplevel_destroyed`.
+- **`visible` — механизм протокола, политика — в Lua.** `WindowAction.visible`
+  меняет только дерево; `Workspace::take_visibility_changes` отдаёт последнее
+  значение на объект, `Protocol::drain_window_requests` шлёт один configure.
+  Скрытое окно получает `xdg_toplevel::State::Suspended`, видимое — без него;
+  `Activated` выводится только из `tree.focused()`, поэтому
+  `Activated|Suspended` вместе не уходят, а окно, потерявшее фокус, тоже
+  получает configure из `sync_keyboard_focus_if_changed`. Это advisory: окно не
+  unmapped, размер не обнуляется, роль не уничтожается и не закрывается.
+  `State::configured_windows` сравнивает `(size, visible, activated)`, поэтому
+  смена видимости при том же размере всё равно шлёт configure, а повтор
+  неизменного состояния — нет; pointer-drag сбрасывает запись точечно.
+  X11-объекты вместо configure-состояний получают `X11Surface::set_hidden`,
+  когда `is_hidden()` разошёлся с видимостью. После hot reload
+  `resync_window_configures` чистит кэш и пересылает состояние всем окнам,
+  иначе мог бы остаться чужой `Suspended`. `window_open`/`window_restore`
+  проходят ту же очередь, потому что `Protocol::poll`/`poll_xwayland` дренят её
+  до следующего кадра. Клиентский `WM_CHANGE_STATE` (`minimize_request`)
+  диспатчится как `on_window_minimize_request` только самому окну (без
+  всплытия), а политику задаёт Lua через обычный outcome; `assets/default.lua`
+  переиспользует `minimize_window`, поэтому Alt+F9, кнопка titlebar и запрос
+  клиента сходятся в одно действие.
 - **Курсор — оверлей композитора из XCursor-темы.** `crates/ouroboroswm/src/cursor.rs`
   читает `XCURSOR_THEME`/`XCURSOR_SIZE`, грузит `left_ptr` и выбирает кадр под
   `desktop.scale`; `Presenter` рисует текстуру с учётом hotspot на `z = i32::MAX`.

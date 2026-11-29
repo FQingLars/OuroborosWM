@@ -1,6 +1,6 @@
 use super::{
-    DEFAULT_LAYOUT, DesktopConfig, WindowDraw, Workspace, borders, parse_edit_value,
-    undo_limit_from, window_title_rect,
+    DEFAULT_LAYOUT, DesktopConfig, VisibilityChange, WindowDraw, Workspace, borders,
+    parse_edit_value, undo_limit_from, window_title_rect,
 };
 use crate::settings::Overrides;
 use ouroboroswm_core::{ObjectId, Rect};
@@ -581,6 +581,109 @@ fn lua_minimize_and_cycle_restore_the_window() {
         serde_json::json!(false)
     );
     assert_eq!(workspace.tree.focused(), Some(window));
+}
+
+#[test]
+fn lua_minimize_request_hides_the_window_through_the_default_policy() {
+    let mut workspace = super::Workspace::new(&desktop()).unwrap();
+    let window = opened_window(&mut workspace);
+
+    assert!(workspace.dispatch_window_minimize_request(window).unwrap());
+    assert!(!workspace.tree.object(window).unwrap().visible());
+    assert_eq!(
+        workspace
+            .shell
+            .inspector()
+            .get_computed(window, "minimized")
+            .unwrap(),
+        serde_json::json!(true)
+    );
+    assert_eq!(workspace.tree.focused(), Some(workspace.root));
+    assert_eq!(
+        workspace.take_visibility_changes(),
+        vec![VisibilityChange {
+            object: window,
+            visible: false,
+        }]
+    );
+}
+
+#[test]
+fn lua_visibility_changes_are_queued_once_and_keep_the_last_value() {
+    let mut workspace = super::Workspace::new(&desktop()).unwrap();
+    let window = opened_window(&mut workspace);
+    let rect = workspace.tree.object(window).unwrap().rect();
+    assert!(workspace.take_visibility_changes().is_empty());
+
+    // Alt+F9 minimizes, Alt+Tab brings the window back before the queue is
+    // drained. The rect never changes, so this is exactly the same-size
+    // transition that a size-only configure dedupe would drop.
+    assert!(
+        workspace
+            .dispatch_key(EventKind::KeyDown, 67, 0.0, 0.0, true, false)
+            .unwrap()
+    );
+    assert!(!workspace.tree.object(window).unwrap().visible());
+    assert!(
+        workspace
+            .dispatch_key(EventKind::KeyDown, 15, 0.0, 0.0, true, false)
+            .unwrap()
+    );
+    assert!(workspace.tree.object(window).unwrap().visible());
+    assert_eq!(workspace.tree.object(window).unwrap().rect(), rect);
+
+    // Only the last value reaches the compositor, once per object.
+    assert_eq!(
+        workspace.take_visibility_changes(),
+        vec![VisibilityChange {
+            object: window,
+            visible: true,
+        }]
+    );
+    assert!(workspace.take_visibility_changes().is_empty());
+}
+
+#[test]
+fn visibility_queue_dedupes_by_object_and_ignores_shell_objects() {
+    let mut workspace = super::Workspace::new(&desktop()).unwrap();
+    let window = opened_window(&mut workspace);
+
+    workspace.note_visibility(window, false);
+    workspace.note_visibility(window, true);
+    workspace.note_visibility(window, true);
+    assert_eq!(
+        workspace.take_visibility_changes(),
+        vec![VisibilityChange {
+            object: window,
+            visible: true,
+        }]
+    );
+
+    // Panels and other shell objects have no client surface to configure.
+    let panel = workspace.panel;
+    workspace.note_visibility(panel, false);
+    assert!(workspace.take_visibility_changes().is_empty());
+}
+
+#[test]
+fn window_restore_always_queues_an_unchanged_visibility_resync() {
+    let mut workspace = super::Workspace::new(&desktop()).unwrap();
+    let window = opened_window(&mut workspace);
+    assert!(workspace.take_visibility_changes().is_empty());
+
+    // A restore whose persisted state already matches the tree still has to
+    // reach the compositor: an X11 remap or hot reload may carry a stale
+    // `_NET_WM_STATE_HIDDEN`/`Suspended` from before.
+    workspace.dispatch_window_restore(window).unwrap();
+    workspace.dispatch_window_restore(window).unwrap();
+    assert!(workspace.tree.object(window).unwrap().visible());
+    assert_eq!(
+        workspace.take_visibility_changes(),
+        vec![VisibilityChange {
+            object: window,
+            visible: true,
+        }]
+    );
 }
 
 #[test]
