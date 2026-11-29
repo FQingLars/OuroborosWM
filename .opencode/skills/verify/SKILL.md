@@ -189,3 +189,18 @@ kill $pid; wait $pid 2>/dev/null
 
 Успех: `ipc ok`. Сокет удаляется при выходе; `set` пишет `user.json` рядом с
 конфигом (не в репозиторий), `reset` снимает override.
+
+## Смоук fractional scaling
+
+```sh
+cp assets/default.lua /tmp/opencode/scale2.lua
+printf '\nconfig.desktop.scale = 2.0\n' >> /tmp/opencode/scale2.lua
+OUROBOROSWM_CONFIG=/tmp/opencode/scale2.lua \
+  cargo run -q -p ouroboroswm -- --dump-frame /tmp/opencode/frame-scale2.ppm
+head -c 20 /tmp/opencode/frame-scale2.ppm | tr '\n' ' '
+```
+
+Ожидается `P6 3840 2160 255` для desktop 1920×1080 при scale 2. Панель должна
+занимать 64 физических пикселя, а не 32. Для протокола:
+`wayland-info` должен показать `wp_fractional_scale_manager_v1` и
+`wl_output ... scale: 2` (при `--compositor` с тем же конфигом).

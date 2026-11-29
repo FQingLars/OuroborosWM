@@ -323,17 +323,21 @@ impl Demo {
     }
 
     pub fn render(&mut self, desktop: &DesktopConfig) -> Result<RenderedFrame, Box<dyn Error>> {
-        let width = dimension(desktop.width, "config.desktop.width")?;
-        let height = dimension(desktop.height, "config.desktop.height")?;
+        let scale = desktop.scale.max(f64::EPSILON) as f32;
+        let width = dimension(desktop.width * scale, "config.desktop.width")?;
+        let height = dimension(desktop.height * scale, "config.desktop.height")?;
         let context = VulkanContext::new()?;
         let target = OffscreenTarget::new(&context, width, height, DEFAULT_FORMAT)?;
         let mut renderer = SceneRenderer::new(&context, DEFAULT_FORMAT)?;
         self.workspace.ensure_materials(&mut renderer)?;
-        let scene = self.workspace.scene(
-            desktop,
-            &[WindowDraw::new(self.window, None)],
-            renderer.material(),
-        )?;
+        let scene = self
+            .workspace
+            .scene(
+                desktop,
+                &[WindowDraw::new(self.window, None)],
+                renderer.material(),
+            )?
+            .scaled(scale);
         Ok(renderer.render(&target, &scene, Color::BLACK)?)
     }
 }

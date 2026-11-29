@@ -28,20 +28,30 @@ pub(crate) struct OutputInfo {
     pub position: (i32, i32),
     pub width: i32,
     pub height: i32,
+    /// Physical pixels per logical workspace unit.
+    pub scale: f64,
     /// Refresh in millihertz.
     pub refresh: i32,
 }
 
 impl OutputInfo {
-    /// Viewport of this output in the global desktop space.
+    /// Viewport of this output in logical workspace coordinates.
     #[must_use]
     pub(crate) fn rect(&self) -> Rect {
+        let scale = self.scale.max(f64::MIN_POSITIVE);
         Rect::new(
             self.position.0 as f32,
             self.position.1 as f32,
-            self.width as f32,
-            self.height as f32,
+            (f64::from(self.width) / scale) as f32,
+            (f64::from(self.height) / scale) as f32,
         )
+    }
+
+    /// Logical viewport size in workspace units.
+    #[must_use]
+    pub(crate) fn logical_size(&self) -> (f32, f32) {
+        let rect = self.rect();
+        (rect.width, rect.height)
     }
 }
 
@@ -66,7 +76,7 @@ pub(crate) fn create_output_entry(
             refresh: info.refresh.max(1),
         }),
         Some(Transform::Normal),
-        None,
+        Some(Scale::Fractional(info.scale)),
         Some(Point::from(info.position)),
     );
     let global = output.create_global::<State>(dh);
@@ -89,7 +99,7 @@ pub(crate) fn update_output_entry(entry: &mut OutputEntry, info: OutputInfo) {
             refresh: info.refresh.max(1),
         }),
         Some(Transform::Normal),
-        None,
+        Some(Scale::Fractional(info.scale)),
         Some(Point::from(info.position)),
     );
 }
@@ -140,14 +150,16 @@ pub(crate) fn normalize_desktop(desktop: &DesktopConfig, outputs: &[OutputInfo])
 }
 
 pub(crate) fn headless_output(desktop: &DesktopConfig) -> OutputInfo {
+    let scale = desktop.scale;
     OutputInfo {
         name: "headless-1".to_owned(),
         make: "OuroborosWM".to_owned(),
         model: "Virtual".to_owned(),
         physical_size: (0, 0),
         position: (0, 0),
-        width: desktop.width as i32,
-        height: desktop.height as i32,
+        width: (f64::from(desktop.width) * scale).round() as i32,
+        height: (f64::from(desktop.height) * scale).round() as i32,
+        scale,
         refresh: 60_000,
     }
 }
@@ -206,6 +218,10 @@ impl Protocol {
         let rects: Vec<Rect> = entries.iter().map(|entry| entry.rect).collect();
         let bounds = global_bounds(&rects);
         self.state.outputs = entries;
+        let preferred_scale = self.state.preferred_scale();
+        for surface in self.state.windows.keys() {
+            apply_fractional_scale(surface, preferred_scale);
+        }
         self.desktop.width = bounds.width;
         self.desktop.height = bounds.height;
         self.state.workspace.resize(bounds.width, bounds.height)?;

@@ -688,6 +688,88 @@ impl Scene {
         Self { commands }
     }
 
+    /// Returns a copy scaled by `factor` around the scene origin.
+    ///
+    /// Used to map logical workspace coordinates onto a physical output whose
+    /// scale is fractional (for example 1.25 or 1.5). A non-finite or
+    /// non-positive factor yields an empty scene instead of NaN geometry.
+    #[must_use]
+    pub fn scaled(&self, factor: f32) -> Self {
+        if !factor.is_finite() || factor <= 0.0 {
+            return Self::new();
+        }
+        let rect = |rect: Rect| {
+            Rect::new(
+                rect.x * factor,
+                rect.y * factor,
+                rect.width * factor,
+                rect.height * factor,
+            )
+        };
+        let commands = self
+            .commands
+            .iter()
+            .map(|command| match command {
+                DrawCommand::Quad {
+                    rect: source,
+                    color,
+                    material,
+                    z,
+                } => DrawCommand::Quad {
+                    rect: rect(*source),
+                    color: *color,
+                    material: *material,
+                    z: *z,
+                },
+                DrawCommand::Texture {
+                    rect: source,
+                    texture,
+                    tint,
+                    z,
+                } => DrawCommand::Texture {
+                    rect: rect(*source),
+                    texture: *texture,
+                    tint: *tint,
+                    z: *z,
+                },
+                DrawCommand::Text {
+                    origin,
+                    text,
+                    size,
+                    color,
+                    material,
+                    z,
+                } => DrawCommand::Text {
+                    origin: Point::new(origin.x * factor, origin.y * factor),
+                    text: text.clone(),
+                    size: size * factor,
+                    color: *color,
+                    material: *material,
+                    z: *z,
+                },
+                DrawCommand::Custom {
+                    vertices,
+                    indices,
+                    material,
+                    z,
+                } => DrawCommand::Custom {
+                    vertices: vertices
+                        .iter()
+                        .map(|vertex| Vertex {
+                            position: [vertex.position[0] * factor, vertex.position[1] * factor],
+                            uv: vertex.uv,
+                            color: vertex.color,
+                        })
+                        .collect(),
+                    indices: indices.clone(),
+                    material: *material,
+                    z: *z,
+                },
+            })
+            .collect();
+        Self { commands }
+    }
+
     /// Groups consecutive commands by material (or texture) after z-sorting.
     #[must_use]
     pub fn batches(&self) -> Vec<Batch> {
@@ -1109,6 +1191,77 @@ mod tests {
         assert_eq!(*z, 4);
 
         // Translation is a pure copy: the original scene is untouched.
+        assert_eq!(
+            scene.commands()[0],
+            DrawCommand::Quad {
+                rect: Rect::new(10.0, 20.0, 30.0, 40.0),
+                color: Color::WHITE,
+                material,
+                z: 2,
+            }
+        );
+    }
+
+    #[test]
+    fn scene_scaling_maps_logical_geometry_to_physical_pixels() {
+        let material = MaterialId::from_raw(3);
+        let texture = crate::TextureId::from_raw(7);
+        let mut scene = Scene::new();
+        scene.push(DrawCommand::Quad {
+            rect: Rect::new(10.0, 20.0, 30.0, 40.0),
+            color: Color::WHITE,
+            material,
+            z: 2,
+        });
+        scene.push(DrawCommand::Texture {
+            rect: Rect::new(5.0, 6.0, 7.0, 8.0),
+            texture,
+            tint: Color::BLACK,
+            z: 1,
+        });
+        scene.push(DrawCommand::Text {
+            origin: Point::new(100.0, 200.0),
+            text: "hi".into(),
+            size: 16.0,
+            color: Color::WHITE,
+            material,
+            z: 3,
+        });
+
+        let scaled = scene.scaled(1.5);
+        assert_eq!(scaled.len(), 3);
+        assert_eq!(
+            scaled.commands()[0],
+            DrawCommand::Quad {
+                rect: Rect::new(15.0, 30.0, 45.0, 60.0),
+                color: Color::WHITE,
+                material,
+                z: 2,
+            }
+        );
+        assert_eq!(
+            scaled.commands()[1],
+            DrawCommand::Texture {
+                rect: Rect::new(7.5, 9.0, 10.5, 12.0),
+                texture,
+                tint: Color::BLACK,
+                z: 1,
+            }
+        );
+        assert_eq!(
+            scaled.commands()[2],
+            DrawCommand::Text {
+                origin: Point::new(150.0, 300.0),
+                text: "hi".into(),
+                size: 24.0,
+                color: Color::WHITE,
+                material,
+                z: 3,
+            }
+        );
+        assert!(scene.scaled(0.0).is_empty());
+        assert!(scene.scaled(f32::NAN).is_empty());
+        // Scaling is a pure copy.
         assert_eq!(
             scene.commands()[0],
             DrawCommand::Quad {

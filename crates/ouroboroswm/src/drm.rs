@@ -101,12 +101,18 @@ pub fn run(desktop: &DesktopConfig, config: &ConfigInput) -> Result<(), Box<dyn 
 
     // One global desktop: outputs are viewports arranged left-to-right in the
     // deterministic selection order. Lua still owns all window placement.
-    let (positions, _, bounds) = layout_outputs(&targets);
+    let (positions, _, bounds) = layout_outputs(&targets, desktop.scale);
     let mut desktop = desktop.clone();
     desktop.width = bounds.width;
     desktop.height = bounds.height;
 
-    let outputs = output_infos(&connectors, &requested_modes, &targets, &positions);
+    let outputs = output_infos(
+        &connectors,
+        &requested_modes,
+        &targets,
+        &positions,
+        desktop.scale,
+    );
     // Output frontends must copy client shm buffers into textures.
     let mut protocol = Protocol::new_configured_multi(
         &desktop,
@@ -232,21 +238,29 @@ impl Gpu {
 }
 
 /// Left-to-right viewport geometry for every acquired display.
-fn layout_outputs(targets: &[vulkan::DisplayTarget]) -> (Vec<(i32, i32)>, Vec<Rect>, Rect) {
+fn layout_outputs(
+    targets: &[vulkan::DisplayTarget],
+    scale: f64,
+) -> (Vec<(i32, i32)>, Vec<Rect>, Rect) {
     let sizes: Vec<(i32, i32)> = targets
         .iter()
-        .map(|target| (target.mode.width as i32, target.mode.height as i32))
+        .map(|target| {
+            (
+                (f64::from(target.mode.width) / scale).round() as i32,
+                (f64::from(target.mode.height) / scale).round() as i32,
+            )
+        })
         .collect();
     let positions = left_to_right_positions(&sizes);
-    let rects: Vec<Rect> = targets
+    let rects: Vec<Rect> = sizes
         .iter()
         .zip(&positions)
-        .map(|(target, position)| {
+        .map(|((width, height), position)| {
             Rect::new(
                 position.0 as f32,
                 position.1 as f32,
-                target.mode.width as f32,
-                target.mode.height as f32,
+                *width as f32,
+                *height as f32,
             )
         })
         .collect();
@@ -259,6 +273,7 @@ fn output_infos(
     modes: &[ModeCandidate],
     targets: &[vulkan::DisplayTarget],
     positions: &[(i32, i32)],
+    scale: f64,
 ) -> Vec<OutputInfo> {
     connectors
         .iter()
@@ -278,6 +293,7 @@ fn output_infos(
             position: *position,
             width: target.mode.width as i32,
             height: target.mode.height as i32,
+            scale,
             refresh: i32::try_from(target.mode.refresh_mhz).unwrap_or(60_000),
         })
         .collect()
@@ -438,8 +454,14 @@ impl DrmApp {
                 return Err(error);
             }
         };
-        let (positions, _, bounds) = layout_outputs(&targets);
-        let outputs = output_infos(&connectors, &requested_modes, &targets, &positions);
+        let (positions, _, bounds) = layout_outputs(&targets, self.desktop.scale);
+        let outputs = output_infos(
+            &connectors,
+            &requested_modes,
+            &targets,
+            &positions,
+            self.desktop.scale,
+        );
         if let Err(error) = self.protocol.replace_outputs(outputs) {
             drop(gpu);
             self.release_targets(&targets);
@@ -506,8 +528,9 @@ impl DrmApp {
         match event {
             InputEvent::Key { keycode, pressed } => self.protocol.key(keycode, pressed),
             InputEvent::Motion { dx, dy } => {
+                let scale = self.desktop.scale.max(f64::EPSILON);
                 let (x, y) = self.protocol.state.cursor;
-                let (x, y) = self.clamp_cursor(x + dx, y + dy);
+                let (x, y) = self.clamp_cursor(x + dx / scale, y + dy / scale);
                 self.protocol.pointer_motion(x, y);
             }
             InputEvent::MotionAbsolute { x, y } => {
@@ -666,12 +689,13 @@ impl DrmApp {
         self.gpu = Some(gpu);
         self.displays_acquired = true;
         self.paused = false;
-        let (positions, _, bounds) = layout_outputs(&self.targets);
+        let (positions, _, bounds) = layout_outputs(&self.targets, self.desktop.scale);
         let outputs = output_infos(
             &self.connectors,
             &self.requested_modes,
             &self.targets,
             &positions,
+            self.desktop.scale,
         );
         if let Err(error) = self.protocol.replace_outputs(outputs) {
             eprintln!("cannot refresh outputs after resume: {error}");

@@ -21,7 +21,7 @@ use smithay::input::pointer::{
     AxisFrame, ButtonEvent, CursorImageStatus, MotionEvent, PointerHandle,
 };
 use smithay::input::{Seat, SeatHandler, SeatState};
-use smithay::output::{Mode, Output, PhysicalProperties, Subpixel};
+use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
 use smithay::reexports::wayland_protocols::xdg::shell::server::xdg_toplevel;
 use smithay::reexports::wayland_server::backend::{ClientData, ClientId, DisconnectReason};
 use smithay::reexports::wayland_server::protocol::{
@@ -34,6 +34,7 @@ use smithay::wayland::compositor::{
     BufferAssignment, CompositorClientState, CompositorHandler, CompositorState, SurfaceAttributes,
     TraversalAction, with_states, with_surface_tree_downward,
 };
+use smithay::wayland::fractional_scale::FractionalScaleManagerState;
 use smithay::wayland::input_method::{
     InputMethodHandler, InputMethodManagerState, PopupSurface as InputMethodPopup,
 };
@@ -262,8 +263,14 @@ impl Protocol {
         if self.state.outputs.len() != 1 {
             return;
         }
-        let width_i = width.round().max(1.0) as i32;
-        let height_i = height.round().max(1.0) as i32;
+        let scale = self
+            .state
+            .outputs
+            .first()
+            .map_or(1.0, |entry| entry.info.scale)
+            .max(f64::EPSILON);
+        let width_i = (f64::from(width) * scale).round().max(1.0) as i32;
+        let height_i = (f64::from(height) * scale).round().max(1.0) as i32;
         self.desktop.width = width;
         self.desktop.height = height;
         if let Some(entry) = self.state.outputs.first_mut() {
@@ -300,6 +307,32 @@ impl Protocol {
             self.state
                 .commit_layer(&surface, object, BufferCommit::Unchanged);
         }
+        self.mark_dirty();
+    }
+
+    /// Changes the scale of the single windowed output without touching the
+    /// logical desktop. The physical mode is derived from the logical size so
+    /// the swapchain and `wl_output` mode stay in sync with the host window.
+    pub(crate) fn set_output_scale(&mut self, scale: f64) {
+        if !scale.is_finite() || scale <= 0.0 || self.state.outputs.len() != 1 {
+            return;
+        }
+        let Some(entry) = self.state.outputs.first_mut() else {
+            return;
+        };
+        let (width, height) = entry.info.logical_size();
+        entry.info.scale = scale;
+        entry.info.width = (f64::from(width) * scale).round().max(1.0) as i32;
+        entry.info.height = (f64::from(height) * scale).round().max(1.0) as i32;
+        entry.output.change_current_state(
+            Some(Mode {
+                size: Size::<i32, Physical>::new(entry.info.width, entry.info.height),
+                refresh: entry.info.refresh.max(1),
+            }),
+            None,
+            Some(Scale::Fractional(scale)),
+            None,
+        );
         self.mark_dirty();
     }
 
@@ -422,6 +455,7 @@ mod input;
 mod layers;
 mod popup;
 mod reload;
+mod scale;
 mod selection;
 mod setup;
 
@@ -430,6 +464,7 @@ use self::constraints::*;
 use self::focus::*;
 use self::layers::*;
 use self::popup::*;
+use self::scale::*;
 use self::selection::sync_selection_focus;
 
 pub(crate) struct State {

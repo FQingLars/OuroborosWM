@@ -359,7 +359,16 @@ popup grab имеет приоритет. IME реализован: `zwp_text_in
   имени, desktop bounds и Lua-layout пересчитываются. Новый `Gpu` (surface +
   swapchain на выход) строится, пока старый ещё жив; при любой ошибке новый
   набор освобождается и остаются текущие выходы. При resume список коннекторов
-  обновляется заново. Fractional scaling и per-output damage пока не сделаны.
+  обновляется заново. Per-output damage пока не сделан.
+- **Fractional scaling — logical desktop, physical output.** `config.desktop.scale`
+  задаёт глобальный масштаб; `OutputInfo.width/height` остаются physical-режимом,
+  а `OutputInfo::rect()`/`logical_size()` — logical-геометрией (`width/scale`).
+  `Scene::scaled` переводит logical-сцену в physical-пиксели перед present,
+  screencopy и `--dump-frame`; курсор и Lua-layout остаются logical. `wl_output`
+  получает `Scale::Fractional`, а `wp_fractional_scale_v1` сообщает preferred
+  scale новым поверхностям и обновляет существующие при `replace_outputs`.
+  В winit host `scale_factor` меняет масштаб через `Protocol::set_output_scale`.
+  Масштаб пока один на все выходы; per-output scale — следующий шаг.
 - **XWayland — обычные объекты `window`.** `crates/ouroboroswm/src/xwayland.rs`
   владеет `XWayland`, `X11Wm` и calloop-циклом X11-событий; фронтенды
   (`--compositor`, `--window`, `--drm`) вызывают `Protocol::start_xwayland()` и

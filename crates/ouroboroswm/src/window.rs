@@ -86,6 +86,7 @@ impl ApplicationHandler for App {
         };
 
         window.set_cursor_visible(false);
+        self.protocol.set_output_scale(window.scale_factor());
         match create_gpu(&window) {
             Ok(gpu) => {
                 self.window = Some(window);
@@ -106,6 +107,10 @@ impl ApplicationHandler for App {
     ) {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::ScaleFactorChanged { scale_factor, .. } => {
+                self.protocol.set_output_scale(scale_factor);
+                self.presenter.invalidate_full();
+            }
             WindowEvent::Resized(size) => {
                 if size.width == 0 || size.height == 0 {
                     return;

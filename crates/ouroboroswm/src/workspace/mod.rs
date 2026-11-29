@@ -67,6 +67,8 @@ pub struct DesktopConfig {
     pub panel_foreground: String,
     pub focus_border: String,
     pub focus_width: f32,
+    /// Physical pixels per logical workspace unit.
+    pub scale: f64,
 }
 
 impl DesktopConfig {
@@ -82,6 +84,13 @@ impl DesktopConfig {
             focus_border: optional_string(runtime, "config.focus.border")
                 .unwrap_or_else(|| "#89b4fa".to_owned()),
             focus_width: optional_number(runtime, "config.focus.width").unwrap_or(2.0),
+            scale: {
+                let scale = optional_number(runtime, "config.desktop.scale").unwrap_or(1.0);
+                if !scale.is_finite() || scale <= 0.0 {
+                    return Err("config.desktop.scale must be finite and positive".into());
+                }
+                f64::from(scale)
+            },
         })
     }
 

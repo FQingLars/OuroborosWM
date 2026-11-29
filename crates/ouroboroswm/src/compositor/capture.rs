@@ -5,8 +5,9 @@ pub(super) fn render_capture(
     workspace: &Workspace,
     frame: ShmFrame,
 ) -> Result<ouroboroswm_renderer::RenderedFrame, Box<dyn Error>> {
-    let width = dimension(desktop.width, "config.desktop.width")?;
-    let height = dimension(desktop.height, "config.desktop.height")?;
+    let scale = desktop.scale.max(f64::EPSILON) as f32;
+    let width = dimension(desktop.width * scale, "config.desktop.width")?;
+    let height = dimension(desktop.height * scale, "config.desktop.height")?;
     let context = VulkanContext::new()?;
     let target = OffscreenTarget::new(&context, width, height, DEFAULT_FORMAT)?;
     let mut renderer = SceneRenderer::new(&context, DEFAULT_FORMAT)?;
@@ -15,7 +16,9 @@ pub(super) fn render_capture(
             .textures_mut()
             .upload(frame.width, frame.height, frame.format, &frame.pixels)?;
     let windows = [WindowDraw::new(frame.object, Some(texture))];
-    let scene = workspace.scene(desktop, &windows, renderer.material())?;
+    let scene = workspace
+        .scene(desktop, &windows, renderer.material())?
+        .scaled(scale);
     Ok(renderer.render(&target, &scene, Color::BLACK)?)
 }
 

@@ -318,6 +318,7 @@ mod tests {
             panel_foreground: "#cdd6f4".into(),
             focus_border: "#89b4fa".into(),
             focus_width: 2.0,
+            scale: 1.0,
         }
     }
 

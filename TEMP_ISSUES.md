@@ -41,7 +41,7 @@
 - Hotplug реализован опросом раз в секунду: нет udev-событий, при смене набора
   коннекторов возможна задержка до секунды. При ошибке применяется только
   старый набор, без частичного отката.
-- Нет fractional scaling и per-output damage.
+- Fractional scaling есть в глобальном виде (`config.desktop.scale`); per-output scale и per-output damage не сделаны.
 - Layer-shell exclusive zone не двигает окна автоматически: это политика Lua.
 - Screencopy только `wl_shm`, без dmabuf; `copy_with_damage` присылает damage
   на весь регион, а не инкрементально.

@@ -37,6 +37,7 @@ fn output_protocols_copy_client_shm_buffers() {
         panel_foreground: "#ffffff".to_owned(),
         focus_border: "#89b4fa".to_owned(),
         focus_width: 2.0,
+        scale: 1.0,
     };
 
     let output = Protocol::new_for_output(&desktop, None).unwrap();
@@ -57,6 +58,7 @@ fn output(name: &str, position: (i32, i32), width: i32, height: i32) -> OutputIn
         position,
         width,
         height,
+        scale: 1.0,
         refresh: 60_000,
     }
 }
@@ -89,6 +91,7 @@ fn layer_shell_global_starts_without_surfaces() {
         panel_foreground: "#ffffff".to_owned(),
         focus_border: "#89b4fa".to_owned(),
         focus_width: 2.0,
+        scale: 1.0,
     };
 
     let protocol = Protocol::new(&desktop, false).unwrap();
@@ -108,6 +111,7 @@ fn layer_attributes_expose_protocol_state_to_lua() {
         panel_foreground: "#ffffff".to_owned(),
         focus_border: "#89b4fa".to_owned(),
         focus_width: 2.0,
+        scale: 1.0,
     };
     let mut workspace = Workspace::new(&desktop).unwrap();
     let object = workspace
@@ -178,6 +182,7 @@ fn multi_output_protocol_registers_every_output_as_a_viewport() {
         panel_foreground: "#ffffff".to_owned(),
         focus_border: "#89b4fa".to_owned(),
         focus_width: 2.0,
+        scale: 1.0,
     };
     let outputs = [
         output("eDP-1", (0, 0), 800, 600),
@@ -199,6 +204,38 @@ fn multi_output_protocol_registers_every_output_as_a_viewport() {
 }
 
 #[test]
+fn output_rect_is_logical_and_mode_stays_physical() {
+    let info = OutputInfo {
+        scale: 2.0,
+        ..output("eDP-1", (100, 50), 3840, 2160)
+    };
+    assert_eq!(info.logical_size(), (1920.0, 1080.0));
+    assert_eq!(info.rect(), Rect::new(100.0, 50.0, 1920.0, 1080.0));
+
+    let desktop = DesktopConfig {
+        name: "test".to_owned(),
+        width: 640.0,
+        height: 480.0,
+        panel_height: 32.0,
+        background: "#000000".to_owned(),
+        panel_background: "#111111".to_owned(),
+        panel_foreground: "#ffffff".to_owned(),
+        focus_border: "#89b4fa".to_owned(),
+        focus_width: 2.0,
+        scale: 2.0,
+    };
+    let mut protocol =
+        Protocol::new_multi_output(&desktop, false, &[info]).expect("protocol with scaled output");
+    protocol.resize_output(1000.0, 500.0);
+    let entry = &protocol.outputs()[0];
+    assert_eq!(entry.info.width, 2000);
+    assert_eq!(entry.info.height, 1000);
+    assert_eq!(entry.rect, Rect::new(100.0, 50.0, 1000.0, 500.0));
+    assert_eq!(protocol.desktop.width, 1000.0);
+    assert_eq!(protocol.desktop.height, 500.0);
+}
+
+#[test]
 fn replace_outputs_reuses_names_and_recomputes_the_global_desktop() {
     let desktop = DesktopConfig {
         name: "test".to_owned(),
@@ -210,6 +247,7 @@ fn replace_outputs_reuses_names_and_recomputes_the_global_desktop() {
         panel_foreground: "#ffffff".to_owned(),
         focus_border: "#89b4fa".to_owned(),
         focus_width: 2.0,
+        scale: 1.0,
     };
     let outputs = [
         output("eDP-1", (0, 0), 800, 600),
@@ -255,6 +293,7 @@ fn protocol_is_dirty_until_the_first_frame_and_after_input() {
         panel_foreground: "#ffffff".to_owned(),
         focus_border: "#89b4fa".to_owned(),
         focus_width: 2.0,
+        scale: 1.0,
     };
     let mut protocol = Protocol::new(&desktop, false).unwrap();
     assert!(protocol.dirty());
@@ -278,6 +317,7 @@ fn pointer_click_on_lua_menu_mutates_its_style() {
         panel_foreground: "#ffffff".to_owned(),
         focus_border: "#89b4fa".to_owned(),
         focus_width: 2.0,
+        scale: 1.0,
     };
     let mut protocol = Protocol::new(&desktop, false).unwrap();
     let menu = protocol
@@ -409,6 +449,7 @@ fn render_capture_places_the_shm_texture_inside_the_window() {
         panel_foreground: "#ffffff".into(),
         focus_border: "#89b4fa".into(),
         focus_width: 2.0,
+        scale: 1.0,
     };
     let source = r#"
         function layout(ctx)

@@ -40,6 +40,40 @@ fn default_config_provides_desktop_values() {
 }
 
 #[test]
+fn config_scale_defaults_to_one_and_rejects_invalid_values() {
+    let mut config = ouroboroswm_config::ReloadableConfig::new().unwrap();
+    config
+        .load(include_str!("../../../../assets/default.lua"))
+        .unwrap();
+    let desktop = DesktopConfig::from_runtime(config.current()).unwrap();
+    assert_eq!(desktop.scale, 1.0);
+
+    let source = format!(
+        "{}\nconfig.desktop.scale = 1.5",
+        include_str!("../../../../assets/default.lua")
+    );
+    let mut scaled = ouroboroswm_config::ReloadableConfig::new().unwrap();
+    scaled.load(&source).unwrap();
+    assert_eq!(
+        DesktopConfig::from_runtime(scaled.current()).unwrap().scale,
+        1.5
+    );
+
+    for invalid in ["0", "-1"] {
+        let source = format!(
+            "{}\nconfig.desktop.scale = {invalid}",
+            include_str!("../../../../assets/default.lua")
+        );
+        let mut broken = ouroboroswm_config::ReloadableConfig::new().unwrap();
+        broken.load(&source).unwrap();
+        assert!(
+            DesktopConfig::from_runtime(broken.current()).is_err(),
+            "scale {invalid} must be rejected"
+        );
+    }
+}
+
+#[test]
 fn theme_rule_computes_panel_style() {
     let mut config = ouroboroswm_config::ReloadableConfig::new().unwrap();
     config
@@ -71,6 +105,7 @@ fn desktop() -> DesktopConfig {
         panel_foreground: "#ffffff".into(),
         focus_border: "#89b4fa".into(),
         focus_width: 2.0,
+        scale: 1.0,
     }
 }
 

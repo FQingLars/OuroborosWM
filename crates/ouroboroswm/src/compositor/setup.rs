@@ -114,6 +114,7 @@ impl Protocol {
         let xdg_shell_state = XdgShellState::new::<State>(&dh);
         let layer_shell_state = WlrLayerShellState::new::<State>(&dh);
         PointerConstraintsState::new::<State>(&dh);
+        FractionalScaleManagerState::new::<State>(&dh);
         // Required so XWayland can associate its rendering `wl_surface` with
         // the X11 window the XWM manages.
         let xwayland_shell_state = XWaylandShellState::new::<State>(&dh);

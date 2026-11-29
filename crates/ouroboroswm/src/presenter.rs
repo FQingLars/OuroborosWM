@@ -241,10 +241,17 @@ impl Presenter {
             } else {
                 &plain
             };
+            let scale = entry.info.scale as f32;
+            let scaled = if (scale - 1.0).abs() > f32::EPSILON {
+                Some(scene.scaled(scale))
+            } else {
+                None
+            };
+            let source = scaled.as_ref().unwrap_or(scene);
             match render_capture(
                 context,
                 renderer,
-                scene,
+                source,
                 (bounds.x, bounds.y),
                 request.region.size(),
             ) {
@@ -280,10 +287,17 @@ pub(crate) fn present_scene(
     }
 
     for (swapchain, output) in swapchains.iter().zip(outputs) {
-        if output.rect.x == 0.0 && output.rect.y == 0.0 {
-            swapchain.present(renderer, scene, Color::BLACK)?;
+        let scale = output.info.scale as f32;
+        let scaled = if (scale - 1.0).abs() > f32::EPSILON {
+            Some(scene.scaled(scale))
         } else {
-            let local = scene.translated(-output.rect.x, -output.rect.y);
+            None
+        };
+        let source = scaled.as_ref().unwrap_or(scene);
+        if output.rect.x == 0.0 && output.rect.y == 0.0 && scaled.is_none() {
+            swapchain.present(renderer, source, Color::BLACK)?;
+        } else {
+            let local = source.translated(-output.rect.x * scale, -output.rect.y * scale);
             swapchain.present(renderer, &local, Color::BLACK)?;
         }
     }

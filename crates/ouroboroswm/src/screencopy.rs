@@ -451,9 +451,10 @@ pub(crate) fn capture_bounds(
     entry: &crate::compositor::OutputEntry,
     region: CaptureRegion,
 ) -> Rect {
+    let scale = entry.info.scale as f32;
     Rect::new(
-        entry.rect.x + region.x as f32,
-        entry.rect.y + region.y as f32,
+        entry.rect.x * scale + region.x as f32,
+        entry.rect.y * scale + region.y as f32,
         region.width as f32,
         region.height as f32,
     )
@@ -707,6 +708,7 @@ mod tests {
                 position: (800, 0),
                 width: 1024,
                 height: 768,
+                scale: 1.0,
                 refresh: 60_000,
             },
             rect: Rect::new(800.0, 0.0, 1024.0, 768.0),
