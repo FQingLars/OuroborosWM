@@ -595,7 +595,7 @@ fn install(
             if type_name.trim().is_empty() {
                 return Err(lua_error("behavior type name must not be empty"));
             }
-            let behavior = parse_behavior(lua, &spec)?;
+            let behavior = parse_behavior(lua, &spec, false)?;
             builder.apply(UiEvent::Behavior {
                 type_name,
                 behavior,
@@ -608,7 +608,7 @@ fn install(
         "global",
         lua.create_function(move |lua, spec: Table| {
             let mut builder = global_state.borrow_mut();
-            let behavior = parse_behavior(lua, &spec)?;
+            let behavior = parse_behavior(lua, &spec, true)?;
             builder.apply(UiEvent::Global(behavior))
         })?,
     )?;
@@ -769,7 +769,7 @@ fn define_type(
         }
     }
 
-    let behavior = parse_behavior(lua, &spec)?;
+    let behavior = parse_behavior(lua, &spec, false)?;
     builder.apply(UiEvent::Type {
         name,
         attributes,
@@ -890,7 +890,7 @@ fn spawn_node(
     let visible = props.get::<Option<bool>>("visible")?.unwrap_or(true);
 
     let key = builder.nodes.len() as u64 + 1;
-    let behavior = parse_behavior(lua, &props)?;
+    let behavior = parse_behavior(lua, &props, false)?;
     let node = UiNode {
         key,
         parent,

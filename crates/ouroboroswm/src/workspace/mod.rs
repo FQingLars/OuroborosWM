@@ -26,8 +26,8 @@ use ouroboroswm_style::{
     ComputedStyle, Layer, PropertyDefinition, Rule, Selector, StyleEngine, StyleSheet,
 };
 use ouroboroswm_ui::{
-    BehaviorOutcome, BehaviorRuntime, EventKind, KeyMods, SessionAction, StyleMeta, StyleRuntime,
-    UiConfig, UiDrawCommand, UiImage, WindowAction,
+    BehaviorOutcome, BehaviorRuntime, EventKind, GestureInput, KeyMods, SessionAction, StyleMeta,
+    StyleRuntime, UiConfig, UiDrawCommand, UiImage, WindowAction,
 };
 
 use crate::settings::Overrides;
@@ -866,8 +866,36 @@ impl Workspace {
         Ok(self.apply_outcome(target, outcome)?.consumed)
     }
 
-    /// Emits `window_open` to the newly created client window.
+    /// Dispatches one touchpad gesture phase to the global `on_gesture`.
     ///
+    /// Gestures are global policy, so the target only supplies window-action
+    /// context: focused object first, then the topmost object under the
+    /// pointer, then the root. Returned `windows`/`set`/`focus` actions are
+    /// applied through the normal outcome path, exactly like key handlers.
+    pub fn dispatch_gesture(
+        &mut self,
+        gesture: GestureInput,
+        x: f64,
+        y: f64,
+    ) -> Result<DispatchOutcome, Box<dyn Error>> {
+        let target = self
+            .tree
+            .focused()
+            .or_else(|| self.object_at(x, y))
+            .unwrap_or(self.root);
+        let outcome = self.behavior.dispatch_gesture(
+            &self.tree,
+            self.shell.inspector(),
+            &self.names,
+            target,
+            &gesture,
+            x,
+            y,
+        );
+        self.apply_outcome(target, outcome)
+    }
+
+    /// Emits `window_open` to the newly created client window.
     /// Placement, focus and raise are Lua policy; the engine only applies the
     /// returned outcome.
     pub fn dispatch_window_open(&mut self, target: ObjectId) -> Result<bool, Box<dyn Error>> {

@@ -399,6 +399,14 @@ function ui()
     -- attributes, so it survives hot reload and the inspector's user.json.
     local current_workspace = 1
     local workspace_limit = 9
+    -- Touchpad gestures are policy too. A claimed 3/4-finger swipe
+    -- accumulates libinput units between begin and end and switches
+    -- workspace on release. 150 units filters accidental short swipes.
+    local gesture_swipe_threshold = 150
+    local gesture_dx = 0
+    local gesture_dy = 0
+    local gesture_fingers = 0
+    local gesture_claimed = false
 
     local function window_attribute(window, name, default)
         local attributes = window.attributes or {}
@@ -1889,6 +1897,41 @@ function ui()
                 return minimize_window(event)
             end
             return false
+        end,
+        -- Three- and four-finger swipes switch workspaces. The `begin` claim
+        -- is what routes the rest of the sequence to Lua; an unclaimed gesture
+        -- (pinch, two-finger swipe) is forwarded to the focused client.
+        on_gesture = function(event)
+            if event.gesture ~= "swipe" or event.fingers < 3 then
+                return false
+            end
+            if event.phase == "begin" then
+                gesture_dx = 0
+                gesture_dy = 0
+                gesture_fingers = event.fingers
+                gesture_claimed = true
+                return { consume = true }
+            end
+            if not gesture_claimed or event.fingers ~= gesture_fingers then
+                return false
+            end
+            if event.phase == "update" then
+                gesture_dx = gesture_dx + (event.dx or 0)
+                gesture_dy = gesture_dy + (event.dy or 0)
+                return { consume = true }
+            end
+            gesture_claimed = false
+            if event.cancelled then
+                return { consume = true }
+            end
+            -- Dominant horizontal direction: swipe left moves to the next
+            -- workspace, swipe right to the previous one.
+            if math.abs(gesture_dx) >= gesture_swipe_threshold
+                and math.abs(gesture_dx) >= math.abs(gesture_dy) then
+                local step = gesture_dx < 0 and 1 or -1
+                return switch_workspace(event, current_workspace + step)
+            end
+            return { consume = true }
         end,
     })
 

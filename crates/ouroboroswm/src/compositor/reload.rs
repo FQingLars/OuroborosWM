@@ -118,6 +118,10 @@ impl Protocol {
         println!("reloaded config {}", path.display());
         self.state.workspace = workspace;
         self.state.pending.clear();
+        // A gesture sequence cannot survive a new behavior runtime: its Lua
+        // closure is gone, and forwarding the rest to Smithay would inject a
+        // begin-less sequence. Drop the route; the next begin starts clean.
+        self.gesture_route = GestureRoute::Idle;
         self.config_modified = Some(modified);
         self.reloaded = true;
         // Restored windows get fresh object ids and the persisted `visible`

@@ -477,6 +477,25 @@ popup grab имеет приоритет. IME реализован: `zwp_text_in
   `new_selection`/`send_selection` зеркалят владельца и переносят только
   текстовые MIME (`UTF8_STRING`, `TEXT`, `STRING`, `text/plain*`), включая X11
   INCR; не-текстовые selection'ы не рекламируются.
+- **Touchpad gestures — libinput в Lua `on_gesture` или клиенту.**
+  `backend-drm` переводит libinput Swipe/Pinch/Hold в `InputEvent::Gesture`
+  (`kind`, `phase`, `fingers`, `dx`, `dy`, `scale`, `rotation`, `cancelled`,
+  `time_usec`); `dx`/`dy` есть только у update, `scale`/`rotation` — у pinch
+  update, `cancelled` — у end. `Protocol::pointer_gesture` на Begin предлагает
+  жест глобальному `on_gesture`: если Lua вернул consumed, вся последовательность
+  (begin/update/end) остаётся в Lua и клиент не получает ни одного события; иначе
+  begin/update/end идут через `State.pointer` в `zwp_pointer_gestures_v1` для
+  focused surface. Маршрут (`Idle`/`Lua`/`Smithay`) фиксируется на Begin и
+  сбрасывается на End и при hot reload, поэтому update/end не могут сменить
+  владельца на середине жеста. `EventKind::Gesture` — только глобальный:
+  `parse_behavior` отвергает `on_gesture` на `wm.type`/`wm.spawn`/`wm.behavior`.
+  `Workspace::dispatch_gesture` берёт focused → object_at → root и применяет
+  outcome, поэтому `windows`-действия работают. `default.lua` claim'ит только
+  `swipe` с `fingers >= 3`: копит `dx`/`dy` в Lua-upvalue, на end при пороге
+  150 libinput units переключает workspace по доминирующему горизонтальному
+  направлению; 2-finger pinch/swipe не claim'ятся и уходят клиенту.
+  `zwp_pointer_gestures_v1` регистрируется в `State` (`_pointer_gestures_state`).
+  В `--window`/`--compositor` touchpad-жестов нет: libinput есть только у `--drm`.
 - **Tablet/stylus — только инструмент, pad не поддержан Smithay.**
   `zwp_tablet_manager_v2` регистрируется через `TabletManagerState`; libinput
   tablet-события (`proximity`, `motion`, `axis`, `tip`, `button`) идут в

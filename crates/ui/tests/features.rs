@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use ouroboroswm_core::{ObjectId, ObjectTree, Rect};
 use ouroboroswm_shell::Shell;
-use ouroboroswm_ui::{EventKind, UiConfig, UiDrawCommand};
+use ouroboroswm_ui::{EventKind, GestureInput, GestureKind, GesturePhase, UiConfig, UiDrawCommand};
 use serde_json::json;
 
 fn tree_and_shell() -> (ObjectTree, Shell, ObjectId) {
@@ -402,4 +402,168 @@ fn draw_context_sees_visible_windows_with_title_and_app_id() {
     // custom chrome list must not advertise a window the scene does not show.
     tree.set_visible(window, false).unwrap();
     assert!(probe_texts(&applied, &tree, &shell, probe).is_empty());
+}
+
+const GESTURE_SOURCE: &str = r##"
+function ui()
+    wm.type("probe", {
+        attributes = {
+            { name = "gesture", kind = "string", default = "" },
+            { name = "phase", kind = "string", default = "" },
+            { name = "fingers", kind = "int", default = 0 },
+            { name = "dx", kind = "float", default = 0 },
+            { name = "dy", kind = "float", default = 0 },
+            { name = "scale", kind = "float", default = 1 },
+            { name = "rotation", kind = "float", default = 0 },
+            { name = "cancelled", kind = "bool", default = false },
+        },
+    })
+    wm.spawn("probe", nil, {
+        name = "probe",
+        rect = { x = 0, y = 0, width = 10, height = 10 },
+    })
+    wm.global({
+        on_gesture = function(event)
+            return {
+                consume = event.phase == "begin",
+                set = {
+                    gesture = event.gesture,
+                    phase = event.phase,
+                    fingers = event.fingers,
+                    dx = event.dx,
+                    dy = event.dy,
+                    scale = event.scale,
+                    rotation = event.rotation,
+                    cancelled = event.cancelled,
+                },
+                windows = event.phase == "end" and { { id = 0, focus = true } } or nil,
+            }
+        end,
+    })
+end
+function layout(ctx) return {} end
+"##;
+
+fn applied_gesture_source() -> (ObjectTree, Shell, ouroboroswm_ui::AppliedUi) {
+    let config = UiConfig::load(GESTURE_SOURCE).unwrap();
+    let (mut tree, mut shell, root) = tree_and_shell();
+    let applied = config.apply(&mut tree, &mut shell, root).unwrap();
+    (tree, shell, applied)
+}
+
+fn mutation(outcome: &ouroboroswm_ui::BehaviorOutcome, property: &str) -> serde_json::Value {
+    outcome
+        .mutations
+        .iter()
+        .find(|(_, name, _)| name == property)
+        .map(|(_, _, value)| value.clone())
+        .unwrap_or_else(|| panic!("missing mutation `{property}`"))
+}
+
+#[test]
+fn on_gesture_receives_payload_and_actions() {
+    let (tree, shell, applied) = applied_gesture_source();
+    let probe = applied.by_name["probe"];
+
+    let begin = GestureInput {
+        kind: GestureKind::Pinch,
+        phase: GesturePhase::Begin,
+        fingers: 3,
+        dx: 0.0,
+        dy: 0.0,
+        scale: 1.0,
+        rotation: 0.0,
+        cancelled: false,
+    };
+    let outcome = applied.behavior.dispatch_gesture(
+        &tree,
+        shell.inspector(),
+        &names(&applied),
+        probe,
+        &begin,
+        4.0,
+        5.0,
+    );
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert!(outcome.consumed);
+    assert_eq!(mutation(&outcome, "gesture"), json!("pinch"));
+    assert_eq!(mutation(&outcome, "phase"), json!("begin"));
+    assert_eq!(mutation(&outcome, "fingers"), json!(3));
+    assert_eq!(mutation(&outcome, "scale"), json!(1.0));
+    assert_eq!(mutation(&outcome, "cancelled"), json!(false));
+
+    let update = GestureInput {
+        kind: GestureKind::Pinch,
+        phase: GesturePhase::Update,
+        fingers: 3,
+        dx: 12.5,
+        dy: -4.0,
+        scale: 1.75,
+        rotation: 22.5,
+        cancelled: false,
+    };
+    let outcome = applied.behavior.dispatch_gesture(
+        &tree,
+        shell.inspector(),
+        &names(&applied),
+        probe,
+        &update,
+        4.0,
+        5.0,
+    );
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(mutation(&outcome, "phase"), json!("update"));
+    assert_eq!(mutation(&outcome, "dx"), json!(12.5));
+    assert_eq!(mutation(&outcome, "dy"), json!(-4.0));
+    assert_eq!(mutation(&outcome, "scale"), json!(1.75));
+    assert_eq!(mutation(&outcome, "rotation"), json!(22.5));
+
+    let end = GestureInput {
+        kind: GestureKind::Pinch,
+        phase: GesturePhase::End,
+        fingers: 3,
+        dx: 0.0,
+        dy: 0.0,
+        scale: 1.75,
+        rotation: 0.0,
+        cancelled: true,
+    };
+    let outcome = applied.behavior.dispatch_gesture(
+        &tree,
+        shell.inspector(),
+        &names(&applied),
+        probe,
+        &end,
+        4.0,
+        5.0,
+    );
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert_eq!(mutation(&outcome, "phase"), json!("end"));
+    assert_eq!(mutation(&outcome, "cancelled"), json!(true));
+    assert_eq!(outcome.windows.len(), 1);
+    assert_eq!(outcome.windows[0].id, ObjectId::from_raw(0));
+    assert!(outcome.windows[0].focus);
+}
+
+#[test]
+fn on_gesture_is_global_only() {
+    for source in [
+        r#"function ui() wm.type("probe", { on_gesture = function() return true end }) end"#,
+        r#"function ui() wm.spawn("probe", nil, { on_gesture = function() return true end }) end"#,
+        r#"function ui() wm.behavior("window", { on_gesture = function() return true end }) end"#,
+    ] {
+        assert!(
+            UiConfig::load(source).is_err(),
+            "on_gesture must be rejected outside wm.global: {source}"
+        );
+    }
+
+    let config = UiConfig::load(
+        r#"function ui()
+            wm.global({ on_gesture = function(event) return event.phase == "begin" end })
+        end
+        function layout(ctx) return {} end"#,
+    )
+    .unwrap();
+    assert!(!config.is_empty());
 }

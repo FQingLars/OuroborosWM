@@ -556,6 +556,28 @@ fn touch_focus_origin_is_the_surface_top_left() {
     );
 }
 
+/// Smithay localizes pointer events exactly like touch events: the focus tuple
+/// carries the surface origin and `PointerInternal::motion` subtracts it from
+/// the global position (`event.location - loc`). `State::window_at` returns the
+/// surface-local point used by constraints, so the pointer path must convert it
+/// with `surface_origin` before handing it to `PointerHandle::motion`; dropping
+/// that step makes every client receive the window's scene origin as its
+/// pointer position.
+#[test]
+fn pointer_focus_point_is_the_surface_origin() {
+    let rect = Rect::new(300.0, 200.0, 800.0, 600.0);
+    let pointer = Point::<f64, Logical>::from((450.0, 260.0));
+    let local =
+        Point::<f64, Logical>::from((pointer.x - f64::from(rect.x), pointer.y - f64::from(rect.y)));
+    assert_eq!(
+        surface_origin(pointer, local),
+        Point::<f64, Logical>::from((300.0, 200.0))
+    );
+    // The surface-local point itself is not a valid focus tuple: Smithay would
+    // subtract it from the global position and hand the client the difference.
+    assert_ne!(local, Point::<f64, Logical>::from((300.0, 200.0)));
+}
+
 #[test]
 fn popup_rect_is_relative_to_the_parent() {
     use ouroboroswm_core::Rect;

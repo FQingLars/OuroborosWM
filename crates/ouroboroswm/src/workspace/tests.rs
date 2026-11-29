@@ -5,7 +5,7 @@ use super::{
 use crate::settings::Overrides;
 use ouroboroswm_core::{ObjectId, Rect};
 use ouroboroswm_inspect::AttributeKind;
-use ouroboroswm_ui::EventKind;
+use ouroboroswm_ui::{EventKind, GestureInput, GestureKind, GesturePhase};
 use serde_json::json;
 
 #[test]
@@ -2812,4 +2812,94 @@ fn ensure_images_upload_once_and_reupload_after_reset() {
     assert_eq!(workspace.image_texture("wallpaper"), None);
     workspace.ensure_images(&mut renderer).unwrap();
     assert!(workspace.image_texture("wallpaper").is_some());
+}
+
+fn swipe(phase: GesturePhase, fingers: u32, dx: f64, dy: f64) -> GestureInput {
+    GestureInput {
+        kind: GestureKind::Swipe,
+        phase,
+        fingers,
+        dx,
+        dy,
+        scale: 1.0,
+        rotation: 0.0,
+        cancelled: false,
+    }
+}
+
+#[test]
+fn three_finger_swipe_switches_workspace() {
+    let mut workspace = super::Workspace::new(&desktop()).unwrap();
+    let window = opened_window(&mut workspace);
+    assert!(workspace.tree.object(window).unwrap().visible());
+
+    let begin = workspace
+        .dispatch_gesture(swipe(GesturePhase::Begin, 3, 0.0, 0.0), 0.0, 0.0)
+        .unwrap();
+    assert!(begin.consumed);
+    let update = workspace
+        .dispatch_gesture(swipe(GesturePhase::Update, 3, -200.0, 8.0), 0.0, 0.0)
+        .unwrap();
+    assert!(update.consumed);
+    let end = workspace
+        .dispatch_gesture(swipe(GesturePhase::End, 3, 0.0, 0.0), 0.0, 0.0)
+        .unwrap();
+    assert!(end.consumed);
+    assert!(
+        !workspace.tree.object(window).unwrap().visible(),
+        "swipe left must leave workspace 1"
+    );
+
+    workspace
+        .dispatch_gesture(swipe(GesturePhase::Begin, 3, 0.0, 0.0), 0.0, 0.0)
+        .unwrap();
+    workspace
+        .dispatch_gesture(swipe(GesturePhase::Update, 3, 200.0, 0.0), 0.0, 0.0)
+        .unwrap();
+    workspace
+        .dispatch_gesture(swipe(GesturePhase::End, 3, 0.0, 0.0), 0.0, 0.0)
+        .unwrap();
+    assert!(
+        workspace.tree.object(window).unwrap().visible(),
+        "swipe right must return to workspace 1"
+    );
+}
+
+#[test]
+fn two_finger_pinch_is_not_claimed_by_the_workspace() {
+    let mut workspace = super::Workspace::new(&desktop()).unwrap();
+    let window = opened_window(&mut workspace);
+
+    for (phase, scale) in [
+        (GesturePhase::Begin, 1.0),
+        (GesturePhase::Update, 1.5),
+        (GesturePhase::End, 1.5),
+    ] {
+        let outcome = workspace
+            .dispatch_gesture(
+                GestureInput {
+                    kind: GestureKind::Pinch,
+                    phase,
+                    fingers: 2,
+                    dx: if phase == GesturePhase::Update && scale > 1.0 {
+                        10.0
+                    } else {
+                        0.0
+                    },
+                    dy: 0.0,
+                    scale,
+                    rotation: 0.0,
+                    cancelled: false,
+                },
+                0.0,
+                0.0,
+            )
+            .unwrap();
+        assert!(
+            !outcome.consumed,
+            "pinch {phase:?} must stay with the focused client"
+        );
+    }
+    assert!(workspace.tree.object(window).unwrap().visible());
+    assert_eq!(workspace.tree.focused(), Some(window));
 }

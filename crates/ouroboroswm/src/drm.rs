@@ -17,11 +17,12 @@ use std::time::{Duration, Instant};
 use ouroboroswm_backend_drm::login::LoginSession;
 use ouroboroswm_backend_drm::vulkan;
 use ouroboroswm_backend_drm::{
-    ConnectorCandidate, DrmSession, InputEvent, LibinputPump, ModeCandidate, SelectedOutput,
-    SessionBackend,
+    ConnectorCandidate, DrmSession, GestureKind, GesturePhase, InputEvent, LibinputPump,
+    ModeCandidate, SelectedOutput, SessionBackend,
 };
 use ouroboroswm_core::Rect;
 use ouroboroswm_renderer::{SceneRenderer, Swapchain, VulkanContext};
+use ouroboroswm_ui::{GestureInput, GestureKind as UiGestureKind, GesturePhase as UiGesturePhase};
 use smithay::backend::session::Event as SessionEvent;
 use smithay::backend::session::libseat::LibSeatSession;
 use smithay::reexports::calloop::EventLoop;
@@ -331,6 +332,41 @@ fn output_scale(name: &str, scales: &BTreeMap<String, f64>, fallback: f64) -> f6
     scales.get(name).copied().unwrap_or(fallback)
 }
 
+/// Maps the backend gesture vocabulary onto the Lua-facing `ui` type.
+///
+/// The two enums are deliberately separate: `backend-drm` must not depend on
+/// the Lua bridge just to describe libinput.
+#[allow(clippy::too_many_arguments)]
+fn gesture_input(
+    kind: GestureKind,
+    phase: GesturePhase,
+    fingers: u32,
+    dx: f64,
+    dy: f64,
+    scale: f64,
+    rotation: f64,
+    cancelled: bool,
+) -> GestureInput {
+    GestureInput {
+        kind: match kind {
+            GestureKind::Swipe => UiGestureKind::Swipe,
+            GestureKind::Pinch => UiGestureKind::Pinch,
+            GestureKind::Hold => UiGestureKind::Hold,
+        },
+        phase: match phase {
+            GesturePhase::Begin => UiGesturePhase::Begin,
+            GesturePhase::Update => UiGesturePhase::Update,
+            GesturePhase::End => UiGesturePhase::End,
+        },
+        fingers,
+        dx,
+        dy,
+        scale,
+        rotation,
+        cancelled,
+    }
+}
+
 /// True when connector names or selected timings differ from the active set.
 fn outputs_changed(
     connectors: &[ConnectorCandidate],
@@ -613,6 +649,21 @@ impl DrmApp {
             InputEvent::TouchUp { slot } => self.protocol.touch_up(slot),
             InputEvent::TouchCancel => self.protocol.touch_cancel(),
             InputEvent::TouchFrame => self.protocol.touch_frame(),
+            InputEvent::Gesture {
+                kind,
+                phase,
+                fingers,
+                dx,
+                dy,
+                scale,
+                rotation,
+                cancelled,
+                time_usec,
+            } => {
+                let gesture =
+                    gesture_input(kind, phase, fingers, dx, dy, scale, rotation, cancelled);
+                self.protocol.pointer_gesture(gesture, time_usec);
+            }
             InputEvent::TabletDeviceAdded(tablet) => {
                 self.protocol.tablet_device_added(tablet);
             }
@@ -866,8 +917,9 @@ impl Drop for DrmApp {
 
 #[cfg(test)]
 mod tests {
-    use super::outputs_changed;
+    use super::{gesture_input, outputs_changed};
     use ouroboroswm_backend_drm::{ConnectorCandidate, ModeCandidate, SelectedOutput};
+    use ouroboroswm_ui::{GestureKind, GesturePhase};
 
     fn connector(id: u32, name: &str) -> ConnectorCandidate {
         ConnectorCandidate {
@@ -894,6 +946,42 @@ mod tests {
             connector: connector(id, name),
             mode: timing,
         }
+    }
+
+    #[test]
+    fn backend_gestures_keep_fingers_and_payload_across_the_ui_boundary() {
+        let gesture = gesture_input(
+            super::GestureKind::Pinch,
+            super::GesturePhase::Update,
+            3,
+            4.5,
+            -2.0,
+            1.25,
+            12.0,
+            false,
+        );
+        assert_eq!(gesture.kind, GestureKind::Pinch);
+        assert_eq!(gesture.phase, GesturePhase::Update);
+        assert_eq!(gesture.fingers, 3);
+        assert_eq!(gesture.dx, 4.5);
+        assert_eq!(gesture.dy, -2.0);
+        assert_eq!(gesture.scale, 1.25);
+        assert_eq!(gesture.rotation, 12.0);
+        assert!(!gesture.cancelled);
+
+        let cancelled = gesture_input(
+            super::GestureKind::Swipe,
+            super::GesturePhase::End,
+            3,
+            0.0,
+            0.0,
+            1.0,
+            0.0,
+            true,
+        );
+        assert_eq!(cancelled.kind, GestureKind::Swipe);
+        assert_eq!(cancelled.phase, GesturePhase::End);
+        assert!(cancelled.cancelled);
     }
 
     #[test]

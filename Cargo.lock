@@ -2261,6 +2261,7 @@ dependencies = [
  "udev",
  "wayland-client",
  "wayland-protocols",
+ "wayland-protocols-wlr",
  "winit",
  "xcursor",
 ]

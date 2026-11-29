@@ -18,7 +18,9 @@ use smithay::backend::input::{Axis, AxisSource, ButtonState, InputTime, KeyState
 use smithay::backend::renderer::utils::on_commit_buffer_handler;
 use smithay::input::keyboard::{FilterResult, KeyboardHandle, KeyboardSource, Keycode, XkbConfig};
 use smithay::input::pointer::{
-    AxisFrame, ButtonEvent, CursorImageStatus, MotionEvent, PointerHandle,
+    AxisFrame, ButtonEvent, CursorImageStatus, GestureHoldBeginEvent, GestureHoldEndEvent,
+    GesturePinchBeginEvent, GesturePinchEndEvent, GesturePinchUpdateEvent, GestureSwipeBeginEvent,
+    GestureSwipeEndEvent, GestureSwipeUpdateEvent, MotionEvent, PointerHandle,
 };
 use smithay::input::touch::{
     DownEvent as TouchDownEvent, MotionEvent as TouchMotionEvent, TouchHandle,
@@ -46,6 +48,7 @@ use smithay::wayland::output::OutputHandler;
 use smithay::wayland::pointer_constraints::{
     ConstraintRemove, PointerConstraintsHandler, PointerConstraintsState, with_pointer_constraint,
 };
+use smithay::wayland::pointer_gestures::PointerGesturesState;
 use smithay::wayland::seat::WaylandFocus;
 use smithay::wayland::selection::data_device::DataDeviceState;
 use smithay::wayland::selection::ext_data_control::DataControlState as ExtDataControlState;
@@ -68,7 +71,10 @@ use smithay::xwayland::XWaylandClientData;
 use ouroboroswm_core::{ObjectId, Rect};
 use ouroboroswm_inspect::Inspector;
 use ouroboroswm_renderer::{Color, DEFAULT_FORMAT, OffscreenTarget, SceneRenderer, VulkanContext};
-use ouroboroswm_ui::{EventKind, perform_session_action, set_child_environment};
+use ouroboroswm_ui::{
+    EventKind, GestureInput, GestureKind, GesturePhase, perform_session_action,
+    set_child_environment,
+};
 
 use crate::xwayland::{FocusTarget, XWaylandHost, XWaylandState, configure_surface};
 
@@ -210,6 +216,20 @@ impl HeadlessGpu {
     }
 }
 
+/// Where the active touchpad gesture sequence is being routed.
+///
+/// The route is chosen once on `begin`: a Lua `on_gesture` that consumes the
+/// offer owns every update/end, otherwise the sequence belongs to the focused
+/// client through `zwp_pointer_gestures_v1`. The route is reset on `end` and on
+/// hot reload so a mid-gesture config swap cannot leak a partial sequence.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum GestureRoute {
+    #[default]
+    Idle,
+    Lua,
+    Smithay,
+}
+
 /// Smithay display, listening socket and WM state shared by the headless and
 /// windowed frontends.
 pub(crate) struct Protocol {
@@ -241,6 +261,8 @@ pub(crate) struct Protocol {
     ctrl_pressed: bool,
     /// Shift modifier state, used for reverse window cycling.
     shift_pressed: bool,
+    /// Active touchpad gesture owner; reset on end/hot reload.
+    gesture_route: GestureRoute,
     /// External inspector JSON socket, absent in tests/one-shot dumps.
     inspector: Option<crate::ipc::InspectorServer>,
     /// Set by input/config/protocol changes; consumed by the presenter.
@@ -530,6 +552,10 @@ pub(crate) struct State {
     /// `zwp_tablet_manager_v2` global. Holding the state keeps the global alive
     /// for the lifetime of the display.
     _tablet_manager_state: TabletManagerState,
+    /// `zwp_pointer_gestures_v1` global. Holding the state keeps the global
+    /// alive for the lifetime of the display; the events themselves are sent
+    /// through the pointer handle.
+    _pointer_gestures_state: PointerGesturesState,
     keyboard: KeyboardHandle<State>,
     pointer: PointerHandle<State>,
     touch: TouchHandle<State>,

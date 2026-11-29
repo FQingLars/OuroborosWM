@@ -19,7 +19,7 @@ pub mod session;
 pub mod vulkan;
 
 pub use error::Error;
-pub use input::{InputEvent, LibinputPump};
+pub use input::{GestureKind, GesturePhase, InputEvent, LibinputPump};
 pub use kms::{Card, DrmSession, SavedState};
 pub use output::{ConnectorCandidate, ModeCandidate, SelectedOutput};
 pub use session::SessionBackend;

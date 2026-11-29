@@ -16,8 +16,8 @@ mod style;
 
 pub use behavior::{
     BehaviorNode, BehaviorOutcome, BehaviorOverride, BehaviorRuntime, CommandTable,
-    DEFAULT_TIMER_INTERVAL_MS, EventKind, KeyMods, UiDrawCommand, UiMaterial, WindowAction,
-    set_child_environment,
+    DEFAULT_TIMER_INTERVAL_MS, EventKind, GestureInput, GestureKind, GesturePhase, KeyMods,
+    UiDrawCommand, UiMaterial, WindowAction, set_child_environment,
 };
 pub use config::{
     AppliedUi, UiConfig, UiImage, UiNode, UiStyleRule, UiVariable, builtin_image_bytes,

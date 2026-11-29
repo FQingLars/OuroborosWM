@@ -141,6 +141,10 @@ impl Protocol {
         // `--drm` libinput pump registers devices/tools; focus and forwarding
         // stay compositor-side, like pointer/touch.
         let tablet_manager_state = TabletManagerState::new::<State>(&dh);
+        // `zwp_pointer_gestures_v1` is the client path for touchpad gestures.
+        // libinput gestures arrive from the DRM backend; the compositor either
+        // gives the sequence to Lua's `on_gesture` or forwards it here.
+        let pointer_gestures_state = PointerGesturesState::new::<State>(&dh);
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&dh, "seat0");
         let keyboard = seat.add_keyboard(XkbConfig::default(), 200, 25)?;
@@ -156,6 +160,7 @@ impl Protocol {
             seat_state,
             seat,
             _tablet_manager_state: tablet_manager_state,
+            _pointer_gestures_state: pointer_gestures_state,
             keyboard,
             pointer,
             touch,
@@ -223,6 +228,7 @@ impl Protocol {
             alt_pressed: false,
             ctrl_pressed: false,
             shift_pressed: false,
+            gesture_route: GestureRoute::Idle,
             xwayland_host: None,
             inspector,
             dirty: true,

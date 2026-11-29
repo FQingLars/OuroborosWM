@@ -1,3 +1,4 @@
+use super::geometry::surface_origin;
 use super::*;
 
 impl Protocol {
@@ -197,7 +198,7 @@ impl Protocol {
         } else {
             self.state
                 .window_at(location.x, location.y)
-                .map(|(_, surface, local)| (surface, local))
+                .map(|(_, surface, local)| (surface, surface_origin(location, local)))
         };
         if std::env::var_os("OUROBOROSWM_INPUT_DEBUG").is_some() {
             match &focus {
@@ -563,6 +564,153 @@ impl Protocol {
         pointer.axis(&mut self.state, frame);
         pointer.frame(&mut self.state);
     }
+
+    /// Routes one touchpad gesture phase to Lua policy or the focused client.
+    ///
+    /// A global `on_gesture` sees every phase. If it consumes the `begin`, the
+    /// whole sequence stays in Lua and no client event is sent; otherwise the
+    /// sequence is forwarded to `zwp_pointer_gestures_v1`. The route is fixed
+    /// for the duration of one gesture, so an unclaimed begin cannot turn into
+    /// a Lua-owned update halfway through.
+    pub(crate) fn pointer_gesture(&mut self, gesture: GestureInput, time_usec: u64) {
+        self.mark_dirty();
+        let time = InputTime::from_micros(time_usec);
+        match gesture.phase {
+            GesturePhase::Begin => {
+                // A fresh begin always supersedes any stale route.
+                self.gesture_route = GestureRoute::Idle;
+                let focus_before = self.state.workspace.tree.focused();
+                let (x, y) = self.state.cursor;
+                let consumed = match self.state.workspace.dispatch_gesture(gesture, x, y) {
+                    Ok(outcome) => outcome.consumed,
+                    Err(error) => {
+                        eprintln!("lua gesture handler failed: {error}");
+                        false
+                    }
+                };
+                if consumed {
+                    self.gesture_route = GestureRoute::Lua;
+                } else {
+                    self.gesture_route = GestureRoute::Smithay;
+                    self.forward_gesture(&gesture, time);
+                }
+                self.drain_window_requests();
+                self.sync_keyboard_focus_if_changed(focus_before);
+            }
+            GesturePhase::Update | GesturePhase::End => {
+                let end = gesture.phase == GesturePhase::End;
+                match self.gesture_route {
+                    GestureRoute::Idle => return,
+                    GestureRoute::Lua => {
+                        let focus_before = self.state.workspace.tree.focused();
+                        let (x, y) = self.state.cursor;
+                        if let Err(error) = self.state.workspace.dispatch_gesture(gesture, x, y) {
+                            eprintln!("lua gesture handler failed: {error}");
+                        }
+                        self.drain_window_requests();
+                        self.sync_keyboard_focus_if_changed(focus_before);
+                    }
+                    GestureRoute::Smithay => self.forward_gesture(&gesture, time),
+                }
+                if end {
+                    self.gesture_route = GestureRoute::Idle;
+                }
+            }
+        }
+    }
+
+    /// Sends one gesture phase to Smithay's focused pointer target.
+    ///
+    /// Smithay applies focus, scale and protocol bookkeeping; the compositor
+    /// only supplies translated libinput data.
+    fn forward_gesture(&mut self, gesture: &GestureInput, time: InputTime) {
+        let serial = self.next_serial();
+        let pointer = self.state.pointer.clone();
+        match (gesture.kind, gesture.phase) {
+            (GestureKind::Swipe, GesturePhase::Begin) => {
+                pointer.gesture_swipe_begin(
+                    &mut self.state,
+                    &GestureSwipeBeginEvent {
+                        serial,
+                        time,
+                        fingers: gesture.fingers,
+                    },
+                );
+            }
+            (GestureKind::Swipe, GesturePhase::Update) => {
+                pointer.gesture_swipe_update(
+                    &mut self.state,
+                    &GestureSwipeUpdateEvent {
+                        time,
+                        delta: Point::from((gesture.dx, gesture.dy)),
+                    },
+                );
+            }
+            (GestureKind::Swipe, GesturePhase::End) => {
+                pointer.gesture_swipe_end(
+                    &mut self.state,
+                    &GestureSwipeEndEvent {
+                        serial,
+                        time,
+                        cancelled: gesture.cancelled,
+                    },
+                );
+            }
+            (GestureKind::Pinch, GesturePhase::Begin) => {
+                pointer.gesture_pinch_begin(
+                    &mut self.state,
+                    &GesturePinchBeginEvent {
+                        serial,
+                        time,
+                        fingers: gesture.fingers,
+                    },
+                );
+            }
+            (GestureKind::Pinch, GesturePhase::Update) => {
+                pointer.gesture_pinch_update(
+                    &mut self.state,
+                    &GesturePinchUpdateEvent {
+                        time,
+                        delta: Point::from((gesture.dx, gesture.dy)),
+                        scale: gesture.scale,
+                        rotation: gesture.rotation,
+                    },
+                );
+            }
+            (GestureKind::Pinch, GesturePhase::End) => {
+                pointer.gesture_pinch_end(
+                    &mut self.state,
+                    &GesturePinchEndEvent {
+                        serial,
+                        time,
+                        cancelled: gesture.cancelled,
+                    },
+                );
+            }
+            (GestureKind::Hold, GesturePhase::Begin) => {
+                pointer.gesture_hold_begin(
+                    &mut self.state,
+                    &GestureHoldBeginEvent {
+                        serial,
+                        time,
+                        fingers: gesture.fingers,
+                    },
+                );
+            }
+            (GestureKind::Hold, GesturePhase::End) => {
+                pointer.gesture_hold_end(
+                    &mut self.state,
+                    &GestureHoldEndEvent {
+                        serial,
+                        time,
+                        cancelled: gesture.cancelled,
+                    },
+                );
+            }
+            // Hold has no update phase; ignore any malformed combination.
+            (GestureKind::Hold, GesturePhase::Update) => {}
+        }
+    }
 }
 
 /// Whether a touch or tablet tip contact on `object` may move keyboard focus.
@@ -589,7 +737,7 @@ mod tests {
     use ouroboroswm_core::Rect;
     use smithay::backend::input::TouchSlot;
 
-    fn test_protocol() -> Protocol {
+    pub(super) fn test_protocol() -> Protocol {
         let desktop = crate::workspace::DesktopConfig {
             name: "test".to_owned(),
             width: 320.0,
@@ -634,5 +782,54 @@ mod tests {
 
         state.workspace.tree.set_focus(Some(window)).unwrap();
         assert!(press_should_set_keyboard_focus(state, window));
+    }
+}
+
+#[cfg(test)]
+mod gesture_routing_tests {
+    use super::tests::test_protocol;
+    use crate::compositor::GestureRoute;
+    use ouroboroswm_ui::{GestureInput, GestureKind, GesturePhase};
+
+    fn gesture(kind: GestureKind, phase: GesturePhase, fingers: u32) -> GestureInput {
+        GestureInput {
+            kind,
+            phase,
+            fingers,
+            dx: 0.0,
+            dy: 0.0,
+            scale: 1.0,
+            rotation: 0.0,
+            cancelled: false,
+        }
+    }
+
+    #[test]
+    fn claimed_swipe_stays_in_lua_and_resets_after_end() {
+        let mut protocol = test_protocol();
+        protocol.pointer_gesture(gesture(GestureKind::Swipe, GesturePhase::Begin, 3), 1_000);
+        assert_eq!(protocol.gesture_route, GestureRoute::Lua);
+
+        protocol.pointer_gesture(gesture(GestureKind::Swipe, GesturePhase::Update, 3), 2_000);
+        assert_eq!(protocol.gesture_route, GestureRoute::Lua);
+
+        protocol.pointer_gesture(gesture(GestureKind::Swipe, GesturePhase::End, 3), 3_000);
+        assert_eq!(protocol.gesture_route, GestureRoute::Idle);
+    }
+
+    #[test]
+    fn unclaimed_pinch_and_two_finger_swipe_go_to_smithay() {
+        let mut protocol = test_protocol();
+        protocol.pointer_gesture(gesture(GestureKind::Pinch, GesturePhase::Begin, 2), 1_000);
+        assert_eq!(protocol.gesture_route, GestureRoute::Smithay);
+        protocol.pointer_gesture(gesture(GestureKind::Pinch, GesturePhase::Update, 2), 2_000);
+        assert_eq!(protocol.gesture_route, GestureRoute::Smithay);
+        protocol.pointer_gesture(gesture(GestureKind::Pinch, GesturePhase::End, 2), 3_000);
+        assert_eq!(protocol.gesture_route, GestureRoute::Idle);
+
+        protocol.pointer_gesture(gesture(GestureKind::Swipe, GesturePhase::Begin, 2), 4_000);
+        assert_eq!(protocol.gesture_route, GestureRoute::Smithay);
+        protocol.pointer_gesture(gesture(GestureKind::Swipe, GesturePhase::End, 2), 5_000);
+        assert_eq!(protocol.gesture_route, GestureRoute::Idle);
     }
 }

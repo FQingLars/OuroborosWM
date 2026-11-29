@@ -12,7 +12,7 @@
 ## Что умеет
 
 - Wayland-композитор (xdg-shell, layer-shell, popups, XWayland, clipboard/DnD,
-  screencopy, fractional scale, IDLE/inhibit — см. `AGENTS.md`).
+  screencopy, fractional scale, pointer gestures, IDLE/inhibit — см. `AGENTS.md`).
 - Единый Vulkan-рендер: клиентские текстуры, текст, кастомные draw-команды и
   SPIR-V-материалы.
 - Self-hosting UI: панель, workspace-bar, taskbar, часы, лаунчер и инспектор —
@@ -168,6 +168,12 @@ sudo ./packaging/install-session.sh
 Перетаскивание окна — за заголовок, resize — за левый/правый/нижний край
 (`window.resize_grip`, по умолчанию 16 logical px). Клик по пункту taskbar
 фокусирует и поднимает окно.
+
+Трёх- и четырёхпальцевый свайп влево/вправо переключает workspace: глобальный
+`on_gesture` копит `dx`/`dy` и срабатывает на отпускании после ~150 libinput
+units. Pinch и двухпальцевые свайпы не перехватываются и уходят focused-клиенту
+через `zwp_pointer_gestures_v1`. Жесты доступны только в `--drm`: вложенный
+`--window` не получает libinput-устройства.
 
 ## `wm.command` / `wm.exec`: модель безопасности
 

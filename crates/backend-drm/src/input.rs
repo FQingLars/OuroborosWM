@@ -9,6 +9,10 @@ use std::path::Path;
 
 use input::event::EventTrait;
 use input::event::device::DeviceEvent;
+use input::event::gesture::{
+    GestureEndEvent, GestureEvent, GestureEventCoordinates, GestureEventTrait, GestureHoldEvent,
+    GesturePinchEvent, GesturePinchEventTrait, GestureSwipeEvent,
+};
 use input::event::keyboard::{KeyState, KeyboardEvent, KeyboardEventTrait};
 use input::event::pointer::{Axis, ButtonState, PointerEvent, PointerScrollEvent};
 use input::event::tablet_tool::{
@@ -26,6 +30,22 @@ use smithay::input::tablet::tool::AxisFrame;
 
 use crate::error::Error;
 use crate::session::SessionBackend;
+
+/// Which libinput gesture produced an [`InputEvent::Gesture`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GestureKind {
+    Swipe,
+    Pinch,
+    Hold,
+}
+
+/// One phase of a libinput gesture sequence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GesturePhase {
+    Begin,
+    Update,
+    End,
+}
 
 /// One translated input event in compositor coordinates/evdev codes.
 #[derive(Clone, Debug)]
@@ -52,6 +72,23 @@ pub enum InputEvent {
     TouchCancel,
     /// End of one libinput touch event batch.
     TouchFrame,
+    /// A touchpad gesture (swipe, pinch or hold) from libinput.
+    ///
+    /// Only `Update` events carry `dx`/`dy`; pinch updates additionally carry
+    /// `scale`/`rotation`. `cancelled` is meaningful on `End` only. The
+    /// compositor decides whether Lua or the focused client receives the
+    /// sequence.
+    Gesture {
+        kind: GestureKind,
+        phase: GesturePhase,
+        fingers: u32,
+        dx: f64,
+        dy: f64,
+        scale: f64,
+        rotation: f64,
+        cancelled: bool,
+        time_usec: u64,
+    },
     /// A tablet capable of generating tool events was added to the seat.
     TabletDeviceAdded(TabletDescriptor),
     /// A tablet device was removed from the seat.
@@ -178,6 +215,11 @@ impl LibinputPump {
                     TouchEvent::Frame(_) => events.push(InputEvent::TouchFrame),
                     _ => {}
                 },
+                input::Event::Gesture(gesture) => {
+                    if let Some(event) = gesture_event(gesture) {
+                        events.push(event);
+                    }
+                }
                 input::Event::Device(device) => {
                     let added = matches!(device, DeviceEvent::Added(_));
                     let device = device.device();
@@ -278,6 +320,111 @@ impl LibinputPump {
 /// compositor uses `-1` as the single-touch sentinel.
 fn touch_slot_id(slot: Option<u32>) -> i32 {
     slot.and_then(|slot| i32::try_from(slot).ok()).unwrap_or(-1)
+}
+
+/// Translates one libinput gesture event into the compositor vocabulary.
+///
+/// Begin/end events carry no movement; libinput only exposes `dx`/`dy` on the
+/// update event, and pinch rotation only on its update. Fingers and the
+/// timestamp are available on every phase and copied unchanged.
+fn gesture_event(event: GestureEvent) -> Option<InputEvent> {
+    let time_usec = event.time_usec();
+    let fingers = u32::try_from(event.finger_count()).unwrap_or(0);
+    let gesture = |kind, phase, dx, dy, scale, rotation, cancelled| InputEvent::Gesture {
+        kind,
+        phase,
+        fingers,
+        dx,
+        dy,
+        scale,
+        rotation,
+        cancelled,
+        time_usec,
+    };
+    Some(match event {
+        GestureEvent::Swipe(swipe) => match swipe {
+            GestureSwipeEvent::Begin(_) => gesture(
+                GestureKind::Swipe,
+                GesturePhase::Begin,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                false,
+            ),
+            GestureSwipeEvent::Update(update) => gesture(
+                GestureKind::Swipe,
+                GesturePhase::Update,
+                update.dx(),
+                update.dy(),
+                1.0,
+                0.0,
+                false,
+            ),
+            GestureSwipeEvent::End(end) => gesture(
+                GestureKind::Swipe,
+                GesturePhase::End,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                end.cancelled(),
+            ),
+            _ => return None,
+        },
+        GestureEvent::Pinch(pinch) => match pinch {
+            GesturePinchEvent::Begin(_) => gesture(
+                GestureKind::Pinch,
+                GesturePhase::Begin,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                false,
+            ),
+            GesturePinchEvent::Update(update) => gesture(
+                GestureKind::Pinch,
+                GesturePhase::Update,
+                update.dx(),
+                update.dy(),
+                update.scale(),
+                update.angle_delta(),
+                false,
+            ),
+            GesturePinchEvent::End(end) => gesture(
+                GestureKind::Pinch,
+                GesturePhase::End,
+                0.0,
+                0.0,
+                end.scale(),
+                0.0,
+                end.cancelled(),
+            ),
+            _ => return None,
+        },
+        GestureEvent::Hold(hold) => match hold {
+            GestureHoldEvent::Begin(_) => gesture(
+                GestureKind::Hold,
+                GesturePhase::Begin,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                false,
+            ),
+            GestureHoldEvent::End(end) => gesture(
+                GestureKind::Hold,
+                GesturePhase::End,
+                0.0,
+                0.0,
+                1.0,
+                0.0,
+                end.cancelled(),
+            ),
+            _ => return None,
+        },
+        _ => return None,
+    })
 }
 
 fn scroll_event(event: &impl PointerScrollEvent) -> InputEvent {

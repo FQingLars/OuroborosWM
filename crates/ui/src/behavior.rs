@@ -38,6 +38,7 @@ pub enum EventKind {
     Focus,
     Frame,
     Timer,
+    Gesture,
 }
 
 impl EventKind {
@@ -57,6 +58,7 @@ impl EventKind {
             Self::Focus => "focus",
             Self::Frame => "frame",
             Self::Timer => "timer",
+            Self::Gesture => "gesture",
         }
     }
 
@@ -76,6 +78,7 @@ impl EventKind {
             Self::Focus => "on_focus",
             Self::Frame => "on_frame",
             Self::Timer => "on_timer",
+            Self::Gesture => "on_gesture",
         }
     }
 }
@@ -95,6 +98,60 @@ pub type CommandTable = Rc<RefCell<HashMap<String, Vec<String>>>>;
 pub struct KeyMods {
     pub alt: bool,
     pub shift: bool,
+}
+
+/// Gesture family reported to `wm.global`'s `on_gesture`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GestureKind {
+    Swipe,
+    Pinch,
+    Hold,
+}
+
+impl GestureKind {
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Swipe => "swipe",
+            Self::Pinch => "pinch",
+            Self::Hold => "hold",
+        }
+    }
+}
+
+/// Phase of one gesture sequence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GesturePhase {
+    Begin,
+    Update,
+    End,
+}
+
+impl GesturePhase {
+    #[must_use]
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Begin => "begin",
+            Self::Update => "update",
+            Self::End => "end",
+        }
+    }
+}
+
+/// One libinput gesture phase exposed to Lua.
+///
+/// Only `update` carries movement; `scale` and `rotation` are meaningful for
+/// pinch updates. `cancelled` is meaningful on `end` only.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GestureInput {
+    pub kind: GestureKind,
+    pub phase: GesturePhase,
+    pub fingers: u32,
+    pub dx: f64,
+    pub dy: f64,
+    pub scale: f64,
+    pub rotation: f64,
+    pub cancelled: bool,
 }
 
 /// A material declared by `wm.material`.
@@ -530,6 +587,7 @@ impl BehaviorRuntime {
             None,
             None,
             KeyMods::default(),
+            None,
         ) {
             Ok(table) => table,
             Err(error) => {
@@ -708,7 +766,7 @@ impl BehaviorRuntime {
                 }
             };
             let event = match self.event_table(
-                runtime, tree, inspector, names, kind, target, id, x, y, button, key, mods,
+                runtime, tree, inspector, names, kind, target, id, x, y, button, key, mods, None,
             ) {
                 Ok(table) => table,
                 Err(error) => {
@@ -769,6 +827,62 @@ impl BehaviorRuntime {
         key: Option<u32>,
         mods: KeyMods,
     ) -> BehaviorOutcome {
+        let Some(target) = tree.focused().or_else(|| tree.roots().first().copied()) else {
+            return BehaviorOutcome::default();
+        };
+        self.dispatch_global_for(
+            tree, inspector, names, target, kind, x, y, button, key, mods, None,
+        )
+    }
+
+    /// Dispatches one touchpad gesture phase to the global `on_gesture`.
+    ///
+    /// Gestures are window-manager policy, so they never bubble to an object:
+    /// only `wm.global` can declare `on_gesture` (the config loader rejects it
+    /// on types and objects). Claiming `begin` keeps the whole sequence in Lua;
+    /// an unclaimed sequence is forwarded to the focused client by the
+    /// compositor. `target` is the tree target used by window actions.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_gesture(
+        &self,
+        tree: &ObjectTree,
+        inspector: &Inspector,
+        names: &HashMap<ObjectId, String>,
+        target: ObjectId,
+        gesture: &GestureInput,
+        x: f64,
+        y: f64,
+    ) -> BehaviorOutcome {
+        self.dispatch_global_for(
+            tree,
+            inspector,
+            names,
+            target,
+            EventKind::Gesture,
+            x,
+            y,
+            None,
+            None,
+            KeyMods::default(),
+            Some(gesture),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_global_for(
+        &self,
+        tree: &ObjectTree,
+        inspector: &Inspector,
+        names: &HashMap<ObjectId, String>,
+        target: ObjectId,
+        kind: EventKind,
+        x: f64,
+        y: f64,
+        button: Option<u32>,
+        key: Option<u32>,
+        mods: KeyMods,
+        gesture: Option<&GestureInput>,
+    ) -> BehaviorOutcome {
         let mut outcome = BehaviorOutcome::default();
         let Some(runtime) = &self.runtime else {
             return outcome;
@@ -779,12 +893,8 @@ impl BehaviorRuntime {
         let Ok(function) = runtime.lua().registry_value::<Function>(handler_key) else {
             return outcome;
         };
-        let target = tree.focused().or_else(|| tree.roots().first().copied());
-        let Some(target) = target else {
-            return outcome;
-        };
         let event = match self.event_table(
-            runtime, tree, inspector, names, kind, target, target, x, y, button, key, mods,
+            runtime, tree, inspector, names, kind, target, target, x, y, button, key, mods, gesture,
         ) {
             Ok(table) => table,
             Err(error) => {
@@ -984,6 +1094,7 @@ impl BehaviorRuntime {
         button: Option<u32>,
         key: Option<u32>,
         mods: KeyMods,
+        gesture: Option<&GestureInput>,
     ) -> Result<Table, ConfigError> {
         let table = runtime.lua().create_table()?;
         table.set("kind", kind.name())?;
@@ -995,6 +1106,16 @@ impl BehaviorRuntime {
         table.set("shift", mods.shift)?;
         table.set("target", i64::try_from(target.get()).unwrap_or(i64::MAX))?;
         table.set("object", i64::try_from(current.get()).unwrap_or(i64::MAX))?;
+        if let Some(gesture) = gesture {
+            table.set("gesture", gesture.kind.name())?;
+            table.set("phase", gesture.phase.name())?;
+            table.set("fingers", gesture.fingers)?;
+            table.set("dx", gesture.dx)?;
+            table.set("dy", gesture.dy)?;
+            table.set("scale", gesture.scale)?;
+            table.set("rotation", gesture.rotation)?;
+            table.set("cancelled", gesture.cancelled)?;
+        }
 
         let rect = tree
             .object(current)
@@ -1466,7 +1587,15 @@ fn number_or(table: &Table, name: &str, default: f64) -> Result<f64, String> {
 }
 
 /// Reads behavior functions from a `wm.type`/`wm.spawn` table.
-pub(crate) fn parse_behavior(lua: &mlua::Lua, table: &Table) -> mlua::Result<BehaviorOverride> {
+///
+/// `allow_gesture` is true only for `wm.global`: `on_gesture` is window-manager
+/// policy, so a type or object declaration is a load-time error rather than a
+/// silently ignored handler.
+pub(crate) fn parse_behavior(
+    lua: &mlua::Lua,
+    table: &Table,
+    allow_gesture: bool,
+) -> mlua::Result<BehaviorOverride> {
     let mut behavior = BehaviorOverride::default();
     if let Some(function) = table.get::<Option<Function>>("draw")? {
         behavior.draw = Some(lua.create_registry_value(function)?);
@@ -1499,6 +1628,16 @@ pub(crate) fn parse_behavior(lua: &mlua::Lua, table: &Table) -> mlua::Result<Beh
                 .handlers
                 .insert(kind, lua.create_registry_value(function)?);
         }
+    }
+    if let Some(function) = table.get::<Option<Function>>("on_gesture")? {
+        if !allow_gesture {
+            return Err(mlua::Error::runtime(
+                "on_gesture is global-only; declare it with wm.global",
+            ));
+        }
+        behavior
+            .handlers
+            .insert(EventKind::Gesture, lua.create_registry_value(function)?);
     }
     Ok(behavior)
 }
