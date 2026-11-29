@@ -13,6 +13,12 @@
 //! rendered from the protocol request handler itself, so a client cannot make
 //! the event loop render synchronously.
 //!
+//! `copy_with_damage` stays incremental: [`ScreencopyState`] keeps one
+//! [`OutputDamage`] accumulator per output, fed with the compositor's logical
+//! damage regions without draining presentation damage. The accumulator is
+//! cleared only after a frame was copied successfully, and the whole buffer is
+//! still rendered, so clients that preserve buffer contents remain correct.
+//!
 //! This module is the only place that needs `unsafe`: Smithay exposes the shm
 //! pool as a raw mutable pointer and offers no safe mutable slice. The pointer
 //! is wrapped in a slice only for the duration of `with_buffer_contents_mut`,
@@ -20,6 +26,7 @@
 
 #![allow(unsafe_code)]
 
+use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ash::vk;
@@ -43,7 +50,7 @@ use smithay::reexports::wayland_server::{
 };
 use smithay::wayland::shm::{BufferData, with_buffer_contents_mut};
 
-use crate::compositor::State;
+use crate::compositor::{OutputEntry, State};
 
 /// Version we advertise. v1 covers `copy`, v2 adds `copy_with_damage`/`damage`
 /// and v3 adds `buffer_done` plus the dmabuf offer (which we do not send).
@@ -110,6 +117,284 @@ pub(crate) fn output_region(width: i32, height: i32) -> Option<CaptureRegion> {
     clip_region(width, height, 0, 0, width, height)
 }
 
+/// Region of one capture frame that changed since the previous capture.
+///
+/// Coordinates are buffer-local: the origin is the top-left corner of the
+/// requested region, matching the `wlr-screencopy` `damage` event. `full`
+/// means the entire frame buffer must be considered changed and `regions` is
+/// then empty.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct CaptureDamage {
+    pub(crate) full: bool,
+    pub(crate) regions: Vec<CaptureRegion>,
+}
+
+impl CaptureDamage {
+    #[must_use]
+    pub(crate) fn is_empty(&self) -> bool {
+        !self.full && self.regions.is_empty()
+    }
+}
+
+/// Damage accumulated for one output since its last successful capture.
+///
+/// Regions are stored in output-local buffer coordinates, so logical compositor
+/// damage is mapped once through the output origin and scale when it is
+/// recorded. A new tracker starts `full`, which makes the first capture after
+/// connect/hotplug report the whole output region.
+#[derive(Clone, Debug)]
+pub(crate) struct OutputDamage {
+    width: u32,
+    height: u32,
+    scale: f64,
+    origin: (f32, f32),
+    full: bool,
+    regions: Vec<CaptureRegion>,
+}
+
+/// Upper bound on accumulated rectangles. Past it the tracker degrades to
+/// `full` instead of growing without bound when a client never consumes damage.
+const MAX_DAMAGE_REGIONS: usize = 32;
+
+impl OutputDamage {
+    #[must_use]
+    pub(crate) fn new(width: u32, height: u32, scale: f64, origin: (f32, f32)) -> Self {
+        Self {
+            width,
+            height,
+            scale: normalize_scale(scale),
+            origin,
+            full: true,
+            regions: Vec::new(),
+        }
+    }
+
+    fn for_entry(entry: &OutputEntry) -> Self {
+        Self::new(
+            u32::try_from(entry.info.width.max(0)).unwrap_or(0),
+            u32::try_from(entry.info.height.max(0)).unwrap_or(0),
+            entry.info.scale,
+            (entry.rect.x, entry.rect.y),
+        )
+    }
+
+    /// Replaces the tracker when the output moved, resized or changed scale.
+    ///
+    /// Accumulated regions are in the old coordinate space, so the only safe
+    /// result is a full invalidation.
+    pub(crate) fn update_geometry(
+        &mut self,
+        width: i32,
+        height: i32,
+        scale: f64,
+        origin: (f32, f32),
+    ) {
+        let width = u32::try_from(width.max(0)).unwrap_or(0);
+        let height = u32::try_from(height.max(0)).unwrap_or(0);
+        let scale = normalize_scale(scale);
+        if (self.width, self.height) != (width, height)
+            || (self.scale - scale).abs() > f64::EPSILON
+            || self.origin != origin
+        {
+            *self = Self::new(width, height, scale, origin);
+        }
+    }
+
+    pub(crate) fn invalidate(&mut self) {
+        self.full = true;
+        self.regions.clear();
+    }
+
+    /// Marks the accumulator consumed after a successful capture.
+    pub(crate) fn clear(&mut self) {
+        self.full = false;
+        self.regions.clear();
+    }
+
+    /// Adds one logical desktop damage region, clipped to this output.
+    pub(crate) fn add_logical(&mut self, rect: Rect) {
+        if self.full {
+            return;
+        }
+        let Some(local) = self.logical_to_local(rect) else {
+            return;
+        };
+        self.add_local(local);
+    }
+
+    /// Maps a logical desktop rectangle to output-local buffer coordinates.
+    ///
+    /// Edges are rounded outwards so every pixel the logical rectangle touches
+    /// is included, and the result is clipped to the output extents.
+    fn logical_to_local(&self, rect: Rect) -> Option<CaptureRegion> {
+        if !rect.is_finite() || self.width == 0 || self.height == 0 {
+            return None;
+        }
+        let scale = self.scale;
+        let origin_x = f64::from(self.origin.0);
+        let origin_y = f64::from(self.origin.1);
+        let left = ((f64::from(rect.x) - origin_x) * scale).floor();
+        let top = ((f64::from(rect.y) - origin_y) * scale).floor();
+        let right = ((f64::from(rect.right()) - origin_x) * scale).ceil();
+        let bottom = ((f64::from(rect.bottom()) - origin_y) * scale).ceil();
+        if !left.is_finite() || !top.is_finite() || !right.is_finite() || !bottom.is_finite() {
+            return None;
+        }
+        let max_x = f64::from(self.width);
+        let max_y = f64::from(self.height);
+        let left = left.clamp(0.0, max_x);
+        let top = top.clamp(0.0, max_y);
+        let right = right.clamp(0.0, max_x);
+        let bottom = bottom.clamp(0.0, max_y);
+        if right <= left || bottom <= top {
+            return None;
+        }
+        Some(CaptureRegion {
+            x: left as i32,
+            y: top as i32,
+            width: (right - left) as u32,
+            height: (bottom - top) as u32,
+        })
+    }
+
+    fn add_local(&mut self, region: CaptureRegion) {
+        let Some(mut region) = intersect_region(
+            region,
+            CaptureRegion {
+                x: 0,
+                y: 0,
+                width: self.width,
+                height: self.height,
+            },
+        ) else {
+            return;
+        };
+        // Coalesce with every intersecting rectangle; the union may grow and
+        // start touching another one, hence the fixpoint loop.
+        let mut merged = true;
+        while merged {
+            merged = false;
+            let mut index = 0;
+            while index < self.regions.len() {
+                if let Some(union) = union_intersecting(self.regions[index], region) {
+                    region = union;
+                    self.regions.remove(index);
+                    merged = true;
+                } else {
+                    index += 1;
+                }
+            }
+        }
+        self.regions.push(region);
+        if self.regions.len() > MAX_DAMAGE_REGIONS {
+            self.invalidate();
+        }
+    }
+
+    /// Damage to report for a capture of `region`, in its buffer coordinates.
+    ///
+    /// Does not consume the accumulator; call [`OutputDamage::clear`] only
+    /// after the frame was delivered successfully.
+    #[must_use]
+    pub(crate) fn damage_for(&self, region: CaptureRegion) -> CaptureDamage {
+        if self.full {
+            return CaptureDamage {
+                full: true,
+                regions: Vec::new(),
+            };
+        }
+        let viewport = CaptureRegion {
+            x: 0,
+            y: 0,
+            width: region.width,
+            height: region.height,
+        };
+        let mut regions: Vec<CaptureRegion> = Vec::new();
+        for damage in &self.regions {
+            let translated = CaptureRegion {
+                x: damage.x - region.x,
+                y: damage.y - region.y,
+                width: damage.width,
+                height: damage.height,
+            };
+            let Some(clipped) = intersect_region(translated, viewport) else {
+                continue;
+            };
+            merge_into(&mut regions, clipped);
+        }
+        CaptureDamage {
+            full: false,
+            regions,
+        }
+    }
+}
+
+fn normalize_scale(scale: f64) -> f64 {
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
+}
+
+fn intersect_region(a: CaptureRegion, b: CaptureRegion) -> Option<CaptureRegion> {
+    let left = a.x.max(b.x);
+    let top = a.y.max(b.y);
+    let right =
+        a.x.saturating_add(i32::try_from(a.width).unwrap_or(i32::MAX))
+            .min(b.x.saturating_add(i32::try_from(b.width).unwrap_or(i32::MAX)));
+    let bottom =
+        a.y.saturating_add(i32::try_from(a.height).unwrap_or(i32::MAX))
+            .min(b.y.saturating_add(i32::try_from(b.height).unwrap_or(i32::MAX)));
+    if right <= left || bottom <= top {
+        return None;
+    }
+    Some(CaptureRegion {
+        x: left,
+        y: top,
+        width: u32::try_from(right - left).unwrap_or(0),
+        height: u32::try_from(bottom - top).unwrap_or(0),
+    })
+}
+
+/// Bounding union of two rectangles, or `None` when they merely touch or are
+/// disjoint. Intersection (not adjacency) keeps over-reported pixels bounded.
+fn union_intersecting(a: CaptureRegion, b: CaptureRegion) -> Option<CaptureRegion> {
+    intersect_region(a, b)?;
+    let left = a.x.min(b.x);
+    let top = a.y.min(b.y);
+    let right =
+        a.x.saturating_add(i32::try_from(a.width).unwrap_or(i32::MAX))
+            .max(b.x.saturating_add(i32::try_from(b.width).unwrap_or(i32::MAX)));
+    let bottom =
+        a.y.saturating_add(i32::try_from(a.height).unwrap_or(i32::MAX))
+            .max(b.y.saturating_add(i32::try_from(b.height).unwrap_or(i32::MAX)));
+    Some(CaptureRegion {
+        x: left,
+        y: top,
+        width: u32::try_from(right - left).unwrap_or(0),
+        height: u32::try_from(bottom - top).unwrap_or(0),
+    })
+}
+
+fn merge_into(regions: &mut Vec<CaptureRegion>, mut region: CaptureRegion) {
+    let mut merged = true;
+    while merged {
+        merged = false;
+        let mut index = 0;
+        while index < regions.len() {
+            if let Some(union) = union_intersecting(regions[index], region) {
+                region = union;
+                regions.remove(index);
+                merged = true;
+            } else {
+                index += 1;
+            }
+        }
+    }
+    regions.push(region);
+}
+
 /// State machine of one frame object, kept separate from protocol handles so it
 /// can be unit tested.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -149,11 +434,14 @@ pub(crate) struct CaptureRequest {
     pub(crate) buffer: Option<WlBuffer>,
 }
 
-/// Pending frame objects and the single-use bookkeeping.
+/// Pending frame objects, single-use bookkeeping and per-output damage.
 #[derive(Debug, Default)]
 pub(crate) struct ScreencopyState {
     pending: Vec<CaptureRequest>,
     next_id: u64,
+    /// Accumulated damage since the last successful capture, keyed by output
+    /// name so it survives `Protocol::replace_outputs` reordering.
+    damage: HashMap<String, OutputDamage>,
 }
 
 impl ScreencopyState {
@@ -233,6 +521,82 @@ impl ScreencopyState {
     pub(crate) fn fail_all(&mut self) {
         for request in self.pending.drain(..) {
             request.frame.failed();
+        }
+    }
+
+    fn tracker_for(&mut self, entry: &OutputEntry) -> &mut OutputDamage {
+        let tracker = self
+            .damage
+            .entry(entry.info.name.clone())
+            .or_insert_with(|| OutputDamage::for_entry(entry));
+        tracker.update_geometry(
+            entry.info.width,
+            entry.info.height,
+            entry.info.scale,
+            (entry.rect.x, entry.rect.y),
+        );
+        tracker
+    }
+
+    /// Records compositor frame damage in logical desktop coordinates.
+    ///
+    /// This only observes damage the presenter already drained for
+    /// presentation; it never clears or gates normal frames. `full` marks every
+    /// output for a complete region on the next capture.
+    pub(crate) fn note_frame_damage(
+        &mut self,
+        outputs: &[OutputEntry],
+        full: bool,
+        regions: &[Rect],
+    ) {
+        for entry in outputs {
+            let tracker = self.tracker_for(entry);
+            if full {
+                tracker.invalidate();
+            } else {
+                for &region in regions {
+                    tracker.add_logical(region);
+                }
+            }
+        }
+    }
+
+    /// Invalidates every output, e.g. when the frontend rebuilt its renderer.
+    pub(crate) fn invalidate_all(&mut self) {
+        for tracker in self.damage.values_mut() {
+            tracker.invalidate();
+        }
+    }
+
+    /// Rebuilds the trackers after an output set or geometry change.
+    ///
+    /// Removed outputs are dropped, new outputs start `full`, and an output
+    /// that resized/moved/re-scaled restarts with a full region because its
+    /// accumulated rectangles are in the old coordinate space.
+    pub(crate) fn sync_outputs(&mut self, outputs: &[OutputEntry]) {
+        self.damage
+            .retain(|name, _| outputs.iter().any(|entry| entry.info.name == *name));
+        for entry in outputs {
+            self.tracker_for(entry);
+        }
+    }
+
+    /// Damage to report for a capture of `region` on `entry`.
+    ///
+    /// Creates the tracker on first use, so the first capture reports the full
+    /// region. The accumulator is not consumed here.
+    pub(crate) fn damage_for(
+        &mut self,
+        entry: &OutputEntry,
+        region: CaptureRegion,
+    ) -> CaptureDamage {
+        self.tracker_for(entry).damage_for(region)
+    }
+
+    /// Marks one output's damage consumed after a successful capture.
+    pub(crate) fn clear_damage(&mut self, output_name: &str) {
+        if let Some(tracker) = self.damage.get_mut(output_name) {
+            tracker.clear();
         }
     }
 }
@@ -370,10 +734,17 @@ unsafe fn shm_mut<'a>(pointer: *mut u8, length: usize) -> &'a mut [u8] {
 
 /// Copies a rendered frame into the request's buffer and sends
 /// `flags`/`damage`/`ready`, or `failed` on any error.
-pub(crate) fn deliver_frame(request: &CaptureRequest, frame: &RenderedFrame) {
+///
+/// Returns `true` when the buffer was copied and `ready` was sent, which is the
+/// only case where the output's damage accumulator may be cleared.
+pub(crate) fn deliver_frame(
+    request: &CaptureRequest,
+    frame: &RenderedFrame,
+    damage: &CaptureDamage,
+) -> bool {
     let Some(buffer) = request.buffer.as_ref() else {
         request.frame.failed();
-        return;
+        return false;
     };
     let (width, height) = request.region.size();
     let copied = with_buffer_contents_mut(buffer, |pointer, length, data| {
@@ -405,7 +776,7 @@ pub(crate) fn deliver_frame(request: &CaptureRequest, frame: &RenderedFrame) {
         Ok(Ok(())) => {
             request.frame.flags(Flags::empty());
             if request.with_damage {
-                request.frame.damage(0, 0, width, height);
+                send_damage(&request.frame, width, height, damage);
             }
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -416,15 +787,40 @@ pub(crate) fn deliver_frame(request: &CaptureRequest, frame: &RenderedFrame) {
                 u32::try_from(seconds & 0xffff_ffff).unwrap_or(0),
                 now.subsec_nanos(),
             );
+            true
         }
         Ok(Err(error)) => {
             eprintln!("screencopy: cannot copy frame into shm buffer: {error:?}");
             request.frame.failed();
+            false
         }
         Err(error) => {
             eprintln!("screencopy: cannot access client shm buffer: {error:?}");
             request.frame.failed();
+            false
         }
+    }
+}
+
+/// Emits the `damage` events for one delivered frame.
+///
+/// A full frame reports the whole buffer once; an empty accumulator sends no
+/// `damage` event at all, which tells preserving clients that nothing changed.
+fn send_damage(frame: &ZwlrScreencopyFrameV1, width: u32, height: u32, damage: &CaptureDamage) {
+    if damage.is_empty() {
+        return;
+    }
+    if damage.full {
+        frame.damage(0, 0, width, height);
+        return;
+    }
+    for region in &damage.regions {
+        frame.damage(
+            u32::try_from(region.x).unwrap_or(0),
+            u32::try_from(region.y).unwrap_or(0),
+            region.width,
+            region.height,
+        );
     }
 }
 
@@ -530,8 +926,9 @@ impl Dispatch<ZwlrScreencopyManagerV1, ()> for State {
             state: CopyState::Waiting,
             buffer: None,
         });
-        // Wake the output frontend so it builds a scene and drains the queue.
-        state.mark_dirty();
+        // No `mark_dirty` here: requesting a capture does not change the
+        // desktop. Frontends wake on `ScreencopyState::has_ready` instead, so
+        // this request cannot invalidate the incremental damage accumulator.
     }
 }
 
@@ -547,9 +944,7 @@ impl Dispatch<ZwlrScreencopyFrameV1, u64> for State {
     ) {
         match request {
             frame::Request::Copy { buffer } => {
-                if state.screencopy.mark_copy(*data, buffer, false) {
-                    state.mark_dirty();
-                } else {
+                if !state.screencopy.mark_copy(*data, buffer, false) {
                     resource.post_error(
                         frame::Error::AlreadyUsed as u32,
                         "frame was already used for a copy",
@@ -557,9 +952,7 @@ impl Dispatch<ZwlrScreencopyFrameV1, u64> for State {
                 }
             }
             frame::Request::CopyWithDamage { buffer } => {
-                if state.screencopy.mark_copy(*data, buffer, true) {
-                    state.mark_dirty();
-                } else {
+                if !state.screencopy.mark_copy(*data, buffer, true) {
                     resource.post_error(
                         frame::Error::AlreadyUsed as u32,
                         "frame was already used for a copy",
@@ -583,9 +976,9 @@ pub(crate) fn buffer_matches(width: u32, height: u32, data: &BufferData) -> bool
 #[cfg(test)]
 mod tests {
     use super::{
-        CAPTURE_SHM_FORMAT, CaptureRegion, CopyError, CopyState, ScreencopyState, ShmTarget,
-        buffer_matches, capture_bounds, clip_region, copy_frame_into_shm, output_region,
-        render_capture,
+        CAPTURE_SHM_FORMAT, CaptureDamage, CaptureRegion, CopyError, CopyState, OutputDamage,
+        ScreencopyState, ShmTarget, buffer_matches, capture_bounds, clip_region,
+        copy_frame_into_shm, output_region, render_capture,
     };
     use ash::vk;
     use ouroboroswm_core::Rect;
@@ -727,6 +1120,253 @@ mod tests {
             ),
             Rect::new(810.0, 5.0, 100.0, 50.0)
         );
+    }
+
+    fn entry(name: &str, position: (i32, i32), width: i32, height: i32, scale: f64) -> OutputEntry {
+        let output = Output::new(
+            name.to_owned(),
+            PhysicalProperties {
+                size: Size::<i32, Raw>::new(0, 0),
+                subpixel: Subpixel::Unknown,
+                make: "OuroborosWM".to_owned(),
+                model: name.to_owned(),
+                serial_number: "0".to_owned(),
+            },
+        );
+        OutputEntry {
+            info: OutputInfo {
+                name: name.to_owned(),
+                make: "OuroborosWM".to_owned(),
+                model: name.to_owned(),
+                physical_size: (0, 0),
+                position,
+                width,
+                height,
+                scale,
+                refresh: 60_000,
+            },
+            rect: Rect::new(
+                position.0 as f32,
+                position.1 as f32,
+                width as f32 / scale as f32,
+                height as f32 / scale as f32,
+            ),
+            output,
+            global: None,
+        }
+    }
+
+    fn full_region(width: u32, height: u32) -> CaptureRegion {
+        CaptureRegion {
+            x: 0,
+            y: 0,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn output_damage_starts_full_and_then_reports_only_changes() {
+        let viewport = full_region(100, 80);
+        let mut damage = OutputDamage::new(100, 80, 1.0, (0.0, 0.0));
+        assert_eq!(
+            damage.damage_for(viewport),
+            CaptureDamage {
+                full: true,
+                regions: Vec::new(),
+            }
+        );
+
+        // Clearing models a successful capture: an unchanged output then has
+        // empty damage, and a change reports only that change.
+        damage.clear();
+        assert!(damage.damage_for(viewport).is_empty());
+
+        damage.add_logical(Rect::new(10.0, 20.0, 30.0, 40.0));
+        assert_eq!(
+            damage.damage_for(viewport),
+            CaptureDamage {
+                full: false,
+                regions: vec![CaptureRegion {
+                    x: 10,
+                    y: 20,
+                    width: 30,
+                    height: 40,
+                }],
+            }
+        );
+
+        // Reading damage must not consume it: without a success it stays.
+        assert_eq!(damage.damage_for(viewport).regions.len(), 1);
+        damage.clear();
+        assert!(damage.damage_for(viewport).is_empty());
+    }
+
+    #[test]
+    fn output_damage_merges_intersecting_regions_and_keeps_disjoint_ones() {
+        let mut damage = OutputDamage::new(200, 200, 1.0, (0.0, 0.0));
+        damage.clear();
+        damage.add_logical(Rect::new(10.0, 10.0, 20.0, 20.0));
+        damage.add_logical(Rect::new(25.0, 20.0, 20.0, 20.0));
+        damage.add_logical(Rect::new(12.0, 12.0, 4.0, 4.0));
+        damage.add_logical(Rect::new(100.0, 100.0, 10.0, 10.0));
+
+        assert_eq!(
+            damage.damage_for(full_region(200, 200)).regions,
+            vec![
+                CaptureRegion {
+                    x: 10,
+                    y: 10,
+                    width: 35,
+                    height: 30,
+                },
+                CaptureRegion {
+                    x: 100,
+                    y: 100,
+                    width: 10,
+                    height: 10,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn output_damage_maps_scale_and_output_origin() {
+        // Output at logical x = 1920, scale 2: logical (1930, 10) becomes
+        // output-local buffer (20, 20).
+        let mut damage = OutputDamage::new(2560, 1080, 2.0, (1920.0, 0.0));
+        damage.clear();
+        damage.add_logical(Rect::new(1930.0, 10.0, 10.0, 5.0));
+        assert_eq!(
+            damage.damage_for(full_region(2560, 1080)).regions,
+            vec![CaptureRegion {
+                x: 20,
+                y: 20,
+                width: 20,
+                height: 10,
+            }]
+        );
+
+        // Damage entirely left of the output is clipped away.
+        damage.clear();
+        damage.add_logical(Rect::new(100.0, 10.0, 10.0, 10.0));
+        assert!(damage.damage_for(full_region(2560, 1080)).is_empty());
+    }
+
+    #[test]
+    fn output_damage_region_requests_translate_and_clip() {
+        let mut damage = OutputDamage::new(100, 100, 1.0, (0.0, 0.0));
+        damage.clear();
+        damage.add_logical(Rect::new(10.0, 20.0, 20.0, 10.0));
+        assert_eq!(
+            damage.damage_for(CaptureRegion {
+                x: 5,
+                y: 15,
+                width: 10,
+                height: 10,
+            }),
+            CaptureDamage {
+                full: false,
+                regions: vec![CaptureRegion {
+                    x: 5,
+                    y: 5,
+                    width: 5,
+                    height: 5,
+                }],
+            }
+        );
+    }
+
+    #[test]
+    fn output_damage_resize_scale_or_move_invalidates() {
+        let mut damage = OutputDamage::new(100, 100, 1.0, (0.0, 0.0));
+        damage.clear();
+        damage.add_logical(Rect::new(1.0, 1.0, 5.0, 5.0));
+
+        // Unchanged geometry keeps the accumulated damage.
+        damage.update_geometry(100, 100, 1.0, (0.0, 0.0));
+        assert!(!damage.damage_for(full_region(100, 100)).is_empty());
+
+        // Resize, move and scale change all restart with a full region.
+        damage.update_geometry(200, 100, 1.0, (0.0, 0.0));
+        assert!(damage.damage_for(full_region(200, 100)).full);
+
+        damage.clear();
+        damage.update_geometry(200, 100, 1.0, (50.0, 0.0));
+        assert!(damage.damage_for(full_region(200, 100)).full);
+
+        damage.clear();
+        damage.update_geometry(200, 100, 2.0, (50.0, 0.0));
+        assert!(damage.damage_for(full_region(200, 100)).full);
+    }
+
+    #[test]
+    fn screencopy_state_tracks_outputs_independently() {
+        let outputs = vec![
+            entry("eDP-1", (0, 0), 800, 600, 1.0),
+            entry("DP-1", (800, 0), 1024, 768, 1.0),
+        ];
+        let mut state = ScreencopyState::default();
+        // Note before any capture creates the trackers; they start full.
+        state.note_frame_damage(&outputs, false, &[]);
+        assert!(state.damage_for(&outputs[0], full_region(800, 600)).full);
+        assert!(state.damage_for(&outputs[1], full_region(1024, 768)).full);
+
+        state.clear_damage("eDP-1");
+        state.clear_damage("DP-1");
+        assert!(
+            state
+                .damage_for(&outputs[0], full_region(800, 600))
+                .is_empty()
+        );
+        assert!(
+            state
+                .damage_for(&outputs[1], full_region(1024, 768))
+                .is_empty()
+        );
+
+        // A change inside the first output must not leak into the second.
+        state.note_frame_damage(&outputs, false, &[Rect::new(10.0, 10.0, 20.0, 20.0)]);
+        assert_eq!(
+            state.damage_for(&outputs[0], full_region(800, 600)).regions,
+            vec![CaptureRegion {
+                x: 10,
+                y: 10,
+                width: 20,
+                height: 20,
+            }]
+        );
+        assert!(
+            state
+                .damage_for(&outputs[1], full_region(1024, 768))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn sync_outputs_drops_removed_and_invalidates_changed_geometry() {
+        let mut state = ScreencopyState::default();
+        let mut outputs = vec![entry("eDP-1", (0, 0), 100, 100, 1.0)];
+        state.note_frame_damage(&outputs, false, &[]);
+        state.clear_damage("eDP-1");
+        state.note_frame_damage(&outputs, false, &[Rect::new(1.0, 1.0, 5.0, 5.0)]);
+        assert!(
+            !state
+                .damage_for(&outputs[0], full_region(100, 100))
+                .is_empty()
+        );
+
+        outputs = vec![entry("eDP-1", (0, 0), 200, 100, 1.0)];
+        state.sync_outputs(&outputs);
+        assert!(state.damage_for(&outputs[0], full_region(200, 100)).full);
+
+        outputs.push(entry("DP-1", (200, 0), 100, 100, 1.0));
+        state.sync_outputs(&outputs);
+        assert!(state.damage.contains_key("eDP-1"));
+        assert!(state.damage.contains_key("DP-1"));
+
+        state.sync_outputs(&outputs[..1]);
+        assert!(!state.damage.contains_key("DP-1"));
     }
 
     #[test]

@@ -218,6 +218,9 @@ impl Protocol {
         let rects: Vec<Rect> = entries.iter().map(|entry| entry.rect).collect();
         let bounds = global_bounds(&rects);
         self.state.outputs = entries;
+        // Drop trackers of removed outputs and invalidate moved/resized ones;
+        // new outputs start with a full-region capture.
+        self.state.screencopy.sync_outputs(&self.state.outputs);
         let preferred_scale = self.state.preferred_scale();
         for surface in self.state.windows.keys() {
             apply_fractional_scale(surface, preferred_scale);

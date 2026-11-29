@@ -458,8 +458,22 @@ popup grab имеет приоритет. IME реализован: `zwp_text_in
   (`output.rect + region`) тем же `SceneRenderer` в `OffscreenTarget` и копирует
   пиксели в shm внутри `with_buffer_contents_mut`, затем вызывает `release()`.
   `overlay_cursor` учитывается: курсор добавляется только при ненулевом флаге и
-  видимом курсоре. `copy_with_damage` отвечает сразу и присылает damage на весь
-  регион (внешнего damage-события он не ждёт). linux-dmabuf не рекламируется.
+  видимом курсоре. `copy_with_damage` не ждёт внешнего damage-события:
+  `ScreencopyState` держит `OutputDamage` на каждый output (ключ — имя), куда
+  `Presenter::prepare` зеркалит уже снятый compositor-damage, не потребляя его
+  и не меняя frame pacing. Первый захват после connect/hotplug/смены геометрии —
+  full region; дальше damage инкрементальный (output-local buffer-координаты:
+  logical-регионы умножаются на scale и клипаются), пересекающиеся регионы
+  объединяются, пустой accumulator не шлёт damage вовсе. Очистка — только после
+  успешного копирования в shm; все кадры одного output в батче получают один
+  pre-batch snapshot. Запрос `copy` намеренно не вызывает `mark_dirty`:
+  фронтенды просыпаются по `ScreencopyState::has_ready`, иначе запрос сам
+  инвалидировал бы damage. `Protocol::replace_outputs`/`resize_output`/
+  `set_output_scale` вызывают `sync_outputs`: исчезнувшие outputs удаляются,
+  resize/move/scale начинают с full. `--compositor` без цикла презентации не
+  имеет damage-регионов, поэтому перед захватом любой `dirty` инвалидирует все
+  outputs (full), а после захвата флаг сбрасывается. Рендер всегда полного
+  региона; linux-dmabuf не рекламируется.
   `--compositor` лениво создаёт offscreen-контекст при первом `copy` и держит
   последний shm-кадр каждого объекта; без Vulkan кадры получают `failed`, а
   композитор продолжает работу. Неверный буфер/размер — `failed`, повторный

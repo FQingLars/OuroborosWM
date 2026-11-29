@@ -131,12 +131,16 @@ impl Presenter {
     }
 
     /// True when a frame would change anything. Also records cursor damage.
+    ///
+    /// A ready screencopy frame also requests a redraw even though it does not
+    /// change the presented desktop, so captures are serviced on idle output.
     pub(crate) fn needs_frame(&mut self, protocol: &Protocol) -> bool {
         self.note_cursor(protocol.state.cursor);
         self.force
             || protocol.dirty()
             || !self.damage.is_empty()
             || protocol.state.workspace.animations_active()
+            || protocol.state.screencopy.has_ready()
     }
 
     fn note_cursor(&mut self, cursor: (f64, f64)) {
@@ -193,6 +197,13 @@ impl Presenter {
         let started = Instant::now();
 
         let damage = self.damage.take();
+        // Mirror the drained damage into the screencopy accumulators. This is
+        // an observation only: presentation keeps its own copy and gating.
+        protocol.state.screencopy.note_frame_damage(
+            &protocol.state.outputs,
+            self.force || protocol.dirty() || damage.full,
+            &damage.regions,
+        );
         let total = protocol.outputs().len();
         let outputs = if self.force || protocol.dirty() || damage.full {
             (0..total).collect()
@@ -479,18 +490,24 @@ impl Presenter {
                 None
             };
 
+        // Batch semantics: every frame captured now sees the same pre-batch
+        // damage, and an output's accumulator is cleared only when at least one
+        // of its frames was delivered successfully.
+        let mut captured: Vec<String> = Vec::new();
         for request in pending {
             let Some(entry) = protocol.state.outputs.get(request.output) else {
                 request.frame.failed();
                 continue;
             };
+            let output_name = entry.info.name.clone();
             let bounds = capture_bounds(entry, request.region);
+            let scale = entry.info.scale as f32;
+            let damage = protocol.state.screencopy.damage_for(entry, request.region);
             let scene = if request.overlay_cursor {
                 with_cursor.as_ref().unwrap_or(&plain)
             } else {
                 &plain
             };
-            let scale = entry.info.scale as f32;
             let scaled = if (scale - 1.0).abs() > f32::EPSILON {
                 Some(scene.scaled(scale))
             } else {
@@ -504,12 +521,19 @@ impl Presenter {
                 (bounds.x, bounds.y),
                 request.region.size(),
             ) {
-                Ok(frame) => deliver_frame(&request, &frame),
+                Ok(frame) => {
+                    if deliver_frame(&request, &frame, &damage) {
+                        captured.push(output_name);
+                    }
+                }
                 Err(error) => {
                     eprintln!("screencopy: cannot render capture: {error}");
                     request.frame.failed();
                 }
             }
+        }
+        for output_name in captured {
+            protocol.state.screencopy.clear_damage(&output_name);
         }
     }
 }

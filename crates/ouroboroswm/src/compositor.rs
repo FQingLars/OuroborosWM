@@ -145,6 +145,14 @@ pub fn run(
                 protocol.state.screencopy.fail_all();
                 protocol.retain_latest_pending_frames();
             } else {
+                // There is no presentation loop here to drain damage regions.
+                // Any change observed before a queued capture therefore makes
+                // that capture report the full output region; once it is
+                // served, later idle captures report no damage.
+                if protocol.state.screencopy.has_ready() && protocol.dirty() {
+                    protocol.state.screencopy.invalidate_all();
+                    protocol.clear_dirty();
+                }
                 if headless_gpu.is_none() && protocol.state.screencopy.has_ready() {
                     match HeadlessGpu::new() {
                         Ok(gpu) => headless_gpu = Some(gpu),
@@ -297,6 +305,8 @@ impl Protocol {
                 None,
             );
         }
+        // Screencopy damage is output-local, so a resize/move invalidates it.
+        self.state.screencopy.sync_outputs(&self.state.outputs);
         let layers: Vec<(WlSurface, ObjectId)> = self
             .state
             .layers
@@ -338,6 +348,8 @@ impl Protocol {
             Some(Scale::Fractional(scale)),
             None,
         );
+        // The scale changed, so buffered screencopy damage no longer maps.
+        self.state.screencopy.sync_outputs(&self.state.outputs);
         self.mark_dirty();
     }
 

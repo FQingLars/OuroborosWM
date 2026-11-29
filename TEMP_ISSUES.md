@@ -43,8 +43,9 @@
   `config.desktop.scale`); preferred fractional scale поверхности всё ещё
   берётся с первого выхода, без привязки к конкретному output. Per-output
   damage сверх frame gating и scissor/KMS partial update не сделаны.
-- Screencopy только `wl_shm`, без dmabuf; `copy_with_damage` присылает damage
-  на весь регион, а не инкрементально.
+- Screencopy только `wl_shm`, без dmabuf. `copy_with_damage` инкрементальный
+  (первый кадр/после resize — full), но рендер всегда идёт на весь регион;
+  `protocol.dirty()` без региональной атрибуции пока даёт full.
 
 ## Performance
 
@@ -80,8 +81,9 @@
 
 - `user.json` хранит overrides по `ObjectPath`; при переименовании объекта или
   изменении порядка однотипных siblings путь меняется.
-- Hot reload восстанавливает клиентские окна по типу/имени/атрибутам, но
-  `pending`-кадры сбрасываются.
+- Hot reload восстанавливает клиентские окна по типу/имени/атрибутам;
+  `pending`-кадры сбрасываются намеренно — они относятся к прежним `ObjectId`,
+  и применять их к новому дереву нельзя.
 
 ## Testing / Release
 

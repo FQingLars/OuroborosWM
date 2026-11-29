@@ -226,33 +226,34 @@ impl App {
         };
 
         let frame = match presenter.prepare(&mut gpu.renderer, protocol, desktop) {
-            Ok(Some(frame)) => frame,
-            Ok(None) => return,
+            Ok(frame) => frame,
             Err(error) => {
                 eprintln!("cannot build scene: {error}");
                 return;
             }
         };
-
-        window.pre_present_notify();
-        match present_scene(
-            std::slice::from_ref(&gpu.swapchain),
-            &gpu.renderer,
-            protocol,
-            &frame.scene,
-            &frame.outputs,
-        ) {
-            Ok(()) => {}
-            Err(VulkanError::SwapchainOutOfDate) => {
-                let size = window.inner_size();
-                if size.width > 0 && size.height > 0 {
-                    let _ = gpu.swapchain.resize(size.width, size.height);
+        if let Some(frame) = frame {
+            window.pre_present_notify();
+            match present_scene(
+                std::slice::from_ref(&gpu.swapchain),
+                &gpu.renderer,
+                protocol,
+                &frame.scene,
+                &frame.outputs,
+            ) {
+                Ok(()) => {}
+                Err(VulkanError::SwapchainOutOfDate) => {
+                    let size = window.inner_size();
+                    if size.width > 0 && size.height > 0 {
+                        let _ = gpu.swapchain.resize(size.width, size.height);
+                    }
                 }
+                Err(other) => eprintln!("cannot present frame: {other}"),
             }
-            Err(other) => eprintln!("cannot present frame: {other}"),
         }
         // Screencopy renders the same composed scene offscreen; do it after
-        // presentation so a client cannot stall the frame being shown.
+        // presentation so a client cannot stall the frame being shown. An idle
+        // desktop still services queued captures.
         presenter.capture_pending(gpu.context, &mut gpu.renderer, protocol, desktop);
     }
 }
