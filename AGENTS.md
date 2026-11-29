@@ -362,9 +362,11 @@ popup grab имеет приоритет. IME реализован: `zwp_text_in
   При hot reload `State.layers` переживает пересборку, object id
   переставляется из `State.windows`; `layer_destroyed`/`destroyed` чистят
   mapping, grab и keyboard focus.
-- **Output hotplug — пересборка без перезапуска.** `DrmApp::poll_hotplug`
-  раз в секунду сравнивает `select_outputs()` по именам/таймингам. Изменение
-  идёт через `Protocol::replace_outputs`: существующие `wl_output` переиспользуются
+- **Output hotplug — пересборка без перезапуска.** `DrmApp` слушает udev
+  (`MonitorBuilder::match_subsystem("drm")`); `Add|Remove|Change` сразу
+  запускает проверку, а раз в секунду остаётся fallback-опрос
+  `select_outputs()` по именам/таймингам. Изменение идёт через
+  `Protocol::replace_outputs`: существующие `wl_output` переиспользуются
   по имени, исчезнувшие глобалы удаляются, `state.layers` перемапливается по
   имени, desktop bounds и Lua-layout пересчитываются. Новый `Gpu` (surface +
   swapchain на выход) строится, пока старый ещё жив; при любой ошибке новый

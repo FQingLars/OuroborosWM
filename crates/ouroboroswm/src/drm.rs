@@ -24,6 +24,7 @@ use ouroboroswm_renderer::{SceneRenderer, Swapchain, VulkanContext};
 use smithay::backend::session::Event as SessionEvent;
 use smithay::backend::session::libseat::LibSeatSession;
 use smithay::reexports::calloop::EventLoop;
+use udev::{EventType, MonitorSocket};
 
 use crate::compositor::{OutputInfo, Protocol, global_bounds, left_to_right_positions};
 use crate::presenter::{Presenter, present_scene};
@@ -33,6 +34,21 @@ use crate::workspace::DesktopConfig;
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 const RESUME_INTERVAL: Duration = Duration::from_millis(500);
 const HOTPLUG_INTERVAL: Duration = Duration::from_secs(1);
+
+/// udev monitor for connector changes. Polling remains as a fallback when the
+/// kernel/udev socket is unavailable.
+fn create_hotplug_monitor() -> Option<MonitorSocket> {
+    match udev::MonitorBuilder::new()
+        .and_then(|builder| builder.match_subsystem("drm"))
+        .and_then(|builder| builder.listen())
+    {
+        Ok(monitor) => Some(monitor),
+        Err(error) => {
+            eprintln!("cannot watch DRM hotplug events, falling back to polling: {error}");
+            None
+        }
+    }
+}
 
 pub fn run(desktop: &DesktopConfig, config: &ConfigInput) -> Result<(), Box<dyn Error>> {
     let seat = std::env::var("XDG_SEAT").unwrap_or_else(|_| "seat0".to_owned());
@@ -185,6 +201,7 @@ pub fn run(desktop: &DesktopConfig, config: &ConfigInput) -> Result<(), Box<dyn 
         last_present: Instant::now(),
         last_resume: Instant::now(),
         last_hotplug: Instant::now(),
+        udev_monitor: create_hotplug_monitor(),
     };
     app.run()
 }
@@ -334,6 +351,7 @@ struct DrmApp {
     last_present: Instant,
     last_resume: Instant,
     last_hotplug: Instant,
+    udev_monitor: Option<MonitorSocket>,
     /// Declared before `session_loop` so device fds close while the libseat
     /// notifier (which owns the seat) is still alive.
     session: DrmSession,
@@ -391,11 +409,34 @@ impl DrmApp {
         Ok(())
     }
 
-    /// Re-enumerates connectors about once a second and applies changes without
-    /// restarting the compositor. The old GPU stays alive until the new outputs
-    /// have been acquired and presented at least once.
+    /// Drains queued udev events. Any add/remove/change under the `drm`
+    /// subsystem is worth re-enumerating; duplicate events are harmless because
+    /// `poll_hotplug` compares the resulting connector set.
+    fn drain_hotplug_events(&self) -> bool {
+        let Some(monitor) = &self.udev_monitor else {
+            return false;
+        };
+        let mut relevant = false;
+        for event in monitor.iter() {
+            if matches!(
+                event.event_type(),
+                EventType::Add | EventType::Remove | EventType::Change
+            ) {
+                relevant = true;
+            }
+        }
+        relevant
+    }
+
+    /// Re-enumerates connectors when udev reports a DRM change, with a
+    /// one-second poll as a fallback. The old GPU stays alive until the new
+    /// outputs have been acquired and presented at least once.
     fn poll_hotplug(&mut self) {
-        if self.paused || self.last_hotplug.elapsed() < HOTPLUG_INTERVAL {
+        if self.paused {
+            return;
+        }
+        let signaled = self.drain_hotplug_events();
+        if !signaled && self.last_hotplug.elapsed() < HOTPLUG_INTERVAL {
             return;
         }
         self.last_hotplug = Instant::now();

@@ -18,6 +18,7 @@ ouroboroswm-backend-drm.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 signal-hook = "0.3.18"
+udev = "0.9.0"
 smithay.workspace = true
 xcursor = "0.3.11"
 winit = "0.30.12"
