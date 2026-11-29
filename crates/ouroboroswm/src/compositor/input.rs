@@ -1,10 +1,25 @@
 use super::geometry::surface_origin;
 use super::*;
 
+const KEY_REPEAT_DELAY: Duration = Duration::from_millis(200);
+const KEY_REPEAT_INTERVAL: Duration = Duration::from_millis(40);
+
 impl Protocol {
     /// Forwards a physical key (Linux evdev scancode) to the focused client.
     pub(crate) fn key(&mut self, scancode: u32, pressed: bool) {
         self.mark_dirty();
+        if !pressed
+            && self
+                .repeat_key
+                .is_some_and(|repeat| repeat.scancode == scancode)
+        {
+            self.repeat_key = None;
+        }
+        if pressed {
+            // A new press always replaces the previous repeat target; only a
+            // key that reaches the client is re-armed below.
+            self.repeat_key = None;
+        }
         if scancode == 56 || scancode == 100 {
             self.alt_pressed = pressed;
         }
@@ -116,6 +131,39 @@ impl Protocol {
             &mut self.state,
             Keycode::new(scancode + 8),
             state,
+            serial,
+            InputTime::now(),
+            |_, _, _| FilterResult::Forward,
+        );
+        if pressed {
+            self.repeat_key = Some(KeyRepeat {
+                scancode,
+                next_at: Instant::now() + KEY_REPEAT_DELAY,
+                interval: KEY_REPEAT_INTERVAL,
+            });
+        }
+    }
+
+    /// Emits the next auto-repeat for a held key, if one is due.
+    ///
+    /// Repeats bypass Lua/inspector dispatch: only clients that received the
+    /// original press see them, matching `wl_keyboard.repeat_info`.
+    pub(crate) fn tick_key_repeat(&mut self, now: Instant) {
+        let Some(repeat) = self.repeat_key.as_mut() else {
+            return;
+        };
+        if now < repeat.next_at {
+            return;
+        }
+        repeat.next_at = now + repeat.interval;
+        let scancode = repeat.scancode;
+        self.mark_dirty();
+        let serial = self.next_serial();
+        let keyboard = self.state.keyboard.clone();
+        let _: Option<()> = keyboard.input(
+            &mut self.state,
+            Keycode::new(scancode + 8),
+            KeyState::Pressed,
             serial,
             InputTime::now(),
             |_, _, _| FilterResult::Forward,

@@ -282,6 +282,11 @@ impl Presenter {
         renderer: &mut SceneRenderer<'_>,
         protocol: &mut Protocol,
     ) {
+        for surface in protocol.state.pending_removals.drain() {
+            if let Some(texture) = self.textures.remove(&surface) {
+                renderer.textures_mut().remove(texture);
+            }
+        }
         for frame in protocol.state.pending.drain(..) {
             let Some(surface) = frame.surface.clone() else {
                 continue;

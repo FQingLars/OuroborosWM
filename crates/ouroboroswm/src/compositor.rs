@@ -250,6 +250,14 @@ enum GestureRoute {
     Smithay,
 }
 
+/// Auto-repeat state for the last key forwarded to a client.
+#[derive(Clone, Copy, Debug)]
+struct KeyRepeat {
+    scancode: u32,
+    next_at: Instant,
+    interval: Duration,
+}
+
 /// Smithay display, listening socket and WM state shared by the headless and
 /// windowed frontends.
 pub(crate) struct Protocol {
@@ -275,6 +283,8 @@ pub(crate) struct Protocol {
     pointer_capture: Option<ObjectId>,
     /// Keys whose `key_down` was consumed by Lua; their release stays local.
     lua_keys: HashSet<u32>,
+    /// Last forwarded key that should auto-repeat while held.
+    repeat_key: Option<KeyRepeat>,
     /// Alt modifier state, used for compositor-level shortcuts (Alt+F4).
     alt_pressed: bool,
     /// Control modifier state, used for inspector undo/redo.
@@ -595,6 +605,8 @@ pub(crate) struct State {
     /// Toplevel protocol handles for buttons the compositor sends itself.
     toplevels: HashMap<WlSurface, ToplevelSurface>,
     pub(crate) pending: Vec<ShmFrame>,
+    /// Surfaces that committed a null buffer and must drop their texture.
+    pub(crate) pending_removals: HashSet<WlSurface>,
     copy_shm: bool,
     pub(crate) cursor: (f64, f64),
     popup_grab: Option<PopupGrab>,

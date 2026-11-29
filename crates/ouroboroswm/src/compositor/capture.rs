@@ -25,17 +25,28 @@ pub(super) fn render_capture(
 }
 
 pub(super) fn capture_buffer(state: &mut State, surface: &WlSurface, object: ObjectId) {
-    let Some(copied) = take_shm_frame(surface) else {
-        return;
-    };
-    state.pending.push(ShmFrame {
-        object,
-        surface: Some(surface.clone()),
-        width: copied.width,
-        height: copied.height,
-        format: copied.format,
-        pixels: copied.pixels,
-    });
+    match take_shm_update(surface) {
+        Some(ShmUpdate::Frame(copied)) => state.pending.push(ShmFrame {
+            object,
+            surface: Some(surface.clone()),
+            width: copied.width,
+            height: copied.height,
+            format: copied.format,
+            pixels: copied.pixels,
+        }),
+        Some(ShmUpdate::Removed) => {
+            // `wl_surface.attach(null)` means the client has no content. Drop
+            // the texture so the previous frame cannot linger as a ghost.
+            state.pending_removals.insert(surface.clone());
+            state.mark_dirty();
+        }
+        None => {}
+    }
+}
+
+pub(super) enum ShmUpdate {
+    Frame(CopiedShm),
+    Removed,
 }
 
 /// Takes the committed buffer and copies it immediately.
@@ -43,7 +54,7 @@ pub(super) fn capture_buffer(state: &mut State, surface: &WlSurface, object: Obj
 /// The buffer is consumed before `on_commit_buffer_handler`, so Smithay will
 /// not release it for us. Without the explicit release the client runs out of
 /// shm buffers after one or two frames and appears frozen.
-pub(super) fn take_shm_frame(surface: &WlSurface) -> Option<CopiedShm> {
+pub(super) fn take_shm_update(surface: &WlSurface) -> Option<ShmUpdate> {
     let buffer = with_states(surface, |states| {
         states
             .cached_state
@@ -52,21 +63,32 @@ pub(super) fn take_shm_frame(surface: &WlSurface) -> Option<CopiedShm> {
             .buffer
             .take()
     });
-    let Some(BufferAssignment::NewBuffer(buffer)) = buffer else {
-        return None;
-    };
-    let copied = with_buffer_contents(&buffer, copy_shm);
-    buffer.release();
-    match copied {
-        Ok(Ok(copied)) => Some(copied),
-        Ok(Err(error)) => {
-            eprintln!("cannot copy shm buffer: {error}");
-            None
+    match buffer {
+        Some(BufferAssignment::NewBuffer(buffer)) => {
+            let copied = with_buffer_contents(&buffer, copy_shm);
+            buffer.release();
+            match copied {
+                Ok(Ok(copied)) => Some(ShmUpdate::Frame(copied)),
+                Ok(Err(error)) => {
+                    eprintln!("cannot copy shm buffer: {error}");
+                    None
+                }
+                Err(error) => {
+                    eprintln!("cannot access shm buffer: {error}");
+                    None
+                }
+            }
         }
-        Err(error) => {
-            eprintln!("cannot access shm buffer: {error}");
-            None
-        }
+        Some(BufferAssignment::Removed) => Some(ShmUpdate::Removed),
+        None => None,
+    }
+}
+
+/// Convenience wrapper for surfaces (the DnD icon) that only care about pixels.
+pub(super) fn take_shm_frame(surface: &WlSurface) -> Option<CopiedShm> {
+    match take_shm_update(surface)? {
+        ShmUpdate::Frame(copied) => Some(copied),
+        ShmUpdate::Removed => None,
     }
 }
 

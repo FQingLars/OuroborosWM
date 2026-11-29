@@ -320,6 +320,31 @@ fn protocol_is_dirty_until_the_first_frame_and_after_input() {
 }
 
 #[test]
+fn forwarded_press_arms_key_repeat_and_release_disarms_it() {
+    let desktop = DesktopConfig {
+        name: "test".to_owned(),
+        width: 640.0,
+        height: 480.0,
+        panel_height: 32.0,
+        background: "#000000".to_owned(),
+        panel_background: "#111111".to_owned(),
+        panel_foreground: "#ffffff".to_owned(),
+        focus_border: "#89b4fa".to_owned(),
+        focus_width: 2.0,
+        scale: 1.0,
+        output_scales: std::collections::BTreeMap::new(),
+        wallpaper: None,
+    };
+    let mut protocol = Protocol::new(&desktop, false).unwrap();
+    protocol.key(30, true);
+    assert!(protocol.repeat_key.is_some());
+    protocol.tick_key_repeat(std::time::Instant::now() + std::time::Duration::from_secs(1));
+    assert!(protocol.repeat_key.unwrap().next_at > std::time::Instant::now());
+    protocol.key(30, false);
+    assert!(protocol.repeat_key.is_none());
+}
+
+#[test]
 fn pointer_click_on_lua_menu_toggles_the_launcher() {
     let desktop = DesktopConfig {
         name: "test".to_owned(),

@@ -58,7 +58,10 @@ impl Protocol {
         )?;
 
         let snapshots = self.window_snapshots();
-        self.state.windows.clear();
+        // Build the new mapping off to the side: any failure below must leave
+        // the live session's windows untouched.
+        let mut new_windows = HashMap::new();
+        let mut new_x11 = Vec::new();
         for snapshot in snapshots {
             let type_id = match workspace
                 .shell
@@ -94,12 +97,17 @@ impl Protocol {
             }
             match snapshot.surface {
                 SnapshotSurface::Wayland(surface) => {
-                    self.state.windows.insert(surface, id);
+                    new_windows.insert(surface, id);
                 }
                 SnapshotSurface::X11(window) => {
-                    self.state.xwayland.bind_object(window, id);
+                    new_x11.push((window, id));
                 }
             }
+        }
+        // Commit the mapping only after every surface was restored.
+        self.state.windows = new_windows;
+        for (window, id) in &new_x11 {
+            self.state.xwayland.bind_object(*window, *id);
         }
         // Layer surfaces keep their protocol records across a reload; only the
         // scene object IDs are recreated by the restore above.

@@ -204,6 +204,7 @@ impl ApplicationHandler for App {
             eprintln!("Wayland dispatch failed: {error}");
         }
         self.protocol.poll_xwayland();
+        self.protocol.tick_key_repeat(std::time::Instant::now());
         if let Some(window) = &self.window
             && self.presenter.needs_frame(&self.protocol)
         {

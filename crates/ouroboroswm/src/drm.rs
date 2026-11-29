@@ -449,6 +449,7 @@ impl DrmApp {
             for event in self.input.dispatch(width, height)? {
                 self.handle_input(event);
             }
+            self.protocol.tick_key_repeat(Instant::now());
 
             if self.last_present.elapsed() >= FRAME_INTERVAL {
                 self.last_present = Instant::now();
