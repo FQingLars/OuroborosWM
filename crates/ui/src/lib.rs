@@ -14,8 +14,8 @@ mod error;
 mod style;
 
 pub use behavior::{
-    BehaviorNode, BehaviorOutcome, BehaviorOverride, BehaviorRuntime, EventKind, KeyMods,
-    UiDrawCommand, UiMaterial, WindowAction,
+    BehaviorNode, BehaviorOutcome, BehaviorOverride, BehaviorRuntime, CommandTable,
+    DEFAULT_TIMER_INTERVAL_MS, EventKind, KeyMods, UiDrawCommand, UiMaterial, WindowAction,
 };
 pub use config::{AppliedUi, UiConfig, UiNode, UiStyleRule, UiVariable};
 pub use error::UiError;

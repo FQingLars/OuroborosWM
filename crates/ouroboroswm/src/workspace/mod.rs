@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use serde_json::json;
 use smithay::input::keyboard::keysyms;
@@ -157,6 +157,7 @@ pub struct Workspace {
     history: Vec<InspectorChange>,
     redo: Vec<InspectorChange>,
     frames: FrameClock,
+    timers: TimerClock,
 }
 
 /// Per-object animation bookkeeping.
@@ -178,6 +179,29 @@ struct FrameClock {
 /// Longest delta handed to Lua after a pause, sleep or debugger stop. It keeps
 /// a one-shot animation from jumping to its end after the compositor resumes.
 const MAX_FRAME_DT_MS: f64 = 100.0;
+
+/// Per-object `on_timer` bookkeeping.
+///
+/// Timers are armed lazily on the first tick that sees the object, so the first
+/// check after a spawn only asks for one frame. From then on `next_due` gates
+/// both frame requests and dispatch: a one-second timer costs one frame per
+/// second, not one per compositor poll.
+#[derive(Debug, Default)]
+struct TimerClock {
+    entries: BTreeMap<ObjectId, TimerEntry>,
+    /// Objects whose timer returned `stop`/errored (or disappeared); they stay
+    /// quiet until the configuration is rebuilt.
+    stopped: HashSet<ObjectId>,
+    scanned: usize,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct TimerEntry {
+    interval: Duration,
+    next_due: Instant,
+    /// Last dispatch (or arming) time; drives `event.dt_ms`.
+    last_tick: Instant,
+}
 
 /// Result of a Lua pointer dispatch: whether the handler consumed the event and
 /// whether it asked to keep receiving the pointer gesture until release.
@@ -321,6 +345,7 @@ impl Workspace {
             history: Vec::new(),
             redo: Vec::new(),
             frames: FrameClock::default(),
+            timers: TimerClock::default(),
         };
         workspace.apply_persisted_overrides()?;
         workspace.refresh_styles()?;
@@ -505,6 +530,129 @@ impl Workspace {
             }
         }
         ran
+    }
+
+    /// Whether a timer wants a frame right now.
+    ///
+    /// An unscanned tree reports `true` once so newly spawned timer objects are
+    /// armed on the next frame; after that only a due timer does. Idle output
+    /// therefore neither renders animation frames nor dispatches timers.
+    #[must_use]
+    pub fn timers_active(&self, now: Instant) -> bool {
+        self.behavior.has_timer_handlers()
+            && (self.timers.scanned != self.tree.len()
+                || self
+                    .timers
+                    .entries
+                    .values()
+                    .any(|entry| entry.next_due <= now))
+    }
+
+    /// Arms newly seen `on_timer` targets and dispatches every timer that is
+    /// due at `now`.
+    ///
+    /// Returns `true` when at least one handler ran. `event.dt_ms` is the real
+    /// elapsed time since the previous tick of that timer (the arm time for the
+    /// first tick, which is normally the interval). A timer is re-armed from
+    /// `now`, so a delayed tick does not cause a burst of catch-up ticks.
+    /// Handler errors and `{ stop = true }` isolate to that object and stop its
+    /// timer until the configuration is rebuilt.
+    pub fn tick_timers(&mut self, now: Instant) -> bool {
+        if !self.behavior.has_timer_handlers() {
+            self.timers = TimerClock::default();
+            return false;
+        }
+        self.sync_timers(now);
+        if self.timers.entries.is_empty() {
+            return false;
+        }
+
+        let due: Vec<ObjectId> = self
+            .timers
+            .entries
+            .iter()
+            .filter(|(_, entry)| entry.next_due <= now)
+            .map(|(id, _)| *id)
+            .collect();
+        let mut ran = false;
+        for id in due {
+            if !self.tree.contains(id) {
+                self.stop_timer(id);
+                continue;
+            }
+            let Some(entry) = self.timers.entries.get(&id).copied() else {
+                continue;
+            };
+            let dt_ms = now.saturating_duration_since(entry.last_tick).as_secs_f64() * 1000.0;
+            let Some(outcome) = self.behavior.dispatch_timer(
+                &self.tree,
+                self.shell.inspector(),
+                Some(&self.styles),
+                &self.names,
+                id,
+                dt_ms,
+            ) else {
+                self.stop_timer(id);
+                continue;
+            };
+            ran = true;
+            let stop = outcome.stop || !outcome.errors.is_empty();
+            let failed = self.apply_outcome(id, outcome).is_err();
+            if stop || failed {
+                self.stop_timer(id);
+            } else {
+                match now.checked_add(entry.interval) {
+                    Some(next_due) => {
+                        if let Some(entry) = self.timers.entries.get_mut(&id) {
+                            entry.last_tick = now;
+                            entry.next_due = next_due;
+                        }
+                    }
+                    None => self.stop_timer(id),
+                }
+            }
+        }
+        ran
+    }
+
+    /// Arms `on_timer` objects that appeared since the last scan.
+    fn sync_timers(&mut self, now: Instant) {
+        if self.timers.scanned == self.tree.len() {
+            return;
+        }
+        self.timers.scanned = self.tree.len();
+        self.timers.entries.retain(|id, _| self.tree.contains(*id));
+        self.timers.stopped.retain(|id| self.tree.contains(*id));
+        for id in self.tree.preorder() {
+            if self.timers.entries.contains_key(&id) || self.timers.stopped.contains(&id) {
+                continue;
+            }
+            if !self.behavior.is_timer_target(self.shell.inspector(), id) {
+                continue;
+            }
+            let interval = Duration::from_millis(
+                self.behavior
+                    .timer_interval_ms(self.shell.inspector(), id)
+                    .max(1),
+            );
+            let Some(next_due) = now.checked_add(interval) else {
+                self.timers.stopped.insert(id);
+                continue;
+            };
+            self.timers.entries.insert(
+                id,
+                TimerEntry {
+                    interval,
+                    next_due,
+                    last_tick: now,
+                },
+            );
+        }
+    }
+
+    fn stop_timer(&mut self, id: ObjectId) {
+        self.timers.entries.remove(&id);
+        self.timers.stopped.insert(id);
     }
 
     /// Logs the laid-out tree to stderr for pointer-debug sessions.

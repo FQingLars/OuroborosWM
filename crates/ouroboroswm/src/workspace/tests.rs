@@ -1953,3 +1953,159 @@ fn on_frame_errors_isolate_to_the_failing_object() {
     assert_eq!(ticker_phase(&workspace, "bad"), 0.0);
     assert_eq!(ticker_phase(&workspace, "good"), 16.0);
 }
+
+fn timer_source(interval: u64, handler: &str) -> String {
+    format!(
+        r##"
+        function ui()
+            wm.type("ticker", {{
+                attributes = {{
+                    {{ name = "phase", kind = "float", default = 0 }},
+                }},
+                timer_interval = {interval},
+                on_timer = {handler},
+            }})
+            wm.spawn("ticker", nil, {{
+                name = "ticker",
+                rect = {{ x = 0, y = 0, width = 10, height = 10 }},
+            }})
+        end
+        function layout(ctx) return {{}} end
+    "##
+    )
+}
+
+fn assert_phase(workspace: &Workspace, name: &str, expected: f64) {
+    let phase = ticker_phase(workspace, name);
+    assert!(
+        (phase - expected).abs() < 0.5,
+        "{name} phase {phase}, expected {expected}"
+    );
+}
+
+#[test]
+fn timers_gate_frames_by_interval_and_first_tick_reports_the_interval() {
+    use std::time::{Duration, Instant};
+
+    let source = timer_source(
+        1000,
+        r##"function(self, event)
+            return { set = { phase = (self.attributes.phase or 0) + event.dt_ms } }
+        end"##,
+    );
+    let mut workspace = Workspace::with_layout(&desktop(), &source).unwrap();
+    assert!(workspace.behavior.has_timer_handlers());
+    assert!(!workspace.animations_active());
+
+    // The first check only asks for one frame: it arms the timer without
+    // dispatching it, so startup does not run the handler early.
+    let start = Instant::now();
+    assert!(workspace.timers_active(start));
+    assert!(!workspace.tick_timers(start));
+    assert_phase(&workspace, "ticker", 0.0);
+
+    // 500 ms later the timer is not due: no frame and no dispatch.
+    assert!(!workspace.timers_active(start + Duration::from_millis(500)));
+    assert!(!workspace.tick_timers(start + Duration::from_millis(500)));
+    assert_phase(&workspace, "ticker", 0.0);
+
+    // Due: exactly one dispatch. The first tick reports the interval.
+    assert!(workspace.timers_active(start + Duration::from_millis(1000)));
+    assert!(workspace.tick_timers(start + Duration::from_millis(1000)));
+    assert_phase(&workspace, "ticker", 1000.0);
+
+    // The next deadline is another second away.
+    assert!(!workspace.timers_active(start + Duration::from_millis(1500)));
+    assert!(!workspace.tick_timers(start + Duration::from_millis(1999)));
+    assert!(workspace.tick_timers(start + Duration::from_millis(2000)));
+    assert_phase(&workspace, "ticker", 2000.0);
+    assert!(!workspace.animations_active());
+}
+
+#[test]
+fn timer_stop_disarms_the_object_until_reload() {
+    use std::time::{Duration, Instant};
+
+    let source = timer_source(
+        1000,
+        r##"function(self, event)
+            return { stop = true, set = { phase = (self.attributes.phase or 0) + 1 } }
+        end"##,
+    );
+    let mut workspace = Workspace::with_layout(&desktop(), &source).unwrap();
+    let start = Instant::now();
+    assert!(!workspace.tick_timers(start));
+
+    assert!(workspace.tick_timers(start + Duration::from_millis(1000)));
+    assert_phase(&workspace, "ticker", 1.0);
+    assert!(!workspace.timers_active(start + Duration::from_millis(1000)));
+    assert!(!workspace.tick_timers(start + Duration::from_millis(2000)));
+    assert_phase(&workspace, "ticker", 1.0);
+}
+
+#[test]
+fn timer_errors_isolate_to_the_failing_object() {
+    use std::time::{Duration, Instant};
+
+    let source = r##"
+        function ui()
+            wm.type("ticker", {
+                attributes = {
+                    { name = "phase", kind = "float", default = 0 },
+                },
+                timer_interval = 1000,
+            })
+            wm.spawn("ticker", nil, {
+                name = "bad",
+                rect = { x = 0, y = 0, width = 10, height = 10 },
+                on_timer = function(self, event) error("timer boom") end,
+            })
+            wm.spawn("ticker", nil, {
+                name = "good",
+                rect = { x = 0, y = 12, width = 10, height = 10 },
+                on_timer = function(self, event)
+                    return { set = { phase = (self.attributes.phase or 0) + event.dt_ms } }
+                end,
+            })
+        end
+        function layout(ctx) return {} end
+    "##;
+    let mut workspace = Workspace::with_layout(&desktop(), source).unwrap();
+    let start = Instant::now();
+    assert!(!workspace.tick_timers(start));
+
+    assert!(workspace.tick_timers(start + Duration::from_millis(1000)));
+    assert_phase(&workspace, "bad", 0.0);
+    assert_phase(&workspace, "good", 1000.0);
+
+    // Only the good timer is still armed and due at its next deadline.
+    assert!(workspace.timers_active(start + Duration::from_millis(2000)));
+    assert!(workspace.tick_timers(start + Duration::from_millis(2000)));
+    assert_phase(&workspace, "bad", 0.0);
+    assert_phase(&workspace, "good", 2000.0);
+}
+
+#[test]
+fn timers_are_rearmed_when_a_new_object_appears() {
+    use std::time::{Duration, Instant};
+
+    let source = timer_source(1000, "function(self, event) return nil end");
+    let mut workspace = Workspace::with_layout(&desktop(), &source).unwrap();
+    let start = Instant::now();
+    assert!(!workspace.tick_timers(start));
+    assert!(!workspace.timers_active(start + Duration::from_millis(100)));
+
+    // Spawning any object grows the tree; the next check asks for a frame that
+    // scans for new timer targets without turning idle time into animation.
+    workspace
+        .shell
+        .spawn_text(
+            &mut workspace.tree,
+            Some(workspace.root),
+            Rect::new(0.0, 40.0, 10.0, 10.0),
+        )
+        .unwrap();
+    assert!(workspace.timers_active(start + Duration::from_millis(100)));
+    assert!(!workspace.tick_timers(start + Duration::from_millis(100)));
+    assert!(!workspace.timers_active(start + Duration::from_millis(100)));
+}

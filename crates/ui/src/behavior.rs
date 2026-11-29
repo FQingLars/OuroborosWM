@@ -5,8 +5,11 @@
 //! until a handler consumes them; errors are isolated and never abort the
 //! compositor.
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
+use std::process::{Command, Stdio};
+use std::rc::Rc;
 
 use mlua::{Function, RegistryKey, Table, Value};
 use ouroboroswm_config::{ConfigError, ConfigRuntime};
@@ -31,6 +34,7 @@ pub enum EventKind {
     WindowCloseRequest,
     Focus,
     Frame,
+    Timer,
 }
 
 impl EventKind {
@@ -49,6 +53,7 @@ impl EventKind {
             Self::WindowCloseRequest => "window_close_request",
             Self::Focus => "focus",
             Self::Frame => "frame",
+            Self::Timer => "timer",
         }
     }
 
@@ -67,9 +72,20 @@ impl EventKind {
             Self::WindowCloseRequest => "on_window_close_request",
             Self::Focus => "on_focus",
             Self::Frame => "on_frame",
+            Self::Timer => "on_timer",
         }
     }
 }
+
+/// Default `timer_interval` for `on_timer`, in milliseconds.
+pub const DEFAULT_TIMER_INTERVAL_MS: u64 = 1000;
+
+/// Allowlisted commands declared with `wm.command`, keyed by name.
+///
+/// The same map is shared with the `wm.exec` Lua closure and with
+/// [`BehaviorRuntime`], so a handler can run a declared command long after
+/// `ui()` returned. It never contains an arbitrary argv from `wm.exec`.
+pub type CommandTable = Rc<RefCell<HashMap<String, Vec<String>>>>;
 
 /// Keyboard modifiers visible to Lua key handlers.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -126,6 +142,8 @@ pub enum UiDrawCommand {
 pub struct BehaviorOverride {
     pub draw: Option<RegistryKey>,
     pub handlers: BTreeMap<EventKind, RegistryKey>,
+    /// Period of `on_timer` in milliseconds; `None` uses the type default.
+    pub timer_interval_ms: Option<u64>,
 }
 
 impl fmt::Debug for BehaviorOverride {
@@ -133,6 +151,7 @@ impl fmt::Debug for BehaviorOverride {
         f.debug_struct("BehaviorOverride")
             .field("has_draw", &self.draw.is_some())
             .field("handlers", &self.handlers.keys().collect::<Vec<_>>())
+            .field("timer_interval_ms", &self.timer_interval_ms)
             .finish()
     }
 }
@@ -190,6 +209,7 @@ pub struct BehaviorRuntime {
     nodes: HashMap<ObjectId, BehaviorNode>,
     global: BehaviorOverride,
     materials: Vec<UiMaterial>,
+    commands: CommandTable,
 }
 
 impl fmt::Debug for BehaviorRuntime {
@@ -205,6 +225,10 @@ impl fmt::Debug for BehaviorRuntime {
                 "materials",
                 &self.materials.iter().map(|m| &m.name).collect::<Vec<_>>(),
             )
+            .field(
+                "commands",
+                &self.commands.borrow().keys().collect::<Vec<_>>(),
+            )
             .finish()
     }
 }
@@ -219,6 +243,7 @@ impl BehaviorRuntime {
             nodes: HashMap::new(),
             global: BehaviorOverride::default(),
             materials: Vec::new(),
+            commands: CommandTable::default(),
         }
     }
 
@@ -228,6 +253,7 @@ impl BehaviorRuntime {
         nodes: HashMap<ObjectId, BehaviorNode>,
         global: BehaviorOverride,
         materials: Vec<UiMaterial>,
+        commands: CommandTable,
     ) -> Self {
         Self {
             runtime: Some(runtime),
@@ -235,7 +261,20 @@ impl BehaviorRuntime {
             nodes,
             global,
             materials,
+            commands,
         }
+    }
+
+    /// Runs a command declared with `wm.command`.
+    ///
+    /// The argv comes from the declaration, never from the caller; unknown
+    /// names and empty argv are rejected without touching the process table.
+    pub fn exec_command(&self, name: &str) -> Result<u32, String> {
+        let table = self.commands.borrow();
+        let argv = table
+            .get(name)
+            .ok_or_else(|| format!("unknown command `{name}`; declare it with wm.command"))?;
+        spawn_detached(argv)
     }
 
     #[must_use]
@@ -291,22 +330,43 @@ impl BehaviorRuntime {
     /// animations at all.
     #[must_use]
     pub fn has_frame_handlers(&self) -> bool {
+        self.has_handlers(EventKind::Frame)
+    }
+
+    /// Whether any type or object declares an `on_timer` handler.
+    #[must_use]
+    pub fn has_timer_handlers(&self) -> bool {
+        self.has_handlers(EventKind::Timer)
+    }
+
+    fn has_handlers(&self, kind: EventKind) -> bool {
         self.type_defs
             .values()
-            .any(|definition| definition.handlers.contains_key(&EventKind::Frame))
+            .any(|definition| definition.handlers.contains_key(&kind))
             || self
                 .nodes
                 .values()
-                .any(|node| node.overrides.handlers.contains_key(&EventKind::Frame))
+                .any(|node| node.overrides.handlers.contains_key(&kind))
     }
 
     /// Whether `id` resolves an `on_frame` handler from its object override or
     /// its type. The handler itself is resolved lazily on dispatch.
     #[must_use]
     pub fn is_frame_target(&self, inspector: &Inspector, id: ObjectId) -> bool {
+        self.is_handler_target(inspector, id, EventKind::Frame)
+    }
+
+    /// Whether `id` resolves an `on_timer` handler from its object override or
+    /// its type.
+    #[must_use]
+    pub fn is_timer_target(&self, inspector: &Inspector, id: ObjectId) -> bool {
+        self.is_handler_target(inspector, id, EventKind::Timer)
+    }
+
+    fn is_handler_target(&self, inspector: &Inspector, id: ObjectId, kind: EventKind) -> bool {
         let mut type_name = None;
         if let Some(node) = self.nodes.get(&id) {
-            if node.overrides.handlers.contains_key(&EventKind::Frame) {
+            if node.overrides.handlers.contains_key(&kind) {
                 return true;
             }
             type_name = Some(node.type_name.as_str());
@@ -320,8 +380,29 @@ impl BehaviorRuntime {
         type_name.is_some_and(|name| {
             self.type_defs
                 .get(name)
-                .is_some_and(|definition| definition.handlers.contains_key(&EventKind::Frame))
+                .is_some_and(|definition| definition.handlers.contains_key(&kind))
         })
+    }
+
+    /// Resolved `on_timer` interval for `id`: object override, then type
+    /// declaration, then [`DEFAULT_TIMER_INTERVAL_MS`].
+    #[must_use]
+    pub fn timer_interval_ms(&self, inspector: &Inspector, id: ObjectId) -> u64 {
+        let mut interval = None;
+        let mut type_name = None;
+        if let Some(node) = self.nodes.get(&id) {
+            interval = node.overrides.timer_interval_ms;
+            type_name = Some(node.type_name.as_str());
+        }
+        let type_name = type_name.or_else(|| {
+            inspector
+                .bound_type(id)
+                .ok()
+                .and_then(|type_id| inspector.registry().name(type_id).ok())
+        });
+        interval
+            .or_else(|| type_name.and_then(|name| self.type_defs.get(name)?.timer_interval_ms))
+            .unwrap_or(DEFAULT_TIMER_INTERVAL_MS)
     }
 
     /// Dispatches one `dt_ms` animation tick to the object's `on_frame`
@@ -342,8 +423,61 @@ impl BehaviorRuntime {
         target: ObjectId,
         dt_ms: f64,
     ) -> Option<BehaviorOutcome> {
+        self.dispatch_periodic(
+            tree,
+            inspector,
+            styles,
+            names,
+            EventKind::Frame,
+            target,
+            dt_ms,
+            true,
+        )
+    }
+
+    /// Dispatches one `dt_ms` timer tick to the object's `on_timer` handler.
+    ///
+    /// Unlike `on_frame`, `nil`/`false` is an ordinary no-op: a timer only
+    /// stops on `{ stop = true }` or on an error. `dt_ms` is the real time
+    /// since the previous tick of this timer (the first tick reports the time
+    /// elapsed since the timer was armed, which is normally its interval).
+    /// Timer handlers do not bubble.
+    #[must_use]
+    pub fn dispatch_timer(
+        &self,
+        tree: &ObjectTree,
+        inspector: &Inspector,
+        styles: Option<&StyleRuntime>,
+        names: &HashMap<ObjectId, String>,
+        target: ObjectId,
+        dt_ms: f64,
+    ) -> Option<BehaviorOutcome> {
+        self.dispatch_periodic(
+            tree,
+            inspector,
+            styles,
+            names,
+            EventKind::Timer,
+            target,
+            dt_ms,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_periodic(
+        &self,
+        tree: &ObjectTree,
+        inspector: &Inspector,
+        styles: Option<&StyleRuntime>,
+        names: &HashMap<ObjectId, String>,
+        kind: EventKind,
+        target: ObjectId,
+        dt_ms: f64,
+        nil_stops: bool,
+    ) -> Option<BehaviorOutcome> {
         let runtime = self.runtime.as_ref()?;
-        let function = self.handler_for(inspector, target, EventKind::Frame)?;
+        let function = self.handler_for(inspector, target, kind)?;
         let mut outcome = BehaviorOutcome::default();
         let self_table = match self.self_table(runtime, tree, inspector, styles, names, target) {
             Ok(table) => table,
@@ -357,7 +491,7 @@ impl BehaviorRuntime {
             tree,
             inspector,
             names,
-            EventKind::Frame,
+            kind,
             target,
             target,
             0.0,
@@ -385,9 +519,10 @@ impl BehaviorRuntime {
                 return Some(outcome);
             }
         };
-        // `nil`/`false` is the cheap cancellation signal: no further frames are
-        // requested for this object until the config is rebuilt.
-        let stop = matches!(value, Value::Nil | Value::Boolean(false));
+        // For `on_frame`, `nil`/`false` is the cheap cancellation signal: no
+        // further frames are requested for this object until the config is
+        // rebuilt. Timers keep running because they are periodic by nature.
+        let stop = nil_stops && matches!(value, Value::Nil | Value::Boolean(false));
         match parse_handler_result(target, value) {
             Ok(result) => {
                 outcome.consumed |= result.consumed;
@@ -677,6 +812,16 @@ impl BehaviorRuntime {
                 Ok(table)
             })
             .ok()?;
+        // Draw-visible windows only: a hidden/minimized window must not leak
+        // into custom chrome that lists clients. `event.windows` keeps every
+        // window and exposes `visible`, because policy handlers need that.
+        let windows = match windows_table(runtime, tree, inspector, names, true) {
+            Ok(windows) => windows,
+            Err(error) => return Some(Err(error.to_string())),
+        };
+        if let Err(error) = ctx.set("windows", windows) {
+            return Some(Err(error.to_string()));
+        }
 
         match runtime.invoke(&function, (self_table, ctx)) {
             Ok(Value::Nil) => None,
@@ -837,51 +982,107 @@ impl BehaviorRuntime {
         screen_table.set("height", screen.1)?;
         table.set("screen", screen_table)?;
 
-        let windows = runtime.lua().create_table()?;
-        for id in tree.preorder() {
-            let Ok(node) = tree.object(id) else {
-                continue;
-            };
-            let type_name = inspector
-                .bound_type(id)
-                .ok()
-                .and_then(|type_id| inspector.registry().name(type_id).ok());
-            if type_name != Some("window") {
-                continue;
-            }
-            let entry = runtime.lua().create_table()?;
-            entry.set("id", i64::try_from(id.get()).unwrap_or(i64::MAX))?;
-            entry.set("type", "window")?;
-            entry.set("name", names.get(&id).cloned())?;
-            entry.set("z", node.z())?;
-            entry.set("visible", node.visible())?;
-            entry.set("focused", tree.focused() == Some(id))?;
-            let rect = node.rect();
-            let rect_table = runtime.lua().create_table()?;
-            rect_table.set("x", rect.x)?;
-            rect_table.set("y", rect.y)?;
-            rect_table.set("width", rect.width)?;
-            rect_table.set("height", rect.height)?;
-            entry.set("rect", rect_table)?;
-            let attributes = runtime.lua().create_table()?;
-            if let Ok(type_id) = inspector.bound_type(id)
-                && let Ok(schema) = inspector.registry().schema(type_id)
-            {
-                for definition in schema {
-                    if let Ok(value) = inspector.get_computed(id, &definition.name) {
-                        attributes.set(
-                            definition.name.as_str(),
-                            json_to_lua(runtime.lua(), &value)?,
-                        )?;
-                    }
-                }
-            }
-            entry.set("attributes", attributes)?;
-            windows.push(entry)?;
-        }
-        table.set("windows", windows)?;
+        table.set(
+            "windows",
+            windows_table(runtime, tree, inspector, names, false)?,
+        )?;
         Ok(table)
     }
+}
+
+/// Lua snapshot of client windows.
+///
+/// `event.windows` sees every window together with `visible`; `draw` sees only
+/// windows that are currently visible, so custom chrome never lists a hidden
+/// or minimized client.
+fn windows_table(
+    runtime: &ConfigRuntime,
+    tree: &ObjectTree,
+    inspector: &Inspector,
+    names: &HashMap<ObjectId, String>,
+    visible_only: bool,
+) -> Result<Table, ConfigError> {
+    let windows = runtime.lua().create_table()?;
+    for id in tree.preorder() {
+        let Ok(node) = tree.object(id) else {
+            continue;
+        };
+        let type_name = inspector
+            .bound_type(id)
+            .ok()
+            .and_then(|type_id| inspector.registry().name(type_id).ok());
+        if type_name != Some("window") {
+            continue;
+        }
+        if visible_only && !node.visible() {
+            continue;
+        }
+        let entry = runtime.lua().create_table()?;
+        entry.set("id", i64::try_from(id.get()).unwrap_or(i64::MAX))?;
+        entry.set("type", "window")?;
+        entry.set("name", names.get(&id).cloned())?;
+        entry.set("z", node.z())?;
+        entry.set("visible", node.visible())?;
+        entry.set("focused", tree.focused() == Some(id))?;
+        if let Ok(value) = inspector.get_computed(id, "title") {
+            entry.set("title", json_to_lua(runtime.lua(), &value)?)?;
+        }
+        if let Ok(value) = inspector.get_computed(id, "app_id") {
+            entry.set("app_id", json_to_lua(runtime.lua(), &value)?)?;
+        }
+        let rect = node.rect();
+        let rect_table = runtime.lua().create_table()?;
+        rect_table.set("x", rect.x)?;
+        rect_table.set("y", rect.y)?;
+        rect_table.set("width", rect.width)?;
+        rect_table.set("height", rect.height)?;
+        entry.set("rect", rect_table)?;
+        let attributes = runtime.lua().create_table()?;
+        if let Ok(type_id) = inspector.bound_type(id)
+            && let Ok(schema) = inspector.registry().schema(type_id)
+        {
+            for definition in schema {
+                if let Ok(value) = inspector.get_computed(id, &definition.name) {
+                    attributes.set(
+                        definition.name.as_str(),
+                        json_to_lua(runtime.lua(), &value)?,
+                    )?;
+                }
+            }
+        }
+        entry.set("attributes", attributes)?;
+        windows.push(entry)?;
+    }
+    Ok(windows)
+}
+
+/// Spawns an allowlisted argv without a shell and without blocking the
+/// compositor.
+///
+/// A short-lived reaper thread calls `wait`, so finished commands do not stay
+/// as zombies while long-running applications keep the compositor loop free.
+pub(crate) fn spawn_detached(argv: &[String]) -> Result<u32, String> {
+    let Some((program, args)) = argv.split_first() else {
+        return Err("command argv must not be empty".to_owned());
+    };
+    if program.trim().is_empty() {
+        return Err("command program must not be empty".to_owned());
+    }
+    let mut command = Command::new(program);
+    command.args(args);
+    command.stdin(Stdio::null());
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("cannot run `{program}`: {error}"))?;
+    let pid = child.id();
+    let name = program.clone();
+    let _ = std::thread::Builder::new()
+        .name("ouroboroswm-exec".to_owned())
+        .spawn(move || {
+            let _ = child.wait();
+        })
+        .map_err(|error| format!("cannot reap `{name}`: {error}"));
+    Ok(pid)
 }
 
 pub type Mutations = Vec<(ObjectId, String, JsonValue)>;
@@ -1149,6 +1350,14 @@ pub(crate) fn parse_behavior(lua: &mlua::Lua, table: &Table) -> mlua::Result<Beh
     if let Some(function) = table.get::<Option<Function>>("draw")? {
         behavior.draw = Some(lua.create_registry_value(function)?);
     }
+    if let Some(interval) = table.get::<Option<i64>>("timer_interval")? {
+        let interval = u64::try_from(interval)
+            .ok()
+            .filter(|interval| *interval > 0);
+        behavior.timer_interval_ms = Some(interval.ok_or_else(|| {
+            mlua::Error::runtime("timer_interval must be a positive integer (milliseconds)")
+        })?);
+    }
     for kind in [
         EventKind::Click,
         EventKind::PointerDown,
@@ -1162,6 +1371,7 @@ pub(crate) fn parse_behavior(lua: &mlua::Lua, table: &Table) -> mlua::Result<Beh
         EventKind::WindowCloseRequest,
         EventKind::Focus,
         EventKind::Frame,
+        EventKind::Timer,
     ] {
         if let Some(function) = table.get::<Option<Function>>(kind.declaration_key())? {
             behavior
@@ -1172,10 +1382,10 @@ pub(crate) fn parse_behavior(lua: &mlua::Lua, table: &Table) -> mlua::Result<Beh
     Ok(behavior)
 }
 
-/// Whether a behavior declares at least one function.
+/// Whether a behavior declares at least one function or a timer interval.
 #[must_use]
 pub fn has_functions(behavior: &BehaviorOverride) -> bool {
-    behavior.draw.is_some() || !behavior.handlers.is_empty()
+    behavior.draw.is_some() || !behavior.handlers.is_empty() || behavior.timer_interval_ms.is_some()
 }
 
 /// Converts JSON attribute data back into a Lua table for `self.attributes`.

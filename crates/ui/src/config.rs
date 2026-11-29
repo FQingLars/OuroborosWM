@@ -14,8 +14,8 @@ use ouroboroswm_style::{Layer, Selector};
 use serde_json::Value as JsonValue;
 
 use crate::behavior::{
-    BehaviorMap, BehaviorNode, BehaviorOverride, EventKind, UiMaterial, UiMaterialSpec,
-    has_functions, parse_behavior,
+    BehaviorMap, BehaviorNode, BehaviorOverride, CommandTable, EventKind, UiMaterial,
+    UiMaterialSpec, has_functions, parse_behavior, spawn_detached,
 };
 use crate::{BehaviorRuntime, StyleMeta, StyleRuntime, UiError};
 
@@ -63,6 +63,7 @@ pub struct UiConfig {
     node_behaviors: HashMap<u64, BehaviorOverride>,
     global: BehaviorOverride,
     materials: Vec<UiMaterial>,
+    commands: CommandTable,
 }
 
 /// One declaration emitted by the Lua configuration.
@@ -86,6 +87,10 @@ enum UiEvent {
     Behavior {
         type_name: String,
         behavior: BehaviorOverride,
+    },
+    Command {
+        name: String,
+        argv: Vec<String>,
     },
     Global(BehaviorOverride),
 }
@@ -117,6 +122,7 @@ struct UiBuilder {
     global: BehaviorOverride,
     materials: Vec<UiMaterialSpec>,
     material_names: HashSet<String>,
+    commands: CommandTable,
 }
 
 impl UiBuilder {
@@ -191,6 +197,18 @@ impl UiBuilder {
                 }
                 self.behaviors.insert(type_name, behavior);
             }
+            UiEvent::Command { name, argv } => {
+                if argv.is_empty() {
+                    return Err(lua_error("command argv must not be empty"));
+                }
+                if argv.iter().any(|arg| arg.trim().is_empty()) {
+                    return Err(lua_error("command argv entries must not be empty"));
+                }
+                if self.commands.borrow().contains_key(&name) {
+                    return Err(lua_error(format!("command `{name}` is declared twice")));
+                }
+                self.commands.borrow_mut().insert(name, argv);
+            }
             UiEvent::Global(behavior) => {
                 if !has_functions(&behavior) {
                     return Err(lua_error(
@@ -200,6 +218,16 @@ impl UiBuilder {
                 if behavior.handlers.contains_key(&EventKind::Frame) {
                     return Err(lua_error(
                         "global behavior cannot declare on_frame; use wm.type/wm.spawn",
+                    ));
+                }
+                if behavior.handlers.contains_key(&EventKind::Timer) {
+                    return Err(lua_error(
+                        "global behavior cannot declare on_timer; use wm.type/wm.spawn",
+                    ));
+                }
+                if behavior.timer_interval_ms.is_some() {
+                    return Err(lua_error(
+                        "global behavior cannot declare timer_interval; use wm.type/wm.spawn",
                     ));
                 }
                 merge_behavior(&mut self.global, behavior);
@@ -227,7 +255,8 @@ impl UiConfig {
             None => ConfigRuntime::new()?,
         };
         let state = Rc::new(RefCell::new(UiBuilder::default()));
-        install(&runtime, Rc::clone(&state))?;
+        let commands = state.borrow().commands.clone();
+        install(&runtime, Rc::clone(&state), commands.clone())?;
         runtime.exec(source)?;
 
         let ui: Value = runtime.lua().globals().get("ui")?;
@@ -262,6 +291,7 @@ impl UiConfig {
             node_behaviors: builder.node_behaviors,
             global: builder.global,
             materials,
+            commands,
         })
     }
 
@@ -286,6 +316,7 @@ impl UiConfig {
             && self.global.handlers.is_empty()
             && self.global.draw.is_none()
             && self.materials.is_empty()
+            && self.commands.borrow().is_empty()
     }
 
     /// Registers custom types, creates objects and computes their styles.
@@ -309,6 +340,7 @@ impl UiConfig {
             mut node_behaviors,
             global,
             materials,
+            commands,
         } = self;
 
         for ty in types {
@@ -399,12 +431,17 @@ impl UiConfig {
                 behavior_nodes,
                 global,
                 materials,
+                commands,
             ),
         })
     }
 }
 
-fn install(runtime: &ConfigRuntime, state: Rc<RefCell<UiBuilder>>) -> Result<(), UiError> {
+fn install(
+    runtime: &ConfigRuntime,
+    state: Rc<RefCell<UiBuilder>>,
+    commands: CommandTable,
+) -> Result<(), UiError> {
     let lua = runtime.lua();
     let wm: Table = lua.globals().get("wm")?;
 
@@ -510,7 +547,57 @@ fn install(runtime: &ConfigRuntime, state: Rc<RefCell<UiBuilder>>) -> Result<(),
         })?,
     )?;
 
+    // `wm.command` is the only way to introduce an executable. `wm.exec` can
+    // only run a name that was declared here; there is no shell, no string
+    // interpolation and no arbitrary argv from a handler.
+    let command_state = Rc::clone(&state);
+    wm.set(
+        "command",
+        lua.create_function(move |_, (name, argv): (String, Table)| {
+            let mut builder = command_state.borrow_mut();
+            if name.trim().is_empty() {
+                return Err(lua_error("command name must not be empty"));
+            }
+            let (name, argv) = parse_command(name, &argv)?;
+            builder.apply(UiEvent::Command { name, argv })
+        })?,
+    )?;
+
+    wm.set(
+        "exec",
+        lua.create_function(move |_, name: String| {
+            let table = commands.borrow();
+            let argv = table.get(&name).ok_or_else(|| {
+                lua_error(format!(
+                    "unknown command `{name}`; declare it with wm.command"
+                ))
+            })?;
+            spawn_detached(argv).map_err(lua_error)
+        })?,
+    )?;
+
     Ok(())
+}
+
+fn parse_command(name: String, argv: &Table) -> mlua::Result<(String, Vec<String>)> {
+    let mut values = Vec::new();
+    for item in argv.sequence_values::<Value>() {
+        let value = item?;
+        let Value::String(text) = value else {
+            return Err(lua_error("command argv entries must be strings"));
+        };
+        let text = text.to_str()?.as_ref().to_owned();
+        if text.trim().is_empty() {
+            return Err(lua_error("command argv entries must not be empty"));
+        }
+        values.push(text);
+    }
+    if values.is_empty() {
+        return Err(lua_error(
+            "command argv must contain at least the program to run",
+        ));
+    }
+    Ok((name, values))
 }
 
 fn define_type(
@@ -717,6 +804,9 @@ fn strings(table: &Table, name: &str) -> mlua::Result<Vec<String>> {
 fn merge_behavior(base: &mut BehaviorOverride, overlay: BehaviorOverride) {
     if overlay.draw.is_some() {
         base.draw = overlay.draw;
+    }
+    if overlay.timer_interval_ms.is_some() {
+        base.timer_interval_ms = overlay.timer_interval_ms;
     }
     for (kind, key) in overlay.handlers {
         base.handlers.insert(kind, key);

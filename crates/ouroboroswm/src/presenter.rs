@@ -135,11 +135,13 @@ impl Presenter {
     /// A ready screencopy frame also requests a redraw even though it does not
     /// change the presented desktop, so captures are serviced on idle output.
     pub(crate) fn needs_frame(&mut self, protocol: &Protocol) -> bool {
+        let now = Instant::now();
         self.note_cursor(protocol.state.cursor);
         self.force
             || protocol.dirty()
             || !self.damage.is_empty()
             || protocol.state.workspace.animations_active()
+            || protocol.state.workspace.timers_active(now)
             || protocol.state.screencopy.has_ready()
     }
 
@@ -180,10 +182,14 @@ impl Presenter {
         protocol: &mut Protocol,
         desktop: &DesktopConfig,
     ) -> Result<Option<PreparedFrame>, Box<dyn Error>> {
-        // Run Lua animations before the dirty check so their style/rect edits
-        // are part of this frame. `tick_frame` is a no-op when nothing is
-        // animating, preserving idle-frame skipping.
-        if protocol.state.workspace.tick_frame(Instant::now()) {
+        // Run Lua animations and due timers before the dirty check so their
+        // style/rect edits are part of this frame. Both ticks are no-ops when
+        // nothing is animating, preserving idle-frame skipping.
+        let now = Instant::now();
+        if protocol.state.workspace.tick_frame(now) {
+            protocol.state.mark_dirty();
+        }
+        if protocol.state.workspace.tick_timers(now) {
             protocol.state.mark_dirty();
         }
         self.note_cursor(protocol.state.cursor);
@@ -191,6 +197,7 @@ impl Presenter {
             && !protocol.dirty()
             && self.damage.is_empty()
             && !protocol.state.workspace.animations_active()
+            && !protocol.state.workspace.timers_active(now)
         {
             return Ok(None);
         }
