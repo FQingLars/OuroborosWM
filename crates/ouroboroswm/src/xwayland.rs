@@ -20,7 +20,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use smithay::input::Seat;
-use smithay::input::dnd::{DndFocus, DndGrabHandler, Source};
+use smithay::input::dnd::{DndFocus, DndGrabHandler, OfferData, Source};
 use smithay::input::keyboard::{KeyboardTarget, KeysymHandle, ModifiersState};
 use smithay::input::pointer::{
     AxisFrame, ButtonEvent, GestureHoldBeginEvent, GestureHoldEndEvent, GesturePinchBeginEvent,
@@ -37,6 +37,7 @@ use smithay::reexports::wayland_server::backend::{DisconnectReason, ObjectId as 
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{IsAlive, Logical, Point, Rectangle, Serial, Size};
 use smithay::wayland::seat::WaylandFocus;
+use smithay::wayland::selection::data_device::WlOfferData;
 use smithay::wayland::xwayland_shell::{XWaylandShellHandler, XWaylandShellState};
 use smithay::xwayland::xwm::{Reorder, WmWindowProperty, X11Window, XwmId, XwmOfferData};
 use smithay::xwayland::{X11Surface, X11Wm, XWayland, XWaylandEvent, XwmHandler};
@@ -308,9 +309,41 @@ impl TouchTarget<State> for FocusTarget {
 /// Drag-and-drop is only implemented for X11 targets. Wayland toplevels in this
 /// compositor do not register a `wl_data_device_manager` global, so the
 /// `DndFocus` bound required by `X11Wm::start_wm` returns no offer for them.
+/// Offer data for either a Wayland `wl_data_offer` or an Xdnd transfer.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum SceneOfferData<S: Source> {
+    Wayland(WlOfferData<S>),
+    X11(XwmOfferData<S>),
+}
+
+impl<S: Source> OfferData for SceneOfferData<S> {
+    fn disable(&self) {
+        match self {
+            Self::Wayland(offer) => offer.disable(),
+            Self::X11(offer) => offer.disable(),
+        }
+    }
+
+    fn drop(&self) {
+        match self {
+            Self::Wayland(offer) => offer.drop(),
+            Self::X11(offer) => offer.drop(),
+        }
+    }
+
+    fn validated(&self) -> bool {
+        match self {
+            Self::Wayland(offer) => offer.validated(),
+            Self::X11(offer) => offer.validated(),
+        }
+    }
+}
+
+/// Drag-and-drop targets: Wayland surfaces use `wl_data_offer`, X11 windows
+/// use Xdnd. Both are ordinary scene objects and share the same grab path.
 impl DndFocus<State> for FocusTarget {
     type OfferData<S>
-        = XwmOfferData<S>
+        = SceneOfferData<S>
     where
         S: Source;
 
@@ -324,10 +357,14 @@ impl DndFocus<State> for FocusTarget {
         serial: &Serial,
     ) -> Option<Self::OfferData<S>> {
         match self {
+            Self::Wayland(surface) => {
+                DndFocus::enter(surface, data, dh, source, seat, location, serial)
+                    .map(SceneOfferData::Wayland)
+            }
             Self::X11(surface) => {
                 DndFocus::enter(surface, data, dh, source, seat, location, serial)
+                    .map(SceneOfferData::X11)
             }
-            Self::Wayland(_) => None,
         }
     }
 
@@ -339,8 +376,14 @@ impl DndFocus<State> for FocusTarget {
         location: Point<f64, Logical>,
         time: smithay::backend::input::InputTime,
     ) {
-        if let (Self::X11(surface), Some(offer)) = (self, offer) {
-            DndFocus::motion(surface, data, Some(offer), seat, location, time);
+        match (self, offer) {
+            (Self::Wayland(surface), Some(SceneOfferData::Wayland(offer))) => {
+                DndFocus::motion(surface, data, Some(offer), seat, location, time);
+            }
+            (Self::X11(surface), Some(SceneOfferData::X11(offer))) => {
+                DndFocus::motion(surface, data, Some(offer), seat, location, time);
+            }
+            _ => {}
         }
     }
 
@@ -350,8 +393,14 @@ impl DndFocus<State> for FocusTarget {
         offer: Option<&mut Self::OfferData<S>>,
         seat: &Seat<State>,
     ) {
-        if let (Self::X11(surface), Some(offer)) = (self, offer) {
-            DndFocus::leave(surface, data, Some(offer), seat);
+        match (self, offer) {
+            (Self::Wayland(surface), Some(SceneOfferData::Wayland(offer))) => {
+                DndFocus::leave(surface, data, Some(offer), seat);
+            }
+            (Self::X11(surface), Some(SceneOfferData::X11(offer))) => {
+                DndFocus::leave(surface, data, Some(offer), seat);
+            }
+            _ => {}
         }
     }
 
@@ -361,8 +410,14 @@ impl DndFocus<State> for FocusTarget {
         offer: Option<&mut Self::OfferData<S>>,
         seat: &Seat<State>,
     ) {
-        if let (Self::X11(surface), Some(offer)) = (self, offer) {
-            DndFocus::drop(surface, data, Some(offer), seat);
+        match (self, offer) {
+            (Self::Wayland(surface), Some(SceneOfferData::Wayland(offer))) => {
+                DndFocus::drop(surface, data, Some(offer), seat);
+            }
+            (Self::X11(surface), Some(SceneOfferData::X11(offer))) => {
+                DndFocus::drop(surface, data, Some(offer), seat);
+            }
+            _ => {}
         }
     }
 }

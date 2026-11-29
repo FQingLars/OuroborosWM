@@ -27,7 +27,7 @@ use smithay::reexports::wayland_server::backend::{ClientData, ClientId, Disconne
 use smithay::reexports::wayland_server::protocol::{
     wl_buffer, wl_output::WlOutput, wl_seat, wl_shm, wl_surface::WlSurface,
 };
-use smithay::reexports::wayland_server::{Client, Display, ListeningSocket};
+use smithay::reexports::wayland_server::{Client, Display, DisplayHandle, ListeningSocket};
 use smithay::utils::{Logical, Physical, Point, Raw, Rectangle, Serial, Size, Transform};
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
@@ -42,6 +42,8 @@ use smithay::wayland::pointer_constraints::{
     ConstraintRemove, PointerConstraintsHandler, PointerConstraintsState, with_pointer_constraint,
 };
 use smithay::wayland::seat::WaylandFocus;
+use smithay::wayland::selection::data_device::DataDeviceState;
+use smithay::wayland::selection::primary_selection::PrimarySelectionState;
 use smithay::wayland::shell::wlr_layer::{
     KeyboardInteractivity, Layer, LayerSurface, LayerSurfaceCachedState, LayerSurfaceConfigure,
     WlrLayerShellHandler, WlrLayerShellState,
@@ -413,6 +415,7 @@ mod input;
 mod layers;
 mod popup;
 mod reload;
+mod selection;
 mod setup;
 
 use self::capture::*;
@@ -420,6 +423,7 @@ use self::constraints::*;
 use self::focus::*;
 use self::layers::*;
 use self::popup::*;
+use self::selection::sync_selection_focus;
 
 pub(crate) struct State {
     compositor_state: CompositorState,
@@ -446,6 +450,9 @@ pub(crate) struct State {
     popup_grab: Option<PopupGrab>,
     constraints: HashMap<WlSurface, PointerConstraintRecord>,
     text_input_focus: FocusState<WlSurface>,
+    display_handle: DisplayHandle,
+    data_device_state: DataDeviceState,
+    primary_selection_state: PrimarySelectionState,
     pub(crate) xwayland_shell_state: XWaylandShellState,
     pub(crate) xwayland: XWaylandState,
     /// Surface-level changes (commit/create/destroy) seen by protocol handlers.
@@ -469,7 +476,8 @@ impl State {
             .as_ref()
             .and_then(smithay::wayland::seat::WaylandFocus::wl_surface)
             .map(std::borrow::Cow::into_owned);
-        let _ = self.text_input_focus.transition(wl_surface);
+        let _ = self.text_input_focus.transition(wl_surface.clone());
+        sync_selection_focus(self, wl_surface.as_ref());
         let keyboard = self.keyboard.clone();
         keyboard.set_focus(self, focus, serial);
     }

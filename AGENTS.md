@@ -301,6 +301,15 @@ popup grab имеет приоритет. IME реализован: `zwp_text_in
 `zwp_input_method_manager_v2`, фокус синхронизируется через
 `State::set_keyboard_focus`/`FocusState`; Smithay пересылает commit/preedit,
 своего IME UI нет.
+- **Clipboard/DnD — протокол в Rust, фокус следует за клавиатурой.**
+  `DataDeviceState` (`wl_data_device_manager`) и `PrimarySelectionState`
+  (`zwp_primary_selection_device_manager_v1`) живут в `State`. Любая смена
+  keyboard focus проходит через `sync_selection_focus`: клиент получает
+  clipboard/primary focus, X11-таргет его очищает. Smithay сам отклоняет
+  `set_selection` от нефокусированного клиента. Wayland-DnD стартует
+  `DnDGrab` для `GrabType::Pointer`; `FocusTarget::DndFocus` делегирует в
+  `WlSurface`/`X11Surface` через `SceneOfferData`. Touch-DnD отменяется, иконка
+  drag'а пока не рисуется, data-control протоколы не зарегистрированы.
 - **Layer-shell — такие же объекты сцены, без привилегированного слоя.**
   `zwlr_layer_shell_v1` регистрируется через `WlrLayerShellState` в `State`.
   `new_layer_surface` выбирает output (явный `wl_output`, иначе output под

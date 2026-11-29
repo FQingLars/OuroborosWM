@@ -146,6 +146,8 @@ impl Protocol {
         // input method. Keyboard focus drives enter/leave itself.
         TextInputManagerState::new::<State>(&dh);
         InputMethodManagerState::new::<State, _>(&dh, |_client| true);
+        let data_device_state = DataDeviceState::new::<State>(&dh);
+        let primary_selection_state = PrimarySelectionState::new::<State>(&dh);
         let screencopy = ScreencopyState::new::<State>(&dh);
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&dh, "seat0");
@@ -173,6 +175,9 @@ impl Protocol {
             popup_grab: None,
             constraints: HashMap::new(),
             text_input_focus: FocusState::default(),
+            display_handle: dh.clone(),
+            data_device_state,
+            primary_selection_state,
             xwayland_shell_state,
             xwayland: XWaylandState::default(),
             dirty: false,

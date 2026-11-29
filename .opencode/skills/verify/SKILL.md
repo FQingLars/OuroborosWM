@@ -115,6 +115,28 @@ cat /tmp/opencode/win.out
 поэтому пиксельная проверка окна не обязательна; для неё используй внешний
 скриншот-инструмент, не добавляй зависимость в проект.
 
+## Смоук clipboard
+
+```sh
+cargo build -p ouroboroswm --examples
+rm -f /tmp/opencode/clip.out
+timeout 20 target/debug/ouroboroswm --compositor > /tmp/opencode/clip.out 2>&1 &
+pid=$!
+for i in $(seq 1 50); do grep -q 'listening on' /tmp/opencode/clip.out && break; sleep 0.1; done
+sock=$(sed -n 's/.*listening on \(wayland-[0-9]*\).*/\1/p' /tmp/opencode/clip.out | head -1)
+WAYLAND_DISPLAY=$sock timeout 15 target/debug/examples/clipboard_client set hello-clipboard &
+setter=$!
+sleep 1
+WAYLAND_DISPLAY=$sock timeout 10 target/debug/examples/clipboard_client get
+kill $setter $pid 2>/dev/null
+wait $setter $pid 2>/dev/null
+```
+
+Успех: `get` печатает `hello-clipboard` и выходит 0. `set` специально остаётся
+жить, пока selection source нужен читателю. Клиент должен быть фокусирован:
+Smithay отклоняет `set_selection` от нефокусированного клиента, поэтому каждый
+запуск создаёт свой toplevel.
+
 ## Смоук конфига и hot-reload
 
 ```sh
