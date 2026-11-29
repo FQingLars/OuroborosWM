@@ -11,7 +11,7 @@ use smithay::input::keyboard::keysyms;
 
 use ouroboroswm_config::ConfigRuntime;
 use ouroboroswm_core::{ObjectId, ObjectTree, Point, Rect};
-use ouroboroswm_inspect::AttributeKind;
+use ouroboroswm_inspect::{AttributeKind, ObjectPath, PathSegment};
 use ouroboroswm_layout::{LayoutEngine, LayoutScene, apply_assignments};
 use ouroboroswm_renderer::{
     Color, DEFAULT_FORMAT, DrawCommand, MaterialId, OffscreenTarget, RenderedFrame, Scene,
@@ -211,9 +211,8 @@ impl Workspace {
         let mut shell = Shell::new()?;
         let ui = UiConfig::load_with_assets(layout_source, asset_root)?;
         let mut names = HashMap::new();
-        let mut by_name = HashMap::new();
         let mut behavior = BehaviorRuntime::empty();
-        let mut styles = if ui.is_empty() {
+        let styles = if ui.is_empty() {
             let panel = shell.spawn_panel(
                 &mut tree,
                 Some(root),
@@ -229,8 +228,7 @@ impl Workspace {
         } else {
             let applied = ui.apply(&mut tree, &mut shell, root)?;
             for (name, id) in applied.by_name {
-                names.insert(id, name.clone());
-                by_name.insert(name, id);
+                names.insert(id, name);
             }
             behavior = applied.behavior;
             applied.styles
@@ -250,19 +248,9 @@ impl Workspace {
                 inspector.set(panel, "foreground", json!(desktop.panel_foreground))?;
                 tree.set_z(panel, 1000)?;
                 names.insert(panel, "panel".to_owned());
-                by_name.insert("panel".to_owned(), panel);
                 panel
             }
         };
-
-        for (name, properties) in overrides.iter() {
-            let Some(id) = by_name.get(name).copied() else {
-                continue;
-            };
-            for (property, value) in properties {
-                styles.set_inline(id, property.clone(), value.clone());
-            }
-        }
 
         let layout = LayoutEngine::new(layout_source)?;
         let mut workspace = Self {
@@ -284,6 +272,7 @@ impl Workspace {
             history: Vec::new(),
             redo: Vec::new(),
         };
+        workspace.apply_persisted_overrides()?;
         workspace.refresh_styles()?;
         workspace.relayout(desktop.width, desktop.height)?;
         workspace.ensure_inspector(desktop)?;
@@ -663,24 +652,160 @@ impl Workspace {
         self.apply_style_value(object, property, Some(value))
     }
 
-    /// Applies an edit initiated by the inspector and records undo history.
+    /// Explicit display/persistence name of an object, if it has one.
+    #[must_use]
     pub fn object_name(&self, object: ObjectId) -> Option<&str> {
         self.names.get(&object).map(String::as_str)
     }
 
+    /// Stable path from the root, built from type/name/sibling index.
+    ///
+    /// `ObjectId` is intentionally not part of this identity: ids change when
+    /// the workspace is rebuilt from a hot-reloaded config.
+    pub fn object_path(&self, object: ObjectId) -> Result<ObjectPath, Box<dyn Error>> {
+        let mut segments = Vec::new();
+        let mut current = Some(object);
+        while let Some(id) = current {
+            if id == self.root {
+                break;
+            }
+            let node = self.tree.object(id)?;
+            let type_name = self.object_type_name(id);
+            let name = self.names.get(&id).cloned().unwrap_or_default();
+            let index = self.sibling_index(id, &type_name)?;
+            segments.push(PathSegment::new(type_name, name, index));
+            current = node.parent();
+        }
+        segments.reverse();
+        Ok(ObjectPath::new(segments))
+    }
+
+    /// Canonical override/IPC key for an object.
+    pub fn object_path_key(&self, object: ObjectId) -> Result<String, Box<dyn Error>> {
+        Ok(self.object_path(object)?.key())
+    }
+
+    /// Applies persisted overrides by path, with a legacy-name fallback for
+    /// sidecars written before `ObjectPath` existed.
+    fn apply_persisted_overrides(&mut self) -> Result<(), Box<dyn Error>> {
+        let entries: Vec<(
+            String,
+            std::collections::BTreeMap<String, serde_json::Value>,
+        )> = self
+            .overrides
+            .iter()
+            .map(|(key, properties)| (key.clone(), properties.clone()))
+            .collect();
+        let mut by_path = HashMap::new();
+        let mut by_name = HashMap::new();
+        for id in self.tree.preorder() {
+            if id == self.root {
+                continue;
+            }
+            if let Ok(key) = self.object_path_key(id) {
+                by_path.insert(key, id);
+            }
+            if let Some(name) = self.names.get(&id) {
+                by_name.entry(name.clone()).or_insert(id);
+            }
+        }
+        for (key, properties) in entries {
+            let Some(id) = by_path
+                .get(&key)
+                .copied()
+                .or_else(|| by_name.get(&key).copied())
+            else {
+                continue;
+            };
+            for (property, value) in properties {
+                self.styles.set_inline(id, property, value);
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_overrides_for_object(&mut self, object: ObjectId) -> Result<(), Box<dyn Error>> {
+        let path = self.object_path(object)?;
+        let key = path.key();
+        let mut keys = Vec::new();
+        if let Some(legacy) = path.legacy_name()
+            && legacy != key
+        {
+            keys.push(legacy.to_owned());
+        }
+        keys.push(key);
+        for key in keys {
+            if let Some(properties) = self.overrides.get(&key).cloned() {
+                for (property, value) in properties {
+                    self.styles.set_inline(object, property, value);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Persists (or removes) one inline value under the object's stable path.
+    pub(super) fn persist_style_value(
+        &mut self,
+        object: ObjectId,
+        property: &str,
+        value: Option<serde_json::Value>,
+    ) -> Result<(), Box<dyn Error>> {
+        let path = self.object_path(object)?;
+        let key = path.key();
+        match &value {
+            Some(value) => self.overrides.set(&key, property, value.clone()),
+            None => self.overrides.remove(&key, property),
+        }
+        if let Some(legacy) = path.legacy_name()
+            && legacy != key
+        {
+            self.overrides.remove(legacy, property);
+        }
+        Ok(())
+    }
+
+    fn object_type_name(&self, object: ObjectId) -> String {
+        self.shell
+            .inspector()
+            .bound_type(object)
+            .ok()
+            .and_then(|type_id| {
+                self.shell
+                    .inspector()
+                    .registry()
+                    .name(type_id)
+                    .ok()
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| "object".to_owned())
+    }
+
+    fn sibling_index(&self, object: ObjectId, type_name: &str) -> Result<usize, Box<dyn Error>> {
+        let node = self.tree.object(object)?;
+        let Some(parent) = node.parent() else {
+            return Ok(0);
+        };
+        let mut index = 0;
+        for sibling in self.tree.children(parent)? {
+            if *sibling == object {
+                break;
+            }
+            if self.object_type_name(*sibling) == type_name {
+                index += 1;
+            }
+        }
+        Ok(index)
+    }
+
     /// Assigns a stable persistence name to a tree object. Existing overrides
-    /// for that name are applied immediately (used for client windows, which
-    /// are created outside the Lua UI).
+    /// for its path (or legacy name) are applied immediately.
     pub fn name_object(&mut self, object: ObjectId, name: String) -> Result<(), Box<dyn Error>> {
         if self.names.get(&object) == Some(&name) {
             return Ok(());
         }
-        self.names.insert(object, name.clone());
-        if let Some(properties) = self.overrides.get(&name).cloned() {
-            for (property, value) in properties {
-                self.styles.set_inline(object, property, value);
-            }
-        }
+        self.names.insert(object, name);
+        self.apply_overrides_for_object(object)?;
         self.refresh_styles()?;
         if self.is_window(object) {
             self.dispatch_window_restore(object)?;

@@ -117,20 +117,13 @@ impl Workspace {
         property: &str,
         value: Option<serde_json::Value>,
     ) -> Result<(), Box<dyn Error>> {
-        match value {
-            Some(value) => {
-                self.styles.set_inline(object, property, value.clone());
-                if let Some(name) = self.names.get(&object).cloned() {
-                    self.overrides.set(&name, property, value);
-                }
-            }
+        match &value {
+            Some(value) => self.styles.set_inline(object, property, value.clone()),
             None => {
                 self.styles.remove_inline(object, property);
-                if let Some(name) = self.names.get(&object).cloned() {
-                    self.overrides.remove(&name, property);
-                }
             }
         }
+        self.persist_style_value(object, property, value)?;
         self.refresh_styles()
     }
 

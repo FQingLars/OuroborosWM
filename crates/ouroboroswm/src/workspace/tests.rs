@@ -853,6 +853,114 @@ fn persisted_overrides_outrank_the_base_styles() {
 }
 
 #[test]
+fn object_path_keys_keep_legacy_top_level_names_and_nest_by_type() {
+    let mut workspace = Workspace::new(&desktop()).unwrap();
+    assert_eq!(workspace.object_path_key(workspace.panel).unwrap(), "panel");
+
+    let window = workspace
+        .shell
+        .spawn_window(
+            &mut workspace.tree,
+            Some(workspace.root),
+            Rect::new(10.0, 10.0, 200.0, 150.0),
+        )
+        .unwrap();
+    workspace
+        .name_object(window, "window:test".to_owned())
+        .unwrap();
+    assert_eq!(workspace.object_path_key(window).unwrap(), "window:test");
+
+    let menu = workspace
+        .tree
+        .preorder()
+        .into_iter()
+        .find(|id| workspace.object_name(*id) == Some("menu"))
+        .unwrap();
+    assert_eq!(
+        workspace.object_path_key(menu).unwrap(),
+        "panel/button:menu"
+    );
+}
+
+#[test]
+fn persisted_override_by_path_applies_after_rebuild() {
+    let workspace = Workspace::new(&desktop()).unwrap();
+    let menu = workspace
+        .tree
+        .preorder()
+        .into_iter()
+        .find(|id| workspace.object_name(*id) == Some("menu"))
+        .unwrap();
+    let key = workspace.object_path_key(menu).unwrap();
+
+    let mut overrides = Overrides::default();
+    overrides.set(&key, "background", json!("#010203"));
+    let rebuilt = Workspace::with_source(&desktop(), DEFAULT_LAYOUT, overrides, None).unwrap();
+    let menu = rebuilt
+        .tree
+        .preorder()
+        .into_iter()
+        .find(|id| rebuilt.object_name(*id) == Some("menu"))
+        .unwrap();
+    assert_eq!(
+        rebuilt
+            .shell
+            .inspector()
+            .get_computed(menu, "background")
+            .unwrap(),
+        json!("#010203")
+    );
+}
+
+#[test]
+fn persisted_legacy_name_override_still_applies() {
+    let mut overrides = Overrides::default();
+    overrides.set("menu", "background", json!("#040506"));
+    let rebuilt = Workspace::with_source(&desktop(), DEFAULT_LAYOUT, overrides, None).unwrap();
+    let menu = rebuilt
+        .tree
+        .preorder()
+        .into_iter()
+        .find(|id| rebuilt.object_name(*id) == Some("menu"))
+        .unwrap();
+    assert_eq!(
+        rebuilt
+            .shell
+            .inspector()
+            .get_computed(menu, "background")
+            .unwrap(),
+        json!("#040506")
+    );
+}
+
+#[test]
+fn inspector_writes_the_path_key_and_drops_the_legacy_name() {
+    let mut overrides = Overrides::default();
+    overrides.set("menu", "background", json!("#040506"));
+    let mut workspace =
+        Workspace::with_source(&desktop(), DEFAULT_LAYOUT, overrides, None).unwrap();
+    let menu = workspace
+        .tree
+        .preorder()
+        .into_iter()
+        .find(|id| workspace.object_name(*id) == Some("menu"))
+        .unwrap();
+
+    workspace
+        .set_style_attribute(menu, "background", json!("#0a0b0c"))
+        .unwrap();
+    let key = workspace.object_path_key(menu).unwrap();
+    assert_eq!(
+        workspace
+            .overrides()
+            .get(&key)
+            .and_then(|properties| properties.get("background")),
+        Some(&json!("#0a0b0c"))
+    );
+    assert!(workspace.overrides().get("menu").is_none());
+}
+
+#[test]
 fn inspector_edit_is_recorded_for_autosave() {
     let mut config = ouroboroswm_config::ReloadableConfig::new().unwrap();
     config.load(DEFAULT_LAYOUT).unwrap();

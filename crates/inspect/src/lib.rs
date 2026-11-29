@@ -14,6 +14,7 @@ mod change;
 mod error;
 mod id;
 mod inspector;
+mod path;
 mod registry;
 mod schema;
 
@@ -21,6 +22,7 @@ pub use change::Change;
 pub use error::InspectError;
 pub use id::{SubscriptionId, TypeId};
 pub use inspector::Inspector;
+pub use path::{ObjectPath, PathSegment};
 pub use registry::TypeRegistry;
 pub use schema::{AttributeDef, AttributeKind, ObjectType};
 
