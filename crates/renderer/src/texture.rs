@@ -502,6 +502,12 @@ impl<'a> TextureRenderer<'a> {
         &self.pipeline
     }
 
+    /// Descriptor set layout shared by every textured pipeline, including
+    /// custom material pipelines that can receive the glyph atlas.
+    pub(crate) const fn descriptor_set_layout(&self) -> vk::DescriptorSetLayout {
+        self.set_layout
+    }
+
     #[must_use]
     pub fn contains(&self, id: TextureId) -> bool {
         self.textures.contains_key(&id)

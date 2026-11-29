@@ -44,7 +44,9 @@ use smithay::wayland::pointer_constraints::{
 };
 use smithay::wayland::seat::WaylandFocus;
 use smithay::wayland::selection::data_device::DataDeviceState;
+use smithay::wayland::selection::ext_data_control::DataControlState as ExtDataControlState;
 use smithay::wayland::selection::primary_selection::PrimarySelectionState;
+use smithay::wayland::selection::wlr_data_control::DataControlState as WlrDataControlState;
 use smithay::wayland::shell::wlr_layer::{
     KeyboardInteractivity, Layer, LayerSurface, LayerSurfaceCachedState, LayerSurfaceConfigure,
     WlrLayerShellHandler, WlrLayerShellState,
@@ -474,7 +476,7 @@ use self::focus::*;
 use self::layers::*;
 use self::popup::*;
 use self::scale::*;
-use self::selection::sync_selection_focus;
+use self::selection::{capture_dnd_icon, sync_selection_focus};
 
 pub(crate) struct State {
     compositor_state: CompositorState,
@@ -504,6 +506,10 @@ pub(crate) struct State {
     display_handle: DisplayHandle,
     data_device_state: DataDeviceState,
     primary_selection_state: PrimarySelectionState,
+    wlr_data_control: WlrDataControlState,
+    ext_data_control: ExtDataControlState,
+    pub(crate) dnd_icon: Option<WlSurface>,
+    pub(crate) dnd_icon_frame: Option<CopiedShm>,
     pub(crate) xwayland_shell_state: XWaylandShellState,
     pub(crate) xwayland: XWaylandState,
     /// Surface-level changes (commit/create/destroy) seen by protocol handlers.

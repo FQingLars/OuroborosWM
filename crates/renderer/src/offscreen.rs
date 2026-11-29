@@ -14,10 +14,72 @@ use crate::vulkan::{GraphicsPipeline, VulkanContext, VulkanError};
 use crate::{Color, Vertex};
 
 /// One pipeline draw in a [`OffscreenTarget::render_batches`] frame.
+///
+/// A batch without `indices` is drawn with `vkCmdDraw`; a batch with indices is
+/// drawn with `vkCmdDrawIndexed`. Consecutive commands that share the pipeline
+/// and descriptor state are appended here, which promotes an existing
+/// non-indexed vertex list to explicit indices.
 pub(crate) struct DrawBatch<'a> {
     pub(crate) pipeline: crate::vulkan::PipelineBinding<'a>,
     pub(crate) descriptor_set: Option<vk::DescriptorSet>,
     pub(crate) vertices: Vec<Vertex>,
+    pub(crate) indices: Option<Vec<u32>>,
+}
+
+impl DrawBatch<'_> {
+    /// Number of vertices or indices handed to the draw call.
+    pub(crate) fn draw_count(&self) -> usize {
+        self.indices.as_ref().map_or(self.vertices.len(), Vec::len)
+    }
+
+    /// Appends geometry to this batch, rewriting custom indices to point at the
+    /// merged vertex list. Fails before mutating on overflow.
+    pub(crate) fn append(
+        &mut self,
+        vertices: Vec<Vertex>,
+        indices: Option<&[u32]>,
+    ) -> Result<(), VulkanError> {
+        let base =
+            u32::try_from(self.vertices.len()).map_err(|_| VulkanError::VertexCountOverflow)?;
+        let added = u32::try_from(vertices.len()).map_err(|_| VulkanError::VertexCountOverflow)?;
+        let end = base
+            .checked_add(added)
+            .ok_or(VulkanError::VertexCountOverflow)?;
+
+        let merged = match (self.indices.take(), indices) {
+            (None, None) => None,
+            (None, Some(indices)) => {
+                // Promote the existing implicit-index vertices before adding
+                // the indexed geometry.
+                let mut merged: Vec<u32> = (0..base).collect();
+                merged.extend(offset_indices(indices, base)?);
+                Some(merged)
+            }
+            (Some(mut existing), None) => {
+                existing.extend(base..end);
+                Some(existing)
+            }
+            (Some(mut existing), Some(indices)) => {
+                existing.extend(offset_indices(indices, base)?);
+                Some(existing)
+            }
+        };
+
+        self.vertices.extend(vertices);
+        self.indices = merged;
+        Ok(())
+    }
+}
+
+fn offset_indices(indices: &[u32], base: u32) -> Result<Vec<u32>, VulkanError> {
+    indices
+        .iter()
+        .map(|index| {
+            index
+                .checked_add(base)
+                .ok_or(VulkanError::IndexCountOverflow)
+        })
+        .collect()
 }
 
 /// An RGBA8-like image that can be rendered into and read back.
@@ -278,6 +340,7 @@ impl<'a> OffscreenTarget<'a> {
             pipeline: pipeline.binding(),
             descriptor_set: None,
             vertices: vertices.to_vec(),
+            indices: None,
         };
         self.render_batches(clear, &[batch])
     }
@@ -295,6 +358,7 @@ impl<'a> OffscreenTarget<'a> {
             pipeline: pipeline.binding(),
             descriptor_set: Some(descriptor_set),
             vertices: vertices.to_vec(),
+            indices: None,
         };
         self.render_batches(clear, &[batch])
     }
@@ -318,6 +382,19 @@ impl<'a> OffscreenTarget<'a> {
                 });
             }
             u32::try_from(batch.vertices.len()).map_err(|_| VulkanError::VertexCountOverflow)?;
+            u32::try_from(batch.draw_count()).map_err(|_| VulkanError::IndexCountOverflow)?;
+            if let Some(indices) = &batch.indices {
+                for &index in indices {
+                    let in_bounds =
+                        usize::try_from(index).is_ok_and(|index| index < batch.vertices.len());
+                    if !in_bounds {
+                        return Err(VulkanError::IndexOutOfBounds {
+                            index,
+                            vertex_count: batch.vertices.len(),
+                        });
+                    }
+                }
+            }
         }
 
         let device = self.context.device();

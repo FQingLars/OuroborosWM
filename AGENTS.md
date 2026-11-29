@@ -217,10 +217,10 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   верхняя строка соответствует `v=0`, поэтому `v=0` крепится к `y=-1`, иначе
   изображение перевёрнуто. Для `Scene` с top-left координатами: `y=0` даёт
   NDC `-1`, `y=height` даёт `+1`; не используй OpenGL-формулу `1 - 2*y/h`.
-- **`SceneRenderer` рисует `Quad` и `Text`.** Текст идёт через глиф-атлас
-  (`renderer/src/text.rs`, встроенный Noto Sans), материал остаётся `0`.
-  `Custom` по-прежнему возвращает `UnsupportedDrawCommand` — не подменяй
-  пайплайн. Пустые/нефинитные прямоугольники скипаются.
+- **`SceneRenderer` рисует `Quad`, `Text` и `Custom`.** Текст идёт через
+  глиф-атлас (`renderer/src/text.rs`, встроенный Noto Sans). `Custom` — indexed
+  geometry с logical top-left координатами; кастомные SPIR-V-материалы работают
+  на всех типах команд. Пустые/нефинитные прямоугольники скипаются.
 - **shm-buffer забирай до `on_commit_buffer_handler`.** Он потребляет
   `SurfaceAttributes::buffer`; после вызова буфера уже нет. Копируй пиксели в
   колбэке `with_buffer_contents` и не храни указатель. Сразу после копирования
@@ -249,8 +249,9 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   повторный клик активирует атрибут; клики внутри overlay не уходят клиенту.
   Source-правки идут через `set_inspector_attribute` (inline + autosave),
   computed не сохраняется; `*` отмечает override. История undo — in-memory,
-  максимум 128, только правки инспектора (Lua `set` не записывается).
-  `List/Map` только читаются. Не добавляй отдельный привилегированный UI-слой.
+  лимит задаётся `OUROBOROSWM_UNDO_LIMIT` (по умолчанию 128, максимум 10 000),
+  только правки инспектора (Lua `set` не записывается). `List/Map` редактируются
+  как JSON (массив/объект). Не добавляй отдельный привилегированный UI-слой.
 - **Внешний инспектор — Unix-socket JSON-lines.** `crates/ouroboroswm/src/ipc.rs`
   слушает `OUROBOROSWM_INSPECTOR_SOCKET` (по умолчанию
   `$XDG_RUNTIME_DIR/ouroboroswm-inspector.sock`, `off` отключает) только у
@@ -259,11 +260,12 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   `ObjectPath` — стабильный ключ (`type:name`, `type#index`, `/`-разделитель,
   escapes `%25/%2F/%3A/%23`), не `ObjectId`. `set`/`reset` идут через
   `set_inspector_attribute`/`reset_inspector_attribute` (inline + autosave) и
-  применяются к сцене. Push-событий нет, клиент опрашивает `tree`;
-  `VIEW_FORMAT_VERSION=1` без гарантии совместимости. Отдельный GUI:
-  `cargo run -p ouroboroswm-inspector -- --socket PATH` (или env); он опрашивает
-  `tree` раз в 250 мс, редактирует через `set`/`reset`, autosave остаётся на
-  стороне композитора. Push-событий и undo в GUI пока нет.
+  применяются к сцене. Push-событие `tree_changed` рассылается после изменений,
+  `ping` отдаёт `protocol_version`/`features`; клиент может опрашивать `tree`
+  как fallback. `VIEW_FORMAT_VERSION=1` без гарантии совместимости. Отдельный
+  GUI: `cargo run -p ouroboroswm-inspector -- --socket PATH` (или env); дерево,
+  атрибуты, undo/redo, diff с default, выбор сокета, List/Map JSON и push с
+  polling-fallback. Autosave остаётся на стороне композитора.
 - **Hit-test: topmost = максимальный `(z, id)`.** `topmost_object` сортирует
   окна по `(z, id)`, поэтому явный `set_z` поднимает окно выше; при равном z
   побеждает более новый `ObjectId`. Не обходи дерево в другом месте. Клик по
@@ -323,8 +325,9 @@ popup grab имеет приоритет. IME реализован: `zwp_text_in
   clipboard/primary focus, X11-таргет его очищает. Smithay сам отклоняет
   `set_selection` от нефокусированного клиента. Wayland-DnD стартует
   `DnDGrab` для `GrabType::Pointer`; `FocusTarget::DndFocus` делегирует в
-  `WlSurface`/`X11Surface` через `SceneOfferData`. Touch-DnD отменяется, иконка
-  drag'а пока не рисуется, data-control протоколы не зарегистрированы.
+  `WlSurface`/`X11Surface` через `SceneOfferData`. Touch-DnD отменяется.
+  Иконка drag'а рисуется из shm-кадра (`State.dnd_icon`/`dnd_icon_frame`);
+  зарегистрированы `wlr_data_control` и `ext_data_control`.
 - **Layer-shell — такие же объекты сцены, без привилегированного слоя.**
   `zwlr_layer_shell_v1` регистрируется через `WlrLayerShellState` в `State`.
   `new_layer_surface` выбирает output (явный `wl_output`, иначе output под
@@ -440,9 +443,9 @@ popup grab имеет приоритет. IME реализован: `zwp_text_in
   объекта в sidecar рядом с конфигом (temp + rename, debounce в `settings.rs`),
   а не в Lua и не в computed. Имя нужно для персистентности: безымянные объекты
   переживут только сессию. При старте sidecar накладывается inline-правками
-  поверх каскада. Клиентские окна получают имя `window:<app_id>` в `commit`,
-  чтобы правки инспектора переживали перезапуск; несколько окон одного app_id
-  делят overrides.
+  поверх каскада. Клиентские окна получают уникальное имя `window:<app_id>`
+  (`#2`, `#3` при совпадении), чтобы правки переживали перезапуск. `user.json`
+  версионирован (`version:1`, `values`); legacy bare map читается.
 - Не блокируй calloop event loop: тяжёлое — в отдельные потоки/задачи.
 - Публичный API ядра меняй только при реальной потребности, не ради одного
   потребителя. Новые зависимости — только под конкретную задачу (YAGNI).

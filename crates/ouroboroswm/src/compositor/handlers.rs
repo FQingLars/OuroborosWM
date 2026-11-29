@@ -32,6 +32,7 @@ impl CompositorHandler for State {
         if let (true, Some(object)) = (self.copy_shm, object) {
             capture_buffer(self, surface, object);
         }
+        capture_dnd_icon(self, surface);
         on_commit_buffer_handler::<Self>(surface);
 
         let Some(object) = object else {
@@ -83,10 +84,7 @@ impl CompositorHandler for State {
                     if let Err(error) = self.workspace.refresh_styles() {
                         eprintln!("cannot refresh window app_id style: {error}");
                     }
-                } else if let Err(error) = self
-                    .workspace
-                    .name_object(object, format!("window:{app_id}"))
-                {
+                } else if let Err(error) = self.workspace.assign_window_name(object, &app_id) {
                     eprintln!("cannot apply window overrides: {error}");
                 }
             }

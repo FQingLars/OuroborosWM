@@ -128,6 +128,14 @@ impl Protocol {
         InputMethodManagerState::new::<State, _>(&dh, |_client| true);
         let data_device_state = DataDeviceState::new::<State>(&dh);
         let primary_selection_state = PrimarySelectionState::new::<State>(&dh);
+        let wlr_data_control =
+            WlrDataControlState::new::<State, _>(&dh, Some(&primary_selection_state), |_client| {
+                true
+            });
+        let ext_data_control =
+            ExtDataControlState::new::<State, _>(&dh, Some(&primary_selection_state), |_client| {
+                true
+            });
         let screencopy = ScreencopyState::new::<State>(&dh);
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&dh, "seat0");
@@ -158,6 +166,10 @@ impl Protocol {
             display_handle: dh.clone(),
             data_device_state,
             primary_selection_state,
+            wlr_data_control,
+            ext_data_control,
+            dnd_icon: None,
+            dnd_icon_frame: None,
             xwayland_shell_state,
             xwayland: XWaylandState::default(),
             dirty: false,

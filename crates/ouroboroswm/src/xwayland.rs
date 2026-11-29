@@ -422,7 +422,25 @@ impl DndFocus<State> for FocusTarget {
     }
 }
 
-impl DndGrabHandler for State {}
+impl DndGrabHandler for State {
+    fn dropped(
+        &mut self,
+        _target: Option<smithay::input::dnd::DndTarget<'_, Self>>,
+        _validated: bool,
+        _seat: Seat<Self>,
+        _location: Point<f64, Logical>,
+    ) {
+        self.dnd_icon = None;
+        self.dnd_icon_frame = None;
+        self.mark_dirty();
+    }
+
+    fn cancelled(&mut self, _seat: Seat<Self>, _location: Point<f64, Logical>) {
+        self.dnd_icon = None;
+        self.dnd_icon_frame = None;
+        self.mark_dirty();
+    }
+}
 
 /// Bookkeeping for X11 windows managed by the compositor.
 ///

@@ -525,9 +525,11 @@ pub enum DrawCommand {
     },
     /// Single-line (or `\n`-separated) text drawn with the built-in glyph
     /// atlas. `origin` is the top-left corner of the first line box, `size` is
-    /// the pixel size, and `material` must be [`crate::SceneRenderer::material`] for
-    /// compatibility with the rest of the display list. Glyphs are rasterized
-    /// at the nearest whole-pixel size and cached per `(character, size)`.
+    /// the pixel size, and `material` may be [`crate::SceneRenderer::material`]
+    /// or a registered custom material. Custom text pipelines receive the glyph
+    /// atlas as a combined image sampler at set 0, binding 0. Glyphs are
+    /// rasterized at the nearest whole-pixel size and cached per
+    /// `(character, size)`.
     Text {
         origin: Point,
         text: String,
@@ -536,6 +538,11 @@ pub enum DrawCommand {
         material: MaterialId,
         z: i32,
     },
+    /// Arbitrary indexed geometry drawn with `material` on the shared pipeline
+    /// path. Vertices use the same top-left logical-pixel coordinates as
+    /// [`DrawCommand::Quad`]; the renderer converts them to clip space.
+    /// Empty vertex or index lists are skipped. Out-of-range indices and
+    /// non-finite vertex data fail the frame with a [`VulkanError`].
     Custom {
         vertices: Vec<Vertex>,
         indices: Vec<u32>,

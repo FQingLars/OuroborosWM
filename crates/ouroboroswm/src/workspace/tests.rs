@@ -1,12 +1,28 @@
 use super::{
     DEFAULT_LAYOUT, DesktopConfig, WindowDraw, Workspace, borders, parse_edit_value,
-    window_title_rect,
+    undo_limit_from, window_title_rect,
 };
 use crate::settings::Overrides;
 use ouroboroswm_core::{ObjectId, Rect};
 use ouroboroswm_inspect::AttributeKind;
 use ouroboroswm_ui::EventKind;
 use serde_json::json;
+
+#[test]
+fn list_and_map_text_parsing_requires_json_shapes() {
+    assert_eq!(
+        parse_edit_value("[1, \"two\", true]", &AttributeKind::List),
+        Ok(json!([1, "two", true]))
+    );
+    assert_eq!(
+        parse_edit_value("{\"width\": 10, \"visible\": false}", &AttributeKind::Map),
+        Ok(json!({"width": 10, "visible": false}))
+    );
+    assert!(parse_edit_value("{\"a\": 1}", &AttributeKind::List).is_err());
+    assert!(parse_edit_value("[1, 2]", &AttributeKind::Map).is_err());
+    assert!(parse_edit_value("[1,", &AttributeKind::List).is_err());
+    assert!(parse_edit_value("{not json}", &AttributeKind::Map).is_err());
+}
 
 #[test]
 fn color_text_parsing_accepts_hex_with_or_without_hash() {
@@ -206,6 +222,26 @@ fn opened_window(workspace: &mut super::Workspace) -> ObjectId {
     workspace.refresh_styles().unwrap();
     workspace.dispatch_window_open(window).unwrap();
     window
+}
+
+#[test]
+fn windows_of_the_same_app_get_distinct_names() {
+    let mut workspace = super::Workspace::new(&desktop()).unwrap();
+    let first = opened_window(&mut workspace);
+    let second = opened_window(&mut workspace);
+
+    workspace.assign_window_name(first, "kitty").unwrap();
+    workspace.assign_window_name(second, "kitty").unwrap();
+    assert_eq!(workspace.object_path_key(first).unwrap(), "window:kitty");
+    assert_eq!(workspace.object_path_key(second).unwrap(), "window:kitty#2");
+
+    workspace.assign_window_name(first, "foot").unwrap();
+    assert_eq!(workspace.object_path_key(first).unwrap(), "window:foot");
+    assert_eq!(workspace.object_path_key(second).unwrap(), "window:kitty#2");
+
+    workspace.name_object(second, "custom".to_owned()).unwrap();
+    workspace.assign_window_name(second, "foot").unwrap();
+    assert_eq!(workspace.object_path_key(second).unwrap(), "custom");
 }
 
 #[test]
@@ -638,6 +674,50 @@ fn default_layout_computes_root_and_panel_geometry() {
 }
 
 #[test]
+fn layer_exclusive_zones_are_reserved_by_the_lua_layout() {
+    let mut workspace = super::Workspace::new(&desktop()).unwrap();
+    let top = workspace
+        .shell
+        .spawn_layer(
+            &mut workspace.tree,
+            Some(workspace.root),
+            Rect::new(0.0, 0.0, 1920.0, 40.0),
+        )
+        .unwrap();
+    let bottom = workspace
+        .shell
+        .spawn_layer(
+            &mut workspace.tree,
+            Some(workspace.root),
+            Rect::new(0.0, 1024.0, 1920.0, 24.0),
+        )
+        .unwrap();
+    for (object, property, value) in [
+        (top, "anchors", serde_json::json!("top")),
+        (top, "exclusive_zone", serde_json::json!(40)),
+        (bottom, "anchors", serde_json::json!("bottom")),
+        (bottom, "exclusive_zone", serde_json::json!(24)),
+        (bottom, "margin_bottom", serde_json::json!(6)),
+    ] {
+        workspace
+            .set_style_attribute(object, property, value)
+            .unwrap();
+    }
+
+    let window = opened_window(&mut workspace);
+    workspace
+        .set_style_attribute(window, "maximized", serde_json::json!(true))
+        .unwrap();
+    workspace.relayout(1920.0, 1080.0).unwrap();
+
+    let rect = workspace.tree.object(window).unwrap().rect();
+    assert_eq!(rect.x, 0.0);
+    assert_eq!(rect.y, 48.0);
+    assert_eq!(rect.width, 1920.0);
+    assert_eq!(rect.height, 1080.0 - 48.0 - 30.0 - 8.0);
+}
+
+#[test]
 fn resize_runs_the_lua_layout() {
     let source = r#"
             function layout(ctx)
@@ -1042,8 +1122,12 @@ fn autosave_writes_overrides_to_the_sidecar_file() {
 
     let saved: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(saved.get("version"), Some(&json!(1)));
     assert_eq!(
-        saved.get("panel").and_then(|panel| panel.get("background")),
+        saved
+            .get("values")
+            .and_then(|values| values.get("panel"))
+            .and_then(|panel| panel.get("background")),
         Some(&json!("#0f0f0f"))
     );
     std::fs::remove_dir_all(dir).unwrap();
@@ -1609,4 +1693,13 @@ fn inspector_wheel_scroll_moves_the_visible_window() {
     assert_eq!(workspace.inspector.as_ref().unwrap().list_start, 5);
     assert!(workspace.handle_inspector_scroll(-100.0).unwrap());
     assert_eq!(workspace.inspector.as_ref().unwrap().list_start, 0);
+}
+
+#[test]
+fn inspector_undo_limit_is_configurable_and_bounded() {
+    assert_eq!(undo_limit_from(None), 128);
+    assert_eq!(undo_limit_from(Some("")), 128);
+    assert_eq!(undo_limit_from(Some("0")), 128);
+    assert_eq!(undo_limit_from(Some("32")), 32);
+    assert_eq!(undo_limit_from(Some("999999")), 10_000);
 }

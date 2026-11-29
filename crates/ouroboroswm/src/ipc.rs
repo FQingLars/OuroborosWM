@@ -202,6 +202,12 @@ impl InspectorServer {
                 self.clients.remove(index);
             }
         }
+        if changed {
+            let event = json!({"event": "tree_changed"});
+            for client in &mut self.clients {
+                client.reply(event.clone());
+            }
+        }
         changed
     }
 }
@@ -233,12 +239,16 @@ pub(crate) fn handle_request(workspace: &mut Workspace, line: &str) -> (Value, b
         "ping" => Ok(json!({
             "ok": true,
             "format_version": VIEW_FORMAT_VERSION,
+            "protocol": "ouroboroswm-inspector",
+            "protocol_version": 1,
+            "features": ["tree", "get", "set", "reset", "push"],
             "socket": default_socket_path().map(|path| path.display().to_string()),
             "time_ms": SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_millis(),
         })),
+        "subscribe" => Ok(json!({"subscribed": true, "event": "tree_changed"})),
         "tree" => workspace
             .tree_view()
             .map(|tree| json!(tree))
@@ -437,6 +447,70 @@ mod tests {
         let key = workspace.object_path_key(extra).unwrap();
         let path = ObjectPath::parse(&key).unwrap();
         assert_eq!(workspace.object_by_path(&path).unwrap(), extra);
+    }
+
+    #[test]
+    fn edits_broadcast_a_tree_changed_event() {
+        let path = std::env::temp_dir().join(format!(
+            "ouroboroswm-ipc-push-{}-{}.sock",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let mut server = InspectorServer::new_at(path.clone()).unwrap();
+        let mut workspace = Workspace::new(&desktop()).unwrap();
+        let mut writer = UnixStream::connect(&path).unwrap();
+        let mut reader = UnixStream::connect(&path).unwrap();
+        writer.set_nonblocking(true).unwrap();
+        reader.set_nonblocking(true).unwrap();
+        for _ in 0..20 {
+            server.poll(&mut workspace);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        writer
+            .write_all(
+                b"{\"id\":7,\"method\":\"set\",\"path\":\"panel\",\"property\":\"background\",\"value\":\"#123456\"}\n",
+            )
+            .unwrap();
+
+        let mut event_bytes = Vec::new();
+        for _ in 0..100 {
+            server.poll(&mut workspace);
+            let mut buffer = [0_u8; 4096];
+            if let Ok(read) = reader.read(&mut buffer)
+                && read > 0
+            {
+                event_bytes.extend_from_slice(&buffer[..read]);
+                if event_bytes.contains(&b'\n') {
+                    break;
+                }
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let line = String::from_utf8_lossy(&event_bytes);
+        let event: Value = serde_json::from_str(line.lines().next().unwrap()).unwrap();
+        assert_eq!(event["event"], "tree_changed");
+        assert_eq!(
+            workspace
+                .tree_view()
+                .unwrap()
+                .objects
+                .iter()
+                .find(|object| object.path == "panel")
+                .unwrap()
+                .attributes
+                .iter()
+                .find(|attribute| attribute.name == "background")
+                .unwrap()
+                .computed,
+            json!("#123456")
+        );
+        drop(writer);
+        drop(reader);
+        drop(server);
+        assert!(!path.exists());
     }
 
     #[test]

@@ -7,8 +7,14 @@ use smithay::wayland::selection::SelectionHandler;
 use smithay::wayland::selection::data_device::{
     DataDeviceHandler, DataDeviceState, WaylandDndGrabHandler, set_data_device_focus,
 };
+use smithay::wayland::selection::ext_data_control::{
+    DataControlHandler as ExtDataControlHandler, DataControlState as ExtDataControlState,
+};
 use smithay::wayland::selection::primary_selection::{
     PrimarySelectionHandler, PrimarySelectionState, set_primary_focus,
+};
+use smithay::wayland::selection::wlr_data_control::{
+    DataControlHandler as WlrDataControlHandler, DataControlState as WlrDataControlState,
 };
 
 impl SelectionHandler for State {
@@ -27,11 +33,23 @@ impl PrimarySelectionHandler for State {
     }
 }
 
+impl WlrDataControlHandler for State {
+    fn data_control_state(&mut self) -> &mut WlrDataControlState {
+        &mut self.wlr_data_control
+    }
+}
+
+impl ExtDataControlHandler for State {
+    fn data_control_state(&mut self) -> &mut ExtDataControlState {
+        &mut self.ext_data_control
+    }
+}
+
 impl WaylandDndGrabHandler for State {
     fn dnd_requested<S: Source>(
         &mut self,
         source: S,
-        _icon: Option<WlSurface>,
+        icon: Option<WlSurface>,
         seat: Seat<Self>,
         serial: Serial,
         type_: GrabType,
@@ -55,7 +73,20 @@ impl WaylandDndGrabHandler for State {
         };
         let grab = DnDGrab::new_pointer(&self.display_handle, start_data, source, seat.clone());
         pointer.set_grab(self, grab, serial, Focus::Keep);
+        self.dnd_icon = icon;
+        self.dnd_icon_frame = None;
         self.mark_dirty();
+    }
+}
+
+/// Captures the drag icon's shm buffer before Smithay consumes it.
+pub(super) fn capture_dnd_icon(state: &mut State, surface: &WlSurface) {
+    if state.dnd_icon.as_ref() != Some(surface) {
+        return;
+    }
+    if let Some(frame) = take_shm_frame(surface) {
+        state.dnd_icon_frame = Some(frame);
+        state.mark_dirty();
     }
 }
 

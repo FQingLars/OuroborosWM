@@ -23,6 +23,24 @@ pub(super) fn render_capture(
 }
 
 pub(super) fn capture_buffer(state: &mut State, surface: &WlSurface, object: ObjectId) {
+    let Some(copied) = take_shm_frame(surface) else {
+        return;
+    };
+    state.pending.push(ShmFrame {
+        object,
+        width: copied.width,
+        height: copied.height,
+        format: copied.format,
+        pixels: copied.pixels,
+    });
+}
+
+/// Takes the committed buffer and copies it immediately.
+///
+/// The buffer is consumed before `on_commit_buffer_handler`, so Smithay will
+/// not release it for us. Without the explicit release the client runs out of
+/// shm buffers after one or two frames and appears frozen.
+pub(super) fn take_shm_frame(surface: &WlSurface) -> Option<CopiedShm> {
     let buffer = with_states(surface, |states| {
         states
             .cached_state
@@ -32,23 +50,20 @@ pub(super) fn capture_buffer(state: &mut State, surface: &WlSurface, object: Obj
             .take()
     });
     let Some(BufferAssignment::NewBuffer(buffer)) = buffer else {
-        return;
+        return None;
     };
     let copied = with_buffer_contents(&buffer, copy_shm);
-    // We consume the buffer before `on_commit_buffer_handler`, so Smithay will
-    // not release it for us. Without this the client runs out of shm buffers
-    // after one or two frames and appears frozen.
     buffer.release();
     match copied {
-        Ok(Ok(copied)) => state.pending.push(ShmFrame {
-            object,
-            width: copied.width,
-            height: copied.height,
-            format: copied.format,
-            pixels: copied.pixels,
-        }),
-        Ok(Err(error)) => eprintln!("cannot copy shm buffer: {error}"),
-        Err(error) => eprintln!("cannot access shm buffer: {error}"),
+        Ok(Ok(copied)) => Some(copied),
+        Ok(Err(error)) => {
+            eprintln!("cannot copy shm buffer: {error}");
+            None
+        }
+        Err(error) => {
+            eprintln!("cannot access shm buffer: {error}");
+            None
+        }
     }
 }
 
@@ -60,11 +75,11 @@ pub(crate) struct ShmFrame {
     pub(crate) pixels: Vec<u8>,
 }
 
-pub(super) struct CopiedShm {
-    pub(super) width: u32,
-    pub(super) height: u32,
-    pub(super) format: vk::Format,
-    pub(super) pixels: Vec<u8>,
+pub(crate) struct CopiedShm {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) format: vk::Format,
+    pub(crate) pixels: Vec<u8>,
 }
 
 /// Copies a client shm buffer immediately. The pointer from

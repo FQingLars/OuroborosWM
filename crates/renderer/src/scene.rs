@@ -1,9 +1,10 @@
 //! Scene renderer: turns the renderer-independent [`Scene`] into Vulkan draws.
 //!
 //! Solid quads with either the built-in or a registered custom material,
-//! textured quads and atlas-backed text share one frame. Arbitrary indexed
-//! geometry still needs a dedicated renderer and is rejected instead of being
-//! silently skipped.
+//! arbitrary indexed `Custom` geometry, textured quads and atlas-backed text
+//! share one frame and one pipeline path. Batching only merges consecutive
+//! commands with identical pipeline/descriptor state; custom indexed geometry is
+//! promoted into the same vertex/index stream as quads.
 
 use std::collections::HashMap;
 
@@ -12,6 +13,7 @@ use ouroboroswm_core::Rect;
 
 use crate::offscreen::DrawBatch;
 use crate::text::{PlacedGlyph, TextRenderer};
+use crate::vulkan::PipelineBinding;
 use crate::{
     Color, DrawCommand, GraphicsPipeline, MaterialId, MaterialRegistry, OffscreenTarget,
     RenderedFrame, Scene, SpirvModule, TextureRenderer, Vertex, VulkanContext, VulkanError,
@@ -27,7 +29,15 @@ pub struct SceneRenderer<'a> {
     textures: TextureRenderer<'a>,
     text: TextRenderer<'a>,
     materials: MaterialRegistry,
-    custom: HashMap<MaterialId, GraphicsPipeline<'a>>,
+    custom: HashMap<MaterialId, CustomMaterial<'a>>,
+}
+
+/// Pipelines for one registered material. `text` carries the glyph-atlas
+/// descriptor set layout so `DrawCommand::Text` can bind the atlas at set 0,
+/// binding 0; `solid` has no descriptor sets for Quad/Custom geometry.
+struct CustomMaterial<'a> {
+    solid: GraphicsPipeline<'a>,
+    text: GraphicsPipeline<'a>,
 }
 
 impl std::fmt::Debug for SceneRenderer<'_> {
@@ -56,14 +66,18 @@ impl<'a> SceneRenderer<'a> {
         })
     }
 
-    /// Registers a custom SPIR-V material and builds its pipeline for the
+    /// Registers a custom SPIR-V material and builds its pipelines for the
     /// renderer's target format.
     ///
     /// Both modules must carry the shared [`Vertex`] contract at entry points
     /// named by `vertex_entry` and `fragment_entry`. The returned id can be used
-    /// in [`DrawCommand::Quad`]; an unknown id fails the frame with
-    /// [`VulkanError::UnknownMaterial`]. If pipeline creation fails, the
-    /// material is not left registered.
+    /// in [`DrawCommand::Quad`], [`DrawCommand::Custom`] and
+    /// [`DrawCommand::Text`]; an unknown id fails the frame with
+    /// [`VulkanError::UnknownMaterial`]. Text pipelines expose the glyph atlas
+    /// as a combined image sampler at set 0, binding 0, so a custom fragment
+    /// shader can sample glyph coverage; shaders that ignore it still render
+    /// (the glyph quads are then painted with the shader's own color). If
+    /// pipeline creation fails, the material is not left registered.
     pub fn register_material(
         &mut self,
         vertex_spv: &[u8],
@@ -76,15 +90,20 @@ impl<'a> SceneRenderer<'a> {
         let id = self
             .materials
             .register_stages(vertex, fragment, vertex_entry, fragment_entry)?;
-        let pipeline = {
+        let set_layout = self.textures.descriptor_set_layout();
+        let pipelines = {
             let material = self.materials.get(id)?;
-            self.solid
-                .context()
-                .create_pipeline(material, self.format())
+            let context = self.solid.context();
+            let format = self.format();
+            context.create_pipeline(material, format).and_then(|solid| {
+                context
+                    .create_pipeline_with_descriptor_layouts(material, format, &[set_layout])
+                    .map(|text| CustomMaterial { solid, text })
+            })
         };
-        match pipeline {
-            Ok(pipeline) => {
-                self.custom.insert(id, pipeline);
+        match pipelines {
+            Ok(pipelines) => {
+                self.custom.insert(id, pipelines);
                 Ok(id)
             }
             Err(error) => {
@@ -145,7 +164,8 @@ impl<'a> SceneRenderer<'a> {
 
         // First pass: rasterize and cache missing glyphs. The atlas is uploaded
         // once below, so no batch can reference a texture that is replaced
-        // while this frame is still being built.
+        // while this frame is still being built. Custom text materials are
+        // checked here so an unknown id fails the frame before any GPU work.
         let mut layouts: Vec<Option<Vec<PlacedGlyph>>> = Vec::with_capacity(commands.len());
         for command in &commands {
             match command {
@@ -156,10 +176,8 @@ impl<'a> SceneRenderer<'a> {
                     material,
                     ..
                 } => {
-                    if *material != self.material() {
-                        return Err(VulkanError::UnsupportedDrawCommand(
-                            "text with a non-basic material",
-                        ));
+                    if *material != self.material() && !self.custom.contains_key(material) {
+                        return Err(VulkanError::UnknownMaterial(*material));
                     }
                     layouts.push(Some(self.text.layout(*origin, text, *size)?));
                 }
@@ -168,7 +186,6 @@ impl<'a> SceneRenderer<'a> {
         }
         self.text.sync()?;
         let text_descriptor = self.text.descriptor_set()?;
-        let text_pipeline = self.text.pipeline();
 
         let mut batches: Vec<DrawBatch<'a>> = Vec::new();
         for (index, command) in commands.into_iter().enumerate() {
@@ -179,14 +196,7 @@ impl<'a> SceneRenderer<'a> {
                     material,
                     ..
                 } => {
-                    let pipeline = if material == self.material() {
-                        self.solid.binding()
-                    } else {
-                        match self.custom.get(&material) {
-                            Some(pipeline) => pipeline.binding(),
-                            None => return Err(VulkanError::UnknownMaterial(material)),
-                        }
-                    };
+                    let pipeline = self.solid_pipeline(material)?;
                     let mut vertices = Vec::new();
                     push_quad(&mut vertices, rect, color, width, height);
                     if vertices.is_empty() {
@@ -197,12 +207,13 @@ impl<'a> SceneRenderer<'a> {
                             if batch.descriptor_set.is_none()
                                 && batch.pipeline.pipeline == pipeline.pipeline =>
                         {
-                            batch.vertices.extend(vertices);
+                            batch.append(vertices, None)?;
                         }
                         _ => batches.push(DrawBatch {
                             pipeline,
                             descriptor_set: None,
                             vertices,
+                            indices: None,
                         }),
                     }
                 }
@@ -220,22 +231,26 @@ impl<'a> SceneRenderer<'a> {
                     }
                     match batches.last_mut() {
                         Some(batch) if batch.descriptor_set == Some(descriptor_set) => {
-                            batch.vertices.extend(vertices);
+                            batch.append(vertices, None)?;
                         }
                         _ => batches.push(DrawBatch {
                             pipeline: self.textures.pipeline().binding(),
                             descriptor_set: Some(descriptor_set),
                             vertices,
+                            indices: None,
                         }),
                     }
                 }
-                DrawCommand::Text { color, .. } => {
+                DrawCommand::Text {
+                    color, material, ..
+                } => {
                     let Some(glyphs) = layouts[index].take() else {
                         continue;
                     };
                     let Some(descriptor_set) = text_descriptor else {
                         continue;
                     };
+                    let pipeline = self.text_pipeline(material)?;
                     let mut vertices = Vec::new();
                     for glyph in glyphs {
                         push_textured_quad(
@@ -251,23 +266,116 @@ impl<'a> SceneRenderer<'a> {
                         continue;
                     }
                     match batches.last_mut() {
-                        Some(batch) if batch.descriptor_set == Some(descriptor_set) => {
-                            batch.vertices.extend(vertices);
+                        Some(batch)
+                            if batch.descriptor_set == Some(descriptor_set)
+                                && batch.pipeline.pipeline == pipeline.pipeline =>
+                        {
+                            batch.append(vertices, None)?;
                         }
                         _ => batches.push(DrawBatch {
-                            pipeline: text_pipeline,
+                            pipeline,
                             descriptor_set: Some(descriptor_set),
                             vertices,
+                            indices: None,
                         }),
                     }
                 }
-                DrawCommand::Custom { .. } => {
-                    return Err(VulkanError::UnsupportedDrawCommand("custom geometry"));
+                DrawCommand::Custom {
+                    vertices,
+                    indices,
+                    material,
+                    ..
+                } => {
+                    // An empty vertex or index list has no topology to draw;
+                    // skipping matches empty Quad/Text semantics.
+                    if vertices.is_empty() || indices.is_empty() {
+                        continue;
+                    }
+                    let pipeline = self.solid_pipeline(material)?;
+                    let vertices = custom_vertices(&vertices, &indices, width, height)?;
+                    match batches.last_mut() {
+                        Some(batch)
+                            if batch.descriptor_set.is_none()
+                                && batch.pipeline.pipeline == pipeline.pipeline =>
+                        {
+                            batch.append(vertices, Some(&indices))?;
+                        }
+                        _ => batches.push(DrawBatch {
+                            pipeline,
+                            descriptor_set: None,
+                            vertices,
+                            indices: Some(indices),
+                        }),
+                    }
                 }
             }
         }
         Ok(batches)
     }
+
+    fn solid_pipeline(&self, material: MaterialId) -> Result<PipelineBinding<'a>, VulkanError> {
+        if material == self.material() {
+            Ok(self.solid.binding())
+        } else {
+            self.custom
+                .get(&material)
+                .map(|custom| custom.solid.binding())
+                .ok_or(VulkanError::UnknownMaterial(material))
+        }
+    }
+
+    fn text_pipeline(&self, material: MaterialId) -> Result<PipelineBinding<'a>, VulkanError> {
+        if material == self.material() {
+            Ok(self.text.pipeline())
+        } else {
+            self.custom
+                .get(&material)
+                .map(|custom| custom.text.binding())
+                .ok_or(VulkanError::UnknownMaterial(material))
+        }
+    }
+}
+
+/// Converts a custom command's logical pixel geometry into clip space and
+/// validates it before any Vulkan call. Positions use the same top-left scene
+/// coordinates as quads, so `Scene::translated`/`Scene::scaled` stay correct.
+fn custom_vertices(
+    vertices: &[Vertex],
+    indices: &[u32],
+    width: u32,
+    height: u32,
+) -> Result<Vec<Vertex>, VulkanError> {
+    for (index, vertex) in vertices.iter().enumerate() {
+        let finite = vertex.position.iter().all(|value| value.is_finite())
+            && vertex.uv.iter().all(|value| value.is_finite())
+            && vertex.color.iter().all(|value| value.is_finite());
+        if !finite {
+            return Err(VulkanError::InvalidCustomVertex(index));
+        }
+    }
+    for &index in indices {
+        let in_bounds = usize::try_from(index).is_ok_and(|index| index < vertices.len());
+        if !in_bounds {
+            return Err(VulkanError::IndexOutOfBounds {
+                index,
+                vertex_count: vertices.len(),
+            });
+        }
+    }
+
+    let width = width as f32;
+    let height = height as f32;
+    Ok(vertices
+        .iter()
+        .map(|vertex| Vertex {
+            position: [
+                2.0 * vertex.position[0] / width - 1.0,
+                2.0 * vertex.position[1] / height - 1.0,
+            ],
+            uv: vertex.uv,
+            color: vertex.color,
+        })
+        .collect())
 }
 
 fn push_quad(vertices: &mut Vec<Vertex>, rect: Rect, color: Color, width: u32, height: u32) {
@@ -316,7 +424,7 @@ fn push_textured_quad(
 mod tests {
     use super::SceneRenderer;
     use crate::{
-        Color, DrawCommand, MaterialId, OffscreenTarget, Scene, TextureId, VulkanContext,
+        Color, DrawCommand, MaterialId, OffscreenTarget, Scene, TextureId, Vertex, VulkanContext,
         VulkanError,
     };
     use ash::vk;
@@ -342,6 +450,25 @@ mod tests {
             rect,
             color,
             material: MaterialId::from_raw(0),
+            z,
+        }
+    }
+
+    fn custom_quad(rect: Rect, color: Color, material: MaterialId, z: i32) -> DrawCommand {
+        let color = [color.r, color.g, color.b, color.a];
+        let (left, top) = (rect.x, rect.y);
+        let (right, bottom) = (rect.x + rect.width, rect.y + rect.height);
+        let vertex = |position| Vertex {
+            position,
+            uv: [0.0, 0.0],
+            color,
+        };
+        DrawCommand::Custom {
+            vertices: [[left, top], [right, top], [right, bottom], [left, bottom]]
+                .map(vertex)
+                .to_vec(),
+            indices: vec![0, 1, 2, 0, 2, 3],
+            material,
             z,
         }
     }
@@ -520,22 +647,325 @@ mod tests {
     }
 
     #[test]
-    fn rejects_custom_commands() {
+    fn renders_custom_triangle_and_quad_in_scene_pixels() {
+        let Some(context) = context() else {
+            return;
+        };
+        let target = OffscreenTarget::new(&context, 16, 16, FORMAT).unwrap();
+        let renderer = SceneRenderer::new(&context, FORMAT).unwrap();
+
+        let triangle = DrawCommand::Custom {
+            vertices: vec![
+                Vertex {
+                    position: [0.0, 0.0],
+                    uv: [0.0, 0.0],
+                    color: [1.0, 0.0, 0.0, 1.0],
+                },
+                Vertex {
+                    position: [16.0, 0.0],
+                    uv: [1.0, 0.0],
+                    color: [1.0, 0.0, 0.0, 1.0],
+                },
+                Vertex {
+                    position: [0.0, 16.0],
+                    uv: [0.0, 1.0],
+                    color: [1.0, 0.0, 0.0, 1.0],
+                },
+            ],
+            indices: vec![0, 1, 2],
+            material: MaterialId::from_raw(0),
+            z: 0,
+        };
+        let mut scene = Scene::new();
+        scene.push(triangle);
+        let frame = renderer.render(&target, &scene, Color::BLACK).unwrap();
+        assert_rgba(frame.pixel_rgba(2, 2).unwrap(), [255, 0, 0, 255], 1);
+        assert_rgba(frame.pixel_rgba(12, 12).unwrap(), [0, 0, 0, 255], 1);
+
+        let mut scene = Scene::new();
+        scene.push(custom_quad(
+            Rect::new(4.0, 4.0, 8.0, 8.0),
+            Color::from_rgba8(0, 255, 0, 255),
+            MaterialId::from_raw(0),
+            0,
+        ));
+        let frame = renderer.render(&target, &scene, Color::BLACK).unwrap();
+        assert_rgba(frame.pixel_rgba(8, 8).unwrap(), [0, 255, 0, 255], 1);
+        // (5, 11) is only covered by the second indexed triangle, so a plain
+        // six-vertex draw would miss it.
+        assert_rgba(frame.pixel_rgba(5, 11).unwrap(), [0, 255, 0, 255], 1);
+        assert_rgba(frame.pixel_rgba(2, 2).unwrap(), [0, 0, 0, 255], 1);
+        assert_rgba(frame.pixel_rgba(13, 13).unwrap(), [0, 0, 0, 255], 1);
+    }
+
+    #[test]
+    fn custom_geometry_composes_in_z_order_with_quads_and_textures() {
+        let Some(context) = context() else {
+            return;
+        };
+        let target = OffscreenTarget::new(&context, 16, 16, FORMAT).unwrap();
+        let mut renderer = SceneRenderer::new(&context, FORMAT).unwrap();
+        let texture = checker_texture(&mut renderer);
+
+        let mut scene = Scene::new();
+        scene.push(DrawCommand::Texture {
+            rect: Rect::new(0.0, 0.0, 16.0, 16.0),
+            texture,
+            tint: Color::WHITE,
+            z: 0,
+        });
+        scene.push(custom_quad(
+            Rect::new(0.0, 0.0, 16.0, 16.0),
+            Color::from_rgba8(0, 255, 0, 255),
+            MaterialId::from_raw(0),
+            1,
+        ));
+        scene.push(quad(
+            Rect::new(0.0, 0.0, 8.0, 8.0),
+            Color::from_rgba8(0, 0, 255, 255),
+            2,
+        ));
+        let frame = renderer.render(&target, &scene, Color::BLACK).unwrap();
+        assert_rgba(frame.pixel_rgba(2, 2).unwrap(), [0, 0, 255, 255], 1);
+        assert_rgba(frame.pixel_rgba(12, 12).unwrap(), [0, 255, 0, 255], 1);
+    }
+
+    #[test]
+    fn empty_custom_geometry_is_skipped() {
         let Some(context) = context() else {
             return;
         };
         let target = OffscreenTarget::new(&context, 8, 8, FORMAT).unwrap();
         let renderer = SceneRenderer::new(&context, FORMAT).unwrap();
-        let mut custom_scene = Scene::new();
-        custom_scene.push(DrawCommand::Custom {
+        let mut scene = Scene::new();
+        // Empty vertices and indices, and empty on either side, are skipped
+        // without resolving the (unknown) material.
+        scene.push(DrawCommand::Custom {
             vertices: Vec::new(),
             indices: Vec::new(),
             material: MaterialId::from_raw(0),
             z: 0,
         });
+        scene.push(DrawCommand::Custom {
+            vertices: Vec::new(),
+            indices: vec![0],
+            material: MaterialId::from_raw(42),
+            z: 1,
+        });
+        scene.push(DrawCommand::Custom {
+            vertices: vec![Vertex {
+                position: [0.0, 0.0],
+                uv: [0.0, 0.0],
+                color: [1.0; 4],
+            }],
+            indices: Vec::new(),
+            material: MaterialId::from_raw(42),
+            z: 2,
+        });
+        let frame = renderer
+            .render(&target, &scene, Color::from_rgba8(4, 5, 6, 255))
+            .unwrap();
+        assert_rgba(frame.pixel_rgba(4, 4).unwrap(), [4, 5, 6, 255], 1);
+    }
+
+    #[test]
+    fn rejects_out_of_range_custom_indices() {
+        let Some(context) = context() else {
+            return;
+        };
+        let target = OffscreenTarget::new(&context, 8, 8, FORMAT).unwrap();
+        let renderer = SceneRenderer::new(&context, FORMAT).unwrap();
+        let mut scene = Scene::new();
+        scene.push(DrawCommand::Custom {
+            vertices: vec![
+                Vertex {
+                    position: [0.0, 0.0],
+                    uv: [0.0, 0.0],
+                    color: [1.0; 4],
+                },
+                Vertex {
+                    position: [8.0, 0.0],
+                    uv: [1.0, 0.0],
+                    color: [1.0; 4],
+                },
+                Vertex {
+                    position: [0.0, 8.0],
+                    uv: [0.0, 1.0],
+                    color: [1.0; 4],
+                },
+            ],
+            indices: vec![0, 1, 3],
+            material: MaterialId::from_raw(0),
+            z: 0,
+        });
         assert!(matches!(
-            renderer.render(&target, &custom_scene, Color::BLACK),
-            Err(VulkanError::UnsupportedDrawCommand("custom geometry"))
+            renderer.render(&target, &scene, Color::BLACK),
+            Err(VulkanError::IndexOutOfBounds {
+                index: 3,
+                vertex_count: 3
+            })
+        ));
+    }
+
+    #[test]
+    fn rejects_non_finite_custom_vertices() {
+        let Some(context) = context() else {
+            return;
+        };
+        let target = OffscreenTarget::new(&context, 8, 8, FORMAT).unwrap();
+        let renderer = SceneRenderer::new(&context, FORMAT).unwrap();
+        let mut scene = Scene::new();
+        scene.push(DrawCommand::Custom {
+            vertices: vec![
+                Vertex {
+                    position: [f32::NAN, 0.0],
+                    uv: [0.0, 0.0],
+                    color: [1.0; 4],
+                },
+                Vertex {
+                    position: [8.0, 0.0],
+                    uv: [1.0, 0.0],
+                    color: [1.0; 4],
+                },
+                Vertex {
+                    position: [0.0, 8.0],
+                    uv: [0.0, 1.0],
+                    color: [1.0; 4],
+                },
+            ],
+            indices: vec![0, 1, 2],
+            material: MaterialId::from_raw(0),
+            z: 0,
+        });
+        assert!(matches!(
+            renderer.render(&target, &scene, Color::BLACK),
+            Err(VulkanError::InvalidCustomVertex(0))
+        ));
+    }
+
+    #[test]
+    fn rejects_unknown_material_on_custom_geometry() {
+        let Some(context) = context() else {
+            return;
+        };
+        let target = OffscreenTarget::new(&context, 8, 8, FORMAT).unwrap();
+        let renderer = SceneRenderer::new(&context, FORMAT).unwrap();
+        let mut scene = Scene::new();
+        scene.push(custom_quad(
+            Rect::new(0.0, 0.0, 8.0, 8.0),
+            Color::WHITE,
+            MaterialId::from_raw(99),
+            0,
+        ));
+        assert!(matches!(
+            renderer.render(&target, &scene, Color::BLACK),
+            Err(VulkanError::UnknownMaterial(id)) if id == MaterialId::from_raw(99)
+        ));
+    }
+
+    #[test]
+    fn custom_geometry_uses_the_custom_material_pipeline() {
+        let Some(context) = context() else {
+            return;
+        };
+        let target = OffscreenTarget::new(&context, 16, 16, FORMAT).unwrap();
+        let mut renderer = SceneRenderer::new(&context, FORMAT).unwrap();
+        let custom = renderer
+            .register_material(CUSTOM_VERTEX_SPV, CUSTOM_FRAGMENT_SPV, "main", "main")
+            .unwrap();
+        let mut scene = Scene::new();
+        scene.push(custom_quad(
+            Rect::new(0.0, 0.0, 16.0, 16.0),
+            Color::from_rgba8(10, 20, 30, 255),
+            custom,
+            0,
+        ));
+        let frame = renderer.render(&target, &scene, Color::BLACK).unwrap();
+        // The custom fragment shader rotates RGB: (10, 20, 30) -> (30, 10, 20).
+        assert_rgba(frame.pixel_rgba(8, 8).unwrap(), [30, 10, 20, 255], 1);
+    }
+
+    #[test]
+    fn custom_geometry_batches_with_quads_of_the_same_material() {
+        let Some(context) = context() else {
+            return;
+        };
+        let renderer = SceneRenderer::new(&context, FORMAT).unwrap();
+        let mut scene = Scene::new();
+        scene.push(quad(Rect::new(0.0, 0.0, 8.0, 8.0), Color::WHITE, 0));
+        scene.push(custom_quad(
+            Rect::new(8.0, 8.0, 8.0, 8.0),
+            Color::WHITE,
+            MaterialId::from_raw(0),
+            1,
+        ));
+
+        let batches = renderer.batches(&scene, 16, 16).unwrap();
+        assert_eq!(batches.len(), 1, "same material must stay in one batch");
+        assert_eq!(batches[0].vertices.len(), 10);
+        assert_eq!(batches[0].draw_count(), 12);
+        let indices = batches[0].indices.as_ref().unwrap();
+        assert_eq!(indices[..6], [0, 1, 2, 3, 4, 5]);
+        assert_eq!(indices[6..], [6, 7, 8, 6, 8, 9]);
+    }
+
+    #[test]
+    fn text_accepts_a_custom_material_and_binds_the_glyph_atlas() {
+        let Some(context) = context() else {
+            return;
+        };
+        let target = OffscreenTarget::new(&context, 96, 48, FORMAT).unwrap();
+        let mut renderer = SceneRenderer::new(&context, FORMAT).unwrap();
+        let custom = renderer
+            .register_material(CUSTOM_VERTEX_SPV, CUSTOM_FRAGMENT_SPV, "main", "main")
+            .unwrap();
+        let mut scene = Scene::new();
+        scene.push(DrawCommand::Text {
+            origin: Point::new(4.0, 4.0),
+            text: "Z".into(),
+            size: 28.0,
+            color: Color::from_rgba8(255, 0, 0, 255),
+            material: custom,
+            z: 0,
+        });
+        let frame = renderer.render(&target, &scene, Color::BLACK).unwrap();
+
+        // custom.frag ignores the atlas and outputs (b, r, g) of the vertex
+        // color, so the glyph quads are painted green.
+        let mut green = 0;
+        for y in 0..48 {
+            for x in 0..96 {
+                let [red, green_channel, blue, _] = frame.pixel_rgba(x, y).unwrap();
+                if green_channel > 200 && red < 64 && blue < 64 {
+                    green += 1;
+                }
+            }
+        }
+        assert!(
+            green > 20,
+            "expected custom-material text pixels, got {green}"
+        );
+    }
+
+    #[test]
+    fn rejects_unknown_material_on_text() {
+        let Some(context) = context() else {
+            return;
+        };
+        let target = OffscreenTarget::new(&context, 32, 32, FORMAT).unwrap();
+        let renderer = SceneRenderer::new(&context, FORMAT).unwrap();
+        let mut scene = Scene::new();
+        scene.push(DrawCommand::Text {
+            origin: Point::new(0.0, 0.0),
+            text: "X".into(),
+            size: 16.0,
+            color: Color::WHITE,
+            material: MaterialId::from_raw(99),
+            z: 0,
+        });
+        assert!(matches!(
+            renderer.render(&target, &scene, Color::BLACK),
+            Err(VulkanError::UnknownMaterial(id)) if id == MaterialId::from_raw(99)
         ));
     }
 

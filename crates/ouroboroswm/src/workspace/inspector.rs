@@ -24,6 +24,8 @@ pub(super) struct InspectorUi {
     pub(super) filter: String,
     /// True while the filter editor owns the keyboard.
     pub(super) filtering: bool,
+    /// Maximum in-memory undo entries for inspector edits.
+    pub(super) undo_limit: usize,
 }
 
 pub(super) struct InspectorEdit {
@@ -103,7 +105,11 @@ impl Workspace {
             previous,
             next: value.clone(),
         });
-        if self.history.len() > 128 {
+        let limit = self
+            .inspector
+            .as_ref()
+            .map_or(128, |inspector| inspector.undo_limit);
+        while self.history.len() > limit {
             self.history.remove(0);
         }
         self.redo.clear();
@@ -584,10 +590,11 @@ impl Workspace {
             | AttributeKind::String
             | AttributeKind::Int
             | AttributeKind::Float
-            | AttributeKind::Asset => {
+            | AttributeKind::Asset
+            | AttributeKind::List
+            | AttributeKind::Map => {
                 return self.begin_inspector_edit(object, &name, &current);
             }
-            _ => return Ok(false),
         };
         self.set_inspector_attribute(object, &name, next)?;
         Ok(true)
@@ -602,7 +609,7 @@ impl Workspace {
         let buffer = match current {
             serde_json::Value::String(text) => text.clone(),
             serde_json::Value::Number(number) => number.to_string(),
-            _ => String::new(),
+            _ => serde_json::to_string(current).unwrap_or_default(),
         };
         let Some(inspector) = self.inspector.as_mut() else {
             return Ok(false);
@@ -794,6 +801,7 @@ impl Workspace {
             show_computed: false,
             filter: String::new(),
             filtering: false,
+            undo_limit: undo_limit_from(std::env::var("OUROBOROSWM_UNDO_LIMIT").ok().as_deref()),
         });
         self.refresh_inspector()
     }
@@ -1056,6 +1064,24 @@ pub(crate) fn parse_edit_value(
                 Err("expected a finite number".to_owned())
             }
         }
+        AttributeKind::List => {
+            let value: serde_json::Value = serde_json::from_str(buffer)
+                .map_err(|error| format!("expected a JSON array: {error}"))?;
+            if value.is_array() {
+                Ok(value)
+            } else {
+                Err("expected a JSON array".to_owned())
+            }
+        }
+        AttributeKind::Map => {
+            let value: serde_json::Value = serde_json::from_str(buffer)
+                .map_err(|error| format!("expected a JSON object: {error}"))?;
+            if value.is_object() {
+                Ok(value)
+            } else {
+                Err("expected a JSON object".to_owned())
+            }
+        }
         _ => Err("this attribute is not text editable".to_owned()),
     }
 }
@@ -1069,4 +1095,11 @@ fn compact_value(value: &serde_json::Value) -> String {
     } else {
         text
     }
+}
+
+/// Parses `OUROBOROSWM_UNDO_LIMIT`; invalid or absent uses 128.
+pub(crate) fn undo_limit_from(raw: Option<&str>) -> usize {
+    raw.and_then(|value| value.trim().parse::<usize>().ok())
+        .filter(|value| *value > 0)
+        .map_or(128, |value| value.min(10_000))
 }

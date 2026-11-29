@@ -699,6 +699,70 @@ end
 -- Rust types can be added to this table without touching the Rust bridge.
 local layout_rules = {}
 
+-- Layer-shell exclusive zones are policy, so the reservation lives here rather
+-- than in Rust. Each layer with `exclusive_zone > 0` reserves its edge (explicit
+-- `exclusive_edge`, or the edge implied by its anchors) plus the matching margin.
+local function layer_insets(objects)
+    local inset = { top = 0, bottom = 0, left = 0, right = 0 }
+    local edges = { "top", "bottom", "left", "right" }
+    local function reserved_edge(attributes)
+        local explicit = attributes.exclusive_edge or ""
+        for _, edge in ipairs(edges) do
+            if explicit == edge then
+                return edge
+            end
+        end
+        local anchors = attributes.anchors or ""
+        local present = {}
+        local count = 0
+        local only = nil
+        for edge in string.gmatch(anchors, "[^|]+") do
+            present[edge] = true
+            count = count + 1
+            only = edge
+        end
+        if count == 1 then
+            return only
+        end
+        if count == 3 then
+            for _, edge in ipairs(edges) do
+                if not present[edge] then
+                    return edge
+                end
+            end
+        end
+        return nil
+    end
+    for _, object in ipairs(objects) do
+        if object.type == "layer" and object.visible then
+            local zone = tonumber(object.attributes.exclusive_zone or 0) or 0
+            if zone > 0 then
+                local edge = reserved_edge(object.attributes)
+                if edge then
+                    local margin = tonumber(object.attributes["margin_" .. edge] or 0) or 0
+                    inset[edge] = math.max(inset[edge], zone + margin)
+                end
+            end
+        end
+    end
+    return inset
+end
+
+local function window_frame(ctx)
+    local inset = layer_insets(ctx.objects)
+    local gap = config.layout.gap
+    local top = math.max(config.panel.height, inset.top) + gap
+    local bottom = ctx.height - inset.bottom
+    local left = inset.left
+    local right = ctx.width - inset.right
+    return {
+        x = left,
+        y = top,
+        width = math.max(0, right - left),
+        height = math.max(48, bottom - top - gap),
+    }
+end
+
 layout_rules.root = function(object, ctx)
     return rect(object, 0, 0, ctx.width, ctx.height)
 end
@@ -734,15 +798,9 @@ layout_rules["workspace-bar"] = function(object, ctx)
 end
 
 layout_rules.window = function(object, ctx)
-    local top = config.panel.height + config.layout.gap
     if object.attributes.maximized then
-        return rect(
-            object,
-            0,
-            top,
-            ctx.width,
-            math.max(48, ctx.height - top - config.layout.gap)
-        )
+        local frame = window_frame(ctx)
+        return rect(object, frame.x, frame.y, frame.width, frame.height)
     end
     if config.layout.window_mode == "tile" then
         -- Collected and placed as a group by `layout` below.
@@ -752,22 +810,22 @@ layout_rules.window = function(object, ctx)
     return rect(object, current.x, current.y, current.width, current.height)
 end
 
-local function tile_windows(windows, ctx, top)
+local function tile_windows(windows, ctx)
     local result = {}
     local count = #windows
     if count == 0 then
         return result
     end
+    local frame = window_frame(ctx)
     local gap = config.layout.gap
-    local width = (ctx.width - gap * (count + 1)) / count
-    local height = ctx.height - top - gap * 2
+    local width = (frame.width - gap * (count + 1)) / count
     for index, object in ipairs(windows) do
         table.insert(result, rect(
             object,
-            gap + (index - 1) * (width + gap),
-            top + gap,
+            frame.x + gap + (index - 1) * (width + gap),
+            frame.y,
             width,
-            height
+            frame.height
         ))
     end
     return result
@@ -796,7 +854,7 @@ function layout(ctx)
     end
 
     if config.layout.window_mode == "tile" then
-        for _, placed in ipairs(tile_windows(windows, ctx, panel_thickness)) do
+        for _, placed in ipairs(tile_windows(windows, ctx)) do
             table.insert(result, placed)
         end
     end

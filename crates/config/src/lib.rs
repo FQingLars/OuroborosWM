@@ -44,6 +44,9 @@ pub enum ConfigError {
 }
 
 /// A sandboxed Lua state.
+/// Version of the Lua-facing `wm` API. Bump on breaking API changes.
+pub const LUA_API_VERSION: u32 = 1;
+
 pub struct ConfigRuntime {
     lua: Lua,
     budget: Arc<AtomicI64>,
@@ -115,6 +118,7 @@ impl ConfigRuntime {
         let logs = Arc::new(Mutex::new(Vec::new()));
         let wm = lua.create_table()?;
         wm.set("version", env!("CARGO_PKG_VERSION"))?;
+        wm.set("api_version", LUA_API_VERSION)?;
 
         let logs_for_log = Arc::clone(&logs);
         wm.set(
@@ -628,5 +632,12 @@ mod tests {
             config.current().eval("return leaked").unwrap(),
             json!(false)
         );
+    }
+
+    #[test]
+    fn exposes_the_lua_api_version() {
+        let runtime = ConfigRuntime::new().unwrap();
+        let version: u32 = runtime.eval("wm.api_version").unwrap().as_u64().unwrap() as u32;
+        assert_eq!(version, super::LUA_API_VERSION);
     }
 }

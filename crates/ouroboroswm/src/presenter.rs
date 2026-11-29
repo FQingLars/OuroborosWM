@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 
 use ouroboroswm_core::{ObjectId, Rect};
 use ouroboroswm_renderer::{
-    Color, DamageTracker, Scene, SceneRenderer, Swapchain, TextureId, VulkanContext, VulkanError,
+    Color, DamageTracker, DrawCommand, Scene, SceneRenderer, Swapchain, TextureId, VulkanContext,
+    VulkanError,
 };
 
 use crate::compositor::Protocol;
@@ -64,6 +65,7 @@ impl FrameStats {
 
 pub(crate) struct Presenter {
     textures: HashMap<ObjectId, TextureId>,
+    dnd_texture: Option<TextureId>,
     cursor_visible: bool,
     damage: DamageTracker,
     last_cursor: Option<(f64, f64)>,
@@ -78,6 +80,7 @@ impl Default for Presenter {
     fn default() -> Self {
         Self {
             textures: HashMap::new(),
+            dnd_texture: None,
             cursor_visible: false,
             damage: DamageTracker::new(),
             last_cursor: None,
@@ -97,6 +100,7 @@ impl Presenter {
     /// Drops texture handles after the renderer itself was recreated.
     pub(crate) fn clear_textures(&mut self) {
         self.textures.clear();
+        self.dnd_texture = None;
     }
 
     /// Forces the next frame, e.g. after a swapchain or config rebuild.
@@ -167,7 +171,9 @@ impl Presenter {
         }
 
         self.upload_pending(renderer, protocol);
+        self.upload_dnd_icon(renderer, protocol);
         let mut scene = self.build_scene(renderer, protocol, desktop)?;
+        self.add_dnd_icon(&mut scene, renderer, protocol, desktop);
         self.add_cursor(&mut scene, renderer, protocol, desktop);
         let commands = scene.len();
 
@@ -213,6 +219,56 @@ impl Presenter {
                 Err(error) => eprintln!("cannot upload client frame: {error}"),
             }
         }
+    }
+
+    fn upload_dnd_icon(&mut self, renderer: &mut SceneRenderer<'_>, protocol: &mut Protocol) {
+        if let Some(frame) = protocol.state.dnd_icon_frame.take() {
+            match renderer.textures_mut().upload(
+                frame.width,
+                frame.height,
+                frame.format,
+                &frame.pixels,
+            ) {
+                Ok(texture) => {
+                    if let Some(old) = self.dnd_texture.replace(texture) {
+                        renderer.textures_mut().remove(old);
+                    }
+                }
+                Err(error) => eprintln!("cannot upload drag icon: {error}"),
+            }
+        }
+        if protocol.state.dnd_icon.is_none()
+            && let Some(old) = self.dnd_texture.take()
+        {
+            renderer.textures_mut().remove(old);
+        }
+    }
+
+    fn add_dnd_icon(
+        &self,
+        scene: &mut Scene,
+        renderer: &SceneRenderer<'_>,
+        protocol: &Protocol,
+        desktop: &DesktopConfig,
+    ) {
+        let (Some(texture), Some(_)) = (self.dnd_texture, protocol.state.dnd_icon.as_ref()) else {
+            return;
+        };
+        let Some((width, height)) = renderer.textures().texture_size(texture) else {
+            return;
+        };
+        let scale = desktop.scale.max(f64::EPSILON) as f32;
+        scene.push(DrawCommand::Texture {
+            rect: Rect::new(
+                protocol.state.cursor.0 as f32,
+                protocol.state.cursor.1 as f32,
+                width as f32 / scale,
+                height as f32 / scale,
+            ),
+            texture,
+            tint: Color::WHITE,
+            z: i32::MAX - 1,
+        });
     }
 
     /// Builds the shared global scene without the compositor cursor.

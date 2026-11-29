@@ -3,7 +3,8 @@
 //! It speaks the same newline-delimited JSON protocol as the built-in overlay:
 //! `tree`, `get`, `set`, `reset`, `ping`. Edits go through the compositor's
 //! inline `User` cascade and are autosaved there, so this client never writes
-//! `user.json` itself.
+//! `user.json` itself. Undo/redo is local to this GUI and only covers edits the
+//! GUI itself sent.
 
 use std::path::PathBuf;
 
@@ -11,10 +12,9 @@ mod app;
 mod ipc;
 
 use app::InspectorApp;
-use ipc::IpcClient;
 
 fn main() -> eframe::Result<()> {
-    let socket = match socket_argument() {
+    let startup = match startup_socket() {
         Ok(socket) => socket,
         Err(error) => {
             eprintln!("{error}");
@@ -31,11 +31,13 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "OuroborosWM Inspector",
         options,
-        Box::new(move |_cc| Ok(Box::new(InspectorApp::new(IpcClient::spawn(socket))))),
+        Box::new(move |_cc| Ok(Box::new(InspectorApp::new(startup)))),
     )
 }
 
-fn socket_argument() -> Result<PathBuf, String> {
+/// `Some` only for an explicit `--socket` or `OUROBOROSWM_INSPECTOR_SOCKET`;
+/// otherwise the GUI opens on its connect screen.
+fn startup_socket() -> Result<Option<PathBuf>, String> {
     let mut args = std::env::args().skip(1);
     let mut socket = None;
     while let Some(argument) = args.next() {
@@ -48,12 +50,18 @@ fn socket_argument() -> Result<PathBuf, String> {
             }
             "--help" | "-h" => {
                 return Err("usage: ouroboroswm-inspector [--socket PATH]\n\
-                     defaults to $OUROBOROSWM_INSPECTOR_SOCKET or \
-                     $XDG_RUNTIME_DIR/ouroboroswm-inspector.sock"
+                     defaults to $OUROBOROSWM_INSPECTOR_SOCKET; without either the\n\
+                     GUI starts on a connect screen (prefilled with\n\
+                     $XDG_RUNTIME_DIR/ouroboroswm-inspector.sock)"
                     .to_owned());
             }
             other => return Err(format!("unknown argument: {other}")),
         }
     }
-    Ok(socket.unwrap_or_else(ipc::default_socket))
+    match socket {
+        Some(socket) => ipc::normalize_socket_path(&socket.to_string_lossy())
+            .map(Some)
+            .ok_or_else(|| "socket path is empty".to_owned()),
+        None => Ok(ipc::env_socket()),
+    }
 }

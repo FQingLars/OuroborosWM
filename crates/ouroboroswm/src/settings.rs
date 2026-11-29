@@ -10,13 +10,25 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use serde::Deserialize;
 use serde_json::Value;
 
 pub const CONFIG_DIR: &str = "ouroboroswm";
 pub const CONFIG_FILE: &str = "init.lua";
 pub const OVERRIDES_FILE: &str = "user.json";
+pub const OVERRIDES_VERSION: u32 = 1;
 pub const CONFIG_ENV: &str = "OUROBOROSWM_CONFIG";
 pub const AUTOSAVE_DEBOUNCE: Duration = Duration::from_millis(300);
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum StoredOverrides {
+    Versioned {
+        version: u32,
+        values: BTreeMap<String, BTreeMap<String, Value>>,
+    },
+    Legacy(BTreeMap<String, BTreeMap<String, Value>>),
+}
 
 /// Base config and the sidecar file with inspector overrides.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,10 +87,21 @@ impl Overrides {
     pub fn load(path: &Path) -> Result<Self, String> {
         match fs::read_to_string(path) {
             Ok(source) => {
-                let values: BTreeMap<String, BTreeMap<String, Value>> =
-                    serde_json::from_str(&source).map_err(|error| {
-                        format!("invalid overrides {}: {error}", path.display())
-                    })?;
+                let stored: StoredOverrides = serde_json::from_str(&source)
+                    .map_err(|error| format!("invalid overrides {}: {error}", path.display()))?;
+                let values = match stored {
+                    StoredOverrides::Versioned { version, values } => {
+                        if version > OVERRIDES_VERSION {
+                            return Err(format!(
+                                "unsupported overrides version {version} in {} (expected <= {OVERRIDES_VERSION})",
+                                path.display()
+                            ));
+                        }
+                        values
+                    }
+                    // Version 0 files were written as a bare path -> properties map.
+                    StoredOverrides::Legacy(values) => values,
+                };
                 Ok(Self {
                     values,
                     dirty_since: None,
@@ -147,7 +170,11 @@ impl Overrides {
             fs::create_dir_all(parent)?;
         }
         let temp = path.with_extension("json.tmp");
-        let bytes = serde_json::to_vec_pretty(&self.values)
+        let payload = serde_json::json!({
+            "version": OVERRIDES_VERSION,
+            "values": self.values,
+        });
+        let bytes = serde_json::to_vec_pretty(&payload)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         fs::write(&temp, bytes)?;
         fs::rename(&temp, path)?;
@@ -184,7 +211,7 @@ impl ConfigInput {
 
 #[cfg(test)]
 mod tests {
-    use super::{AUTOSAVE_DEBOUNCE, ConfigPaths, Overrides, load_source};
+    use super::{AUTOSAVE_DEBOUNCE, ConfigPaths, OVERRIDES_VERSION, Overrides, load_source};
     use serde_json::json;
     use std::fs;
     use std::path::Path;
@@ -266,6 +293,53 @@ mod tests {
         let dir = temp_dir("malformed");
         let path = dir.join("user.json");
         fs::write(&path, "not json").unwrap();
+        assert!(Overrides::load(&path).is_err());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn overrides_are_saved_with_a_schema_version() {
+        let dir = temp_dir("versioned");
+        let path = dir.join("user.json");
+        let mut overrides = Overrides::default();
+        overrides.set("panel", "background", json!("#112233"));
+        overrides.save_now(&path).unwrap();
+
+        let stored: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(stored["version"], json!(OVERRIDES_VERSION));
+        assert_eq!(stored["values"]["panel"]["background"], json!("#112233"));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn legacy_unversioned_overrides_still_load() {
+        let dir = temp_dir("legacy");
+        let path = dir.join("user.json");
+        fs::write(&path, r##"{"panel":{"background":"#112233"}}"##).unwrap();
+        let loaded = Overrides::load(&path).unwrap();
+        assert_eq!(
+            loaded
+                .get("panel")
+                .and_then(|props| props.get("background")),
+            Some(&json!("#112233"))
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn future_override_versions_are_rejected() {
+        let dir = temp_dir("future");
+        let path = dir.join("user.json");
+        fs::write(
+            &path,
+            serde_json::to_string(&json!({
+                "version": OVERRIDES_VERSION + 1,
+                "values": {},
+            }))
+            .unwrap(),
+        )
+        .unwrap();
         assert!(Overrides::load(&path).is_err());
         fs::remove_dir_all(dir).unwrap();
     }

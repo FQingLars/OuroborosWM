@@ -49,7 +49,7 @@ use self::inspector::{InspectorChange, InspectorUi};
 use self::scene_builder::first_panel;
 
 #[allow(unused_imports)]
-pub(crate) use self::inspector::parse_edit_value;
+pub(crate) use self::inspector::{parse_edit_value, undo_limit_from};
 #[allow(unused_imports)]
 pub(crate) use self::scene_builder::borders;
 #[cfg(test)]
@@ -598,7 +598,15 @@ impl Workspace {
         if outcome.close {
             self.close_requests.push(target);
         }
+        let relayout = !outcome.windows.is_empty();
         self.apply_window_actions(outcome.windows)?;
+        if relayout
+            && let Some(root) = self.tree.object(self.root).ok().map(|node| node.rect())
+            && root.width > 0.0
+            && root.height > 0.0
+        {
+            self.relayout(root.width, root.height)?;
+        }
         Ok(result)
     }
 
@@ -957,6 +965,41 @@ impl Workspace {
             self.dispatch_window_restore(object)?;
         }
         Ok(())
+    }
+
+    /// Assigns a collision-free name to a client window and applies overrides
+    /// for the resulting path. Auto names use `window:<app_id>` with `#N`
+    /// suffixes, so several windows of one application do not share edits.
+    pub(crate) fn assign_window_name(
+        &mut self,
+        object: ObjectId,
+        app_id: &str,
+    ) -> Result<(), Box<dyn Error>> {
+        let current = self.names.get(&object).cloned();
+        if current
+            .as_deref()
+            .is_some_and(|name| !name.starts_with("window:"))
+        {
+            return Ok(());
+        }
+        let base = format!(
+            "window:{}",
+            if app_id.is_empty() { "window" } else { app_id }
+        );
+        let mut candidate = base.clone();
+        let mut suffix = 2;
+        while self
+            .names
+            .iter()
+            .any(|(id, name)| *id != object && name == &candidate)
+        {
+            candidate = format!("{base}#{suffix}");
+            suffix += 1;
+        }
+        if current.as_deref() == Some(candidate.as_str()) {
+            return Ok(());
+        }
+        self.name_object(object, candidate)
     }
 
     /// Flushes pending inspector edits after the autosave debounce.

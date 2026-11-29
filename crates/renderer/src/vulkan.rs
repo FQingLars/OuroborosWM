@@ -783,6 +783,12 @@ pub enum VulkanError {
     BufferSizeMismatch { expected: u64, actual: usize },
     #[error("vertex count does not fit in a Vulkan draw call")]
     VertexCountOverflow,
+    #[error("index count does not fit in a Vulkan draw call")]
+    IndexCountOverflow,
+    #[error("index {index} is outside the {vertex_count}-vertex buffer")]
+    IndexOutOfBounds { index: u32, vertex_count: usize },
+    #[error("custom vertex {0} contains a non-finite component")]
+    InvalidCustomVertex(usize),
     #[error("offscreen frame is too large")]
     FrameTooLarge,
 }

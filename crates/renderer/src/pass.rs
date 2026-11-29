@@ -13,8 +13,9 @@ use crate::vulkan::{VulkanContext, VulkanError};
 pub(crate) struct RecordedFrame<'a> {
     context: &'a VulkanContext,
     framebuffers: Vec<vk::Framebuffer>,
-    // Vertex buffers must stay alive until the submission completes.
+    // Vertex and index buffers must stay alive until the submission completes.
     _vertex_buffers: Vec<Option<HostBuffer<'a>>>,
+    _index_buffers: Vec<Option<HostBuffer<'a>>>,
 }
 
 impl Drop for RecordedFrame<'_> {
@@ -55,6 +56,7 @@ pub(crate) fn record_scene<'a>(
 
     let mut framebuffers = Vec::with_capacity(batches.len());
     let mut vertex_buffers = Vec::with_capacity(batches.len());
+    let mut index_buffers = Vec::with_capacity(batches.len());
     for batch in batches {
         let attachments = [view];
         let framebuffer_info = vk::FramebufferCreateInfo::default()
@@ -104,6 +106,41 @@ pub(crate) fn record_scene<'a>(
             Some(buffer)
         };
         vertex_buffers.push(vertex_buffer);
+
+        let index_buffer = match batch.indices.as_deref() {
+            Some(indices) if !indices.is_empty() => {
+                // SAFETY: `u32` has no padding and the slice is valid for the
+                // duration of `write`.
+                let bytes = unsafe {
+                    std::slice::from_raw_parts(
+                        indices.as_ptr().cast::<u8>(),
+                        std::mem::size_of_val(indices),
+                    )
+                };
+                let size = match u64::try_from(bytes.len()) {
+                    Ok(size) => size,
+                    Err(_) => {
+                        destroy_framebuffers(context, &framebuffers);
+                        return Err(VulkanError::IndexCountOverflow);
+                    }
+                };
+                match HostBuffer::new(context, size, vk::BufferUsageFlags::INDEX_BUFFER) {
+                    Ok(buffer) => {
+                        if let Err(error) = buffer.write(bytes) {
+                            destroy_framebuffers(context, &framebuffers);
+                            return Err(error);
+                        }
+                        Some(buffer)
+                    }
+                    Err(error) => {
+                        destroy_framebuffers(context, &framebuffers);
+                        return Err(error);
+                    }
+                }
+            }
+            _ => None,
+        };
+        index_buffers.push(index_buffer);
     }
 
     let result = record_inner(
@@ -114,6 +151,7 @@ pub(crate) fn record_scene<'a>(
         batches,
         &framebuffers,
         &vertex_buffers,
+        &index_buffers,
         clear,
         final_layout,
         range,
@@ -124,6 +162,7 @@ pub(crate) fn record_scene<'a>(
             context,
             framebuffers,
             _vertex_buffers: vertex_buffers,
+            _index_buffers: index_buffers,
         }),
         Err(error) => {
             destroy_framebuffers(context, &framebuffers);
@@ -141,6 +180,7 @@ fn record_inner(
     batches: &[DrawBatch<'_>],
     framebuffers: &[vk::Framebuffer],
     vertex_buffers: &[Option<HostBuffer<'_>>],
+    index_buffers: &[Option<HostBuffer<'_>>],
     clear: Color,
     final_layout: vk::ImageLayout,
     range: vk::ImageSubresourceRange,
@@ -253,7 +293,19 @@ fn record_inner(
                 let vertex_count = u32::try_from(batch.vertices.len())
                     .map_err(|_| VulkanError::VertexCountOverflow)?;
                 device.cmd_bind_vertex_buffers(command_buffer, 0, &[vertex_buffer.buffer], &[0]);
-                device.cmd_draw(command_buffer, vertex_count, 1, 0, 0);
+                if let Some(index_buffer) = &index_buffers[index] {
+                    let index_count = u32::try_from(batch.draw_count())
+                        .map_err(|_| VulkanError::IndexCountOverflow)?;
+                    device.cmd_bind_index_buffer(
+                        command_buffer,
+                        index_buffer.buffer,
+                        0,
+                        vk::IndexType::UINT32,
+                    );
+                    device.cmd_draw_indexed(command_buffer, index_count, 1, 0, 0, 0);
+                } else {
+                    device.cmd_draw(command_buffer, vertex_count, 1, 0, 0);
+                }
             }
             device.cmd_end_render_pass(command_buffer);
         }
