@@ -1,0 +1,208 @@
+use super::*;
+
+impl Protocol {
+    pub(crate) fn new(desktop: &DesktopConfig, copy_shm: bool) -> Result<Self, Box<dyn Error>> {
+        Self::new_with_output(desktop, copy_shm, None)
+    }
+
+    /// Output frontends always need client shm frames copied into textures.
+    /// Keep this separate from [`Protocol::new`] so a presentation path cannot
+    /// accidentally build a protocol frontend that drops every buffer.
+    #[allow(dead_code)] // covered by `output_protocols_copy_client_shm_buffers`
+    pub(crate) fn new_for_output(
+        desktop: &DesktopConfig,
+        output_info: Option<OutputInfo>,
+    ) -> Result<Self, Box<dyn Error>> {
+        Self::new_with_output(desktop, true, output_info)
+    }
+
+    /// Creates the protocol frontend with an explicit hardware output. The
+    /// headless and windowed modes keep using [`Protocol::new`].
+    pub(crate) fn new_with_output(
+        desktop: &DesktopConfig,
+        copy_shm: bool,
+        output_info: Option<OutputInfo>,
+    ) -> Result<Self, Box<dyn Error>> {
+        let outputs: Vec<OutputInfo> = output_info.into_iter().collect();
+        Self::new_multi_output(desktop, copy_shm, &outputs)
+    }
+
+    /// Creates the protocol frontend with one `wl_output` global per output.
+    ///
+    /// `desktop` is normalized to the bounding box of the output viewports, so
+    /// the Lua layout and hit-testing see one shared global desktop. An empty
+    /// slice keeps the headless single-output default.
+    pub(crate) fn new_multi_output(
+        desktop: &DesktopConfig,
+        copy_shm: bool,
+        outputs: &[OutputInfo],
+    ) -> Result<Self, Box<dyn Error>> {
+        let desktop = normalize_desktop(desktop, outputs);
+        let workspace = Workspace::new(&desktop)?;
+        Self::new_inner(&desktop, copy_shm, outputs, workspace, None, None)
+    }
+
+    /// Creates a frontend driven by a real config file and persisted overrides.
+    pub(crate) fn new_configured(
+        desktop: &DesktopConfig,
+        copy_shm: bool,
+        output_info: Option<OutputInfo>,
+        source: String,
+        paths: &ConfigPaths,
+        overrides: Overrides,
+    ) -> Result<Self, Box<dyn Error>> {
+        let outputs: Vec<OutputInfo> = output_info.into_iter().collect();
+        Self::new_configured_multi(desktop, copy_shm, &outputs, source, paths, overrides)
+    }
+
+    /// Config-file frontend with one `wl_output` global per output.
+    pub(crate) fn new_configured_multi(
+        desktop: &DesktopConfig,
+        copy_shm: bool,
+        outputs: &[OutputInfo],
+        source: String,
+        paths: &ConfigPaths,
+        overrides: Overrides,
+    ) -> Result<Self, Box<dyn Error>> {
+        let desktop = normalize_desktop(desktop, outputs);
+        let asset_root = paths.base.parent().map(Path::to_path_buf);
+        let workspace = Workspace::with_source_and_assets(
+            &desktop,
+            &source,
+            overrides,
+            Some(paths.overrides.clone()),
+            asset_root,
+        )?;
+        let modified = std::fs::metadata(&paths.base)
+            .and_then(|metadata| metadata.modified())
+            .ok();
+        Self::new_inner(
+            &desktop,
+            copy_shm,
+            outputs,
+            workspace,
+            Some(paths.base.clone()),
+            modified,
+        )
+    }
+
+    fn new_inner(
+        desktop: &DesktopConfig,
+        copy_shm: bool,
+        outputs: &[OutputInfo],
+        workspace: Workspace,
+        config_path: Option<PathBuf>,
+        config_modified: Option<SystemTime>,
+    ) -> Result<Self, Box<dyn Error>> {
+        let display: Display<State> = Display::new()?;
+        let dh = display.handle();
+
+        let compositor_state = CompositorState::new::<State>(&dh);
+        let layouts: Vec<OutputInfo> = if outputs.is_empty() {
+            vec![headless_output(desktop)]
+        } else {
+            outputs.to_vec()
+        };
+        let mut output_entries = Vec::with_capacity(layouts.len());
+        for info in layouts {
+            let output = Output::new(
+                info.name.clone(),
+                PhysicalProperties {
+                    size: Size::<i32, Raw>::new(info.physical_size.0, info.physical_size.1),
+                    subpixel: Subpixel::Unknown,
+                    make: info.make.clone(),
+                    model: info.model.clone(),
+                    serial_number: "0".into(),
+                },
+            );
+            output.change_current_state(
+                Some(Mode {
+                    size: Size::<i32, Physical>::new(info.width, info.height),
+                    refresh: info.refresh.max(1),
+                }),
+                Some(Transform::Normal),
+                None,
+                None,
+            );
+            output.create_global::<State>(&dh);
+            let rect = info.rect();
+            output_entries.push(OutputEntry { info, rect, output });
+        }
+        let shm_state = ShmState::new::<State>(
+            &dh,
+            vec![wl_shm::Format::Argb8888, wl_shm::Format::Xrgb8888],
+        );
+        let xdg_shell_state = XdgShellState::new::<State>(&dh);
+        let layer_shell_state = WlrLayerShellState::new::<State>(&dh);
+        PointerConstraintsState::new::<State>(&dh);
+        // Required so XWayland can associate its rendering `wl_surface` with
+        // the X11 window the XWM manages.
+        let xwayland_shell_state = XWaylandShellState::new::<State>(&dh);
+        // Text-input v3 and the matching input-method v2 global. Registering
+        // both is what makes the routing protocol-correct: Smithay forwards an
+        // input method's commit_string / preedit_string / delete_surrounding_text
+        // to the focused text-input client, and the client's surrounding text,
+        // content hints, cursor rectangle and text-change cause back to the
+        // input method. Keyboard focus drives enter/leave itself.
+        TextInputManagerState::new::<State>(&dh);
+        InputMethodManagerState::new::<State, _>(&dh, |_client| true);
+        let screencopy = ScreencopyState::new::<State>(&dh);
+        let mut seat_state = SeatState::new();
+        let mut seat = seat_state.new_wl_seat(&dh, "seat0");
+        let keyboard = seat.add_keyboard(XkbConfig::default(), 200, 25)?;
+        let pointer = seat.add_pointer();
+
+        let state = State {
+            compositor_state,
+            xdg_shell_state,
+            layer_shell_state,
+            shm_state,
+            screencopy,
+            seat_state,
+            seat,
+            keyboard,
+            pointer,
+            workspace,
+            outputs: output_entries,
+            windows: HashMap::new(),
+            layers: HashMap::new(),
+            toplevels: HashMap::new(),
+            pending: Vec::new(),
+            copy_shm,
+            cursor: (0.0, 0.0),
+            popup_grab: None,
+            constraints: HashMap::new(),
+            text_input_focus: FocusState::default(),
+            xwayland_shell_state,
+            xwayland: XWaylandState::default(),
+            dirty: false,
+        };
+        if std::env::var_os("OUROBOROSWM_INPUT_DEBUG").is_some() {
+            state.workspace.debug_objects();
+        }
+        let listener = ListeningSocket::bind_auto("wayland", 1..33)?;
+
+        Ok(Self {
+            display,
+            listener,
+            state,
+            desktop: desktop.clone(),
+            serial: 1,
+            start: Instant::now(),
+            config_path,
+            config_modified,
+            reloaded: false,
+            consumed_keys: HashSet::new(),
+            inspector_pressed: false,
+            lua_pressed: None,
+            pointer_capture: None,
+            lua_keys: HashSet::new(),
+            alt_pressed: false,
+            ctrl_pressed: false,
+            shift_pressed: false,
+            configured_size: None,
+            xwayland_host: None,
+            dirty: true,
+        })
+    }
+}
