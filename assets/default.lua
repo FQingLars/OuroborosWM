@@ -132,6 +132,9 @@ local launcher_commands = {
     { label = "Terminal", command = "terminal", argv = { "kitty" }, icon = "icon-terminal" },
     { label = "Files", command = "files", argv = { "thunar" }, icon = "icon-files" },
     { label = "Browser", command = "browser", argv = { "firefox" }, icon = "icon-browser" },
+    { label = "Editor", command = "editor", argv = { "kate" }, icon = "icon-files" },
+    { label = "Settings", command = "settings", argv = { "systemsettings" }, icon = "icon-files" },
+    { label = "Calculator", command = "calculator", argv = { "kcalc" }, icon = "icon-terminal" },
 }
 
 -- Launcher modal geometry, shared by draw, hit-testing and layout. The card
@@ -1379,13 +1382,18 @@ function ui()
             -- live rect, so a narrow output shrinks the cards instead of
             -- letting them escape the card.
             local inner = math.max(0, width - padding * 2)
-            local card_width = math.max(1, (inner - gap * (count - 1)) / count)
+            local columns = math.min(count, 3)
+            local rows = math.max(1, math.ceil(count / columns))
+            local card_width = math.max(1, (inner - gap * (columns - 1)) / columns)
+            local available = math.max(0, height - title_height - footer_height - padding)
             local card_height = math.min(
                 a.item_height or launcher_metrics.item_height,
-                math.max(76, height - title_height - footer_height - padding)
+                math.max(76, (available - gap * (rows - 1)) / rows)
             )
-            local available = math.max(0, height - title_height - footer_height - padding)
-            local card_y = title_height + math.max(0, (available - card_height) / 2)
+            local grid_height = rows * card_height + gap * (rows - 1)
+            local grid_width = columns * card_width + gap * (columns - 1)
+            local start_x = padding + math.max(0, (inner - grid_width) / 2)
+            local grid_y = title_height + math.max(0, (available - grid_height) / 2)
             local icon_size = math.max(
                 18,
                 math.min(
@@ -1395,7 +1403,10 @@ function ui()
                 )
             )
             for index, entry in ipairs(launcher_commands) do
-                local card_x = padding + (index - 1) * (card_width + gap)
+                local column = (index - 1) % columns
+                local row = math.floor((index - 1) / columns)
+                local card_x = start_x + column * (card_width + gap)
+                local card_y = grid_y + row * (card_height + gap)
                 local hovered = launcher_hover == index
                 local pressed = launcher_pressed == index
                 local fill = "#2b2b40"
@@ -1429,7 +1440,7 @@ function ui()
                 -- 24 px builtin icon does not float in an empty card.
                 local tile = math.min(card_width - 16, math.max(36, icon_size + 20))
                 local tile_x = card_x + (card_width - tile) / 2
-                local tile_y = card_y + 22
+                local tile_y = card_y + 14
                 push_rounded(
                     cmds,
                     tile_x,
@@ -1451,7 +1462,7 @@ function ui()
                         z = 3,
                     }
                 end
-                local label_y = card_y + card_height - 42
+                local label_y = card_y + card_height - 38
                 local label = fit_text(entry.label, card_width - 12, size)
                 cmds[#cmds + 1] = {
                     text = label,
@@ -1466,7 +1477,7 @@ function ui()
                     text = hint,
                     x = card_x
                         + (card_width - approximate_text_width(hint, size - 2)) / 2,
-                    y = label_y + size + 4,
+                    y = label_y + size + 3,
                     size = size - 2,
                     color = a.hint_color or "#6c7086",
                     z = 3,
@@ -1873,6 +1884,17 @@ function ui()
             -- consumed only while a dropdown/menu is open.
             if key == 1 and (launcher_open or session_open) then
                 return { consume = true, windows = close_overlays({}) }
+            end
+            -- Super (left/right) toggles the application launcher.
+            if key == 125 or key == 126 then
+                local windows = close_session_menu({})
+                launcher_open = not launcher_open
+                launcher_hover = nil
+                launcher_pressed = nil
+                if launcher_id ~= nil then
+                    windows[#windows + 1] = { id = launcher_id, visible = launcher_open }
+                end
+                return { consume = true, windows = windows }
             end
             if not event.alt then
                 return false

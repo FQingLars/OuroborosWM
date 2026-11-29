@@ -428,6 +428,30 @@ fn default_panel_widgets_do_not_overlap() {
 }
 
 #[test]
+fn super_toggles_the_launcher_without_a_focused_window() {
+    let mut workspace = super::Workspace::new(&desktop()).unwrap();
+    let launcher = workspace
+        .tree
+        .preorder()
+        .into_iter()
+        .find(|id| workspace.object_name(*id) == Some("launcher"))
+        .expect("default launcher");
+    assert!(!workspace.tree.object(launcher).unwrap().visible());
+    assert!(
+        workspace
+            .dispatch_key(EventKind::KeyDown, 125, 0.0, 0.0, false, false)
+            .unwrap()
+    );
+    assert!(workspace.tree.object(launcher).unwrap().visible());
+    assert!(
+        workspace
+            .dispatch_key(EventKind::KeyDown, 125, 0.0, 0.0, false, false)
+            .unwrap()
+    );
+    assert!(!workspace.tree.object(launcher).unwrap().visible());
+}
+
+#[test]
 fn menu_button_toggles_the_launcher_object() {
     let mut workspace = super::Workspace::new(&desktop()).unwrap();
     let menu = workspace
