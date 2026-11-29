@@ -18,7 +18,7 @@ use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use crate::compositor::Protocol;
 use crate::cursor;
 use crate::screencopy::{capture_bounds, deliver_frame, render_capture};
-use crate::workspace::{ChildDraw, DesktopConfig, WindowDraw, quad};
+use crate::workspace::{ChildDraw, DesktopConfig, WindowDraw, Workspace, quad};
 
 /// Scene plus the outputs that need a new frame.
 pub(crate) struct PreparedFrame {
@@ -125,6 +125,19 @@ impl Presenter {
         self.cursor_meta = None;
         self.cursor_scale = 0.0;
         self.cursor_failed = false;
+    }
+
+    /// Invalidates every GPU handle after the renderer was recreated.
+    ///
+    /// `TextureId`/`MaterialId` are owned by one `SceneRenderer`. Keeping them
+    /// after hotplug or VT resume makes the first frame fail with
+    /// `TextureNotFound`/`UnknownMaterial` and the display stays black. Reset
+    /// the workspace caches and force one full frame.
+    pub(crate) fn on_renderer_recreated(&mut self, workspace: &mut Workspace) {
+        self.clear_textures();
+        workspace.reset_images();
+        workspace.reset_materials();
+        self.invalidate_full();
     }
 
     /// Forces the next frame, e.g. after a swapchain or config rebuild.

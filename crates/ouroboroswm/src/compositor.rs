@@ -124,7 +124,11 @@ pub fn run(
     loop {
         protocol.poll_config()?;
         protocol.state.workspace.autosave_tick()?;
-        protocol.poll()?;
+        if let Err(error) = protocol.poll() {
+            // One misbehaving client (bad object id, invalid buffer) must not
+            // terminate the compositor; the other clients keep running.
+            eprintln!("Wayland dispatch failed: {error}");
+        }
         protocol.poll_xwayland();
 
         if let Some(path) = capture {

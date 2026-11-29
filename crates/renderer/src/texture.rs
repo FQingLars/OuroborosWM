@@ -13,7 +13,8 @@ use crate::gpu::{HostBuffer, bytes_per_pixel, find_memory_type, validate_extent}
 use crate::vulkan::{GraphicsPipeline, VulkanContext, VulkanError};
 use crate::{Color, Material, MaterialId, OffscreenTarget, RenderedFrame, SpirvModule, Vertex};
 
-const MAX_TEXTURES: u32 = 64;
+const INITIAL_TEXTURE_CAPACITY: u32 = 64;
+const MAX_TEXTURE_CAPACITY: u32 = 16_384;
 
 /// Opaque handle to a GPU texture owned by a [`TextureRenderer`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -44,6 +45,7 @@ pub struct TextureRenderer<'a> {
     textures: HashMap<TextureId, GpuTexture<'a>>,
     sampler: vk::Sampler,
     descriptor_pool: vk::DescriptorPool,
+    pool_capacity: u32,
     pipeline: GraphicsPipeline<'a>,
     set_layout: vk::DescriptorSetLayout,
     context: &'a VulkanContext,
@@ -88,21 +90,13 @@ impl<'a> TextureRenderer<'a> {
                 }
             };
 
-        let pool_size = vk::DescriptorPoolSize {
-            ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
-            descriptor_count: MAX_TEXTURES,
-        };
-        let pool_info = vk::DescriptorPoolCreateInfo::default()
-            .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
-            .max_sets(MAX_TEXTURES)
-            .pool_sizes(std::slice::from_ref(&pool_size));
         // SAFETY: pool info is valid.
-        let descriptor_pool = match unsafe { device.create_descriptor_pool(&pool_info, None) } {
+        let descriptor_pool = match create_descriptor_pool(context, INITIAL_TEXTURE_CAPACITY) {
             Ok(pool) => pool,
             Err(error) => {
                 // SAFETY: objects belong to this device.
                 unsafe { device.destroy_descriptor_set_layout(set_layout, None) };
-                return Err(VulkanError::vk("create texture descriptor pool", error));
+                return Err(error);
             }
         };
 
@@ -137,6 +131,7 @@ impl<'a> TextureRenderer<'a> {
             textures: HashMap::new(),
             sampler,
             descriptor_pool,
+            pool_capacity: INITIAL_TEXTURE_CAPACITY,
             pipeline,
             set_layout,
             context,
@@ -165,8 +160,11 @@ impl<'a> TextureRenderer<'a> {
                 actual: data.len(),
             });
         }
-        if self.textures.len() >= MAX_TEXTURES as usize {
-            return Err(VulkanError::TextureLimitReached);
+        if self.textures.len() >= self.pool_capacity as usize {
+            // Per-surface textures (toplevel + every subsurface) plus images and
+            // the cursor reach 64 quickly. Grow the descriptor pool instead of
+            // turning a window black.
+            self.grow_pool()?;
         }
         let id = TextureId(self.next_id);
         self.next_id = self
@@ -445,30 +443,77 @@ impl<'a> TextureRenderer<'a> {
         result
     }
 
+    /// Rebuilds the descriptor pool with twice the capacity and re-points every
+    /// live texture at a descriptor set from the new pool.
+    ///
+    /// Allocation happens before any texture is mutated, so a driver failure
+    /// leaves the current pool and all handles intact.
+    fn grow_pool(&mut self) -> Result<(), VulkanError> {
+        if self.pool_capacity >= MAX_TEXTURE_CAPACITY {
+            return Err(VulkanError::TextureLimitReached);
+        }
+        let capacity = self
+            .pool_capacity
+            .saturating_mul(2)
+            .min(MAX_TEXTURE_CAPACITY);
+        let new_pool = create_descriptor_pool(self.context, capacity)?;
+        let device = self.context.device();
+
+        let ids: Vec<TextureId> = self.textures.keys().copied().collect();
+        let mut new_sets = Vec::with_capacity(ids.len());
+        for id in &ids {
+            let texture = self
+                .textures
+                .get(id)
+                .expect("texture ids were collected from this map");
+            match allocate_descriptor_set_from(
+                self.context,
+                new_pool,
+                self.set_layout,
+                self.sampler,
+                texture.view,
+            ) {
+                Ok(set) => new_sets.push(set),
+                Err(error) => {
+                    // SAFETY: freeing the pool also frees every set allocated
+                    // from it; no texture has been re-pointed yet.
+                    unsafe { device.destroy_descriptor_pool(new_pool, None) };
+                    return Err(error);
+                }
+            }
+        }
+
+        let mut old_sets = Vec::with_capacity(new_sets.len());
+        for (id, set) in ids.into_iter().zip(new_sets) {
+            let texture = self
+                .textures
+                .get_mut(&id)
+                .expect("texture ids were collected from this map");
+            old_sets.push(texture.descriptor_set);
+            texture.descriptor_set = set;
+            texture.pool = new_pool;
+        }
+        let old_pool = std::mem::replace(&mut self.descriptor_pool, new_pool);
+        self.pool_capacity = capacity;
+        // SAFETY: every old set was freed from the old pool before destroying it.
+        unsafe {
+            device.free_descriptor_sets(old_pool, &old_sets).ok();
+            device.destroy_descriptor_pool(old_pool, None);
+        }
+        Ok(())
+    }
+
     fn allocate_descriptor_set(
         &self,
         view: vk::ImageView,
     ) -> Result<vk::DescriptorSet, VulkanError> {
-        let device = self.context.device();
-        let layouts = [self.set_layout];
-        let allocate_info = vk::DescriptorSetAllocateInfo::default()
-            .descriptor_pool(self.descriptor_pool)
-            .set_layouts(&layouts);
-        // SAFETY: the pool and layout are owned by this renderer.
-        let descriptor_set = unsafe { device.allocate_descriptor_sets(&allocate_info) }
-            .map_err(|error| VulkanError::vk("allocate texture descriptor set", error))?[0];
-        let image_info = [vk::DescriptorImageInfo::default()
-            .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
-            .image_view(view)
-            .sampler(self.sampler)];
-        let write = vk::WriteDescriptorSet::default()
-            .dst_set(descriptor_set)
-            .dst_binding(0)
-            .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
-            .image_info(&image_info);
-        // SAFETY: `descriptor_set` was allocated from this pool and the view is live.
-        unsafe { device.update_descriptor_sets(std::slice::from_ref(&write), &[]) };
-        Ok(descriptor_set)
+        allocate_descriptor_set_from(
+            self.context,
+            self.descriptor_pool,
+            self.set_layout,
+            self.sampler,
+            view,
+        )
     }
 
     /// Renders one textured quad (or any vertex list) into `target`.
@@ -534,6 +579,52 @@ impl<'a> TextureRenderer<'a> {
     pub fn remove(&mut self, id: TextureId) -> bool {
         self.textures.remove(&id).is_some()
     }
+}
+
+fn create_descriptor_pool(
+    context: &VulkanContext,
+    capacity: u32,
+) -> Result<vk::DescriptorPool, VulkanError> {
+    let pool_size = vk::DescriptorPoolSize {
+        ty: vk::DescriptorType::COMBINED_IMAGE_SAMPLER,
+        descriptor_count: capacity,
+    };
+    let pool_info = vk::DescriptorPoolCreateInfo::default()
+        .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
+        .max_sets(capacity)
+        .pool_sizes(std::slice::from_ref(&pool_size));
+    // SAFETY: pool info is valid.
+    unsafe { context.device().create_descriptor_pool(&pool_info, None) }
+        .map_err(|error| VulkanError::vk("create texture descriptor pool", error))
+}
+
+fn allocate_descriptor_set_from(
+    context: &VulkanContext,
+    pool: vk::DescriptorPool,
+    layout: vk::DescriptorSetLayout,
+    sampler: vk::Sampler,
+    view: vk::ImageView,
+) -> Result<vk::DescriptorSet, VulkanError> {
+    let device = context.device();
+    let layouts = [layout];
+    let allocate_info = vk::DescriptorSetAllocateInfo::default()
+        .descriptor_pool(pool)
+        .set_layouts(&layouts);
+    // SAFETY: the pool and layout are owned by the caller.
+    let descriptor_set = unsafe { device.allocate_descriptor_sets(&allocate_info) }
+        .map_err(|error| VulkanError::vk("allocate texture descriptor set", error))?[0];
+    let image_info = [vk::DescriptorImageInfo::default()
+        .image_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+        .image_view(view)
+        .sampler(sampler)];
+    let write = vk::WriteDescriptorSet::default()
+        .dst_set(descriptor_set)
+        .dst_binding(0)
+        .descriptor_type(vk::DescriptorType::COMBINED_IMAGE_SAMPLER)
+        .image_info(&image_info);
+    // SAFETY: `descriptor_set` was allocated from this pool and the view is live.
+    unsafe { device.update_descriptor_sets(std::slice::from_ref(&write), &[]) };
+    Ok(descriptor_set)
 }
 
 struct GpuTexture<'a> {
@@ -876,24 +967,21 @@ mod tests {
     }
 
     #[test]
-    fn enforces_the_texture_limit_and_recovers_after_remove() {
+    fn grows_the_texture_pool_beyond_the_initial_capacity() {
         let Some(context) = context() else {
             return;
         };
         let mut renderer = TextureRenderer::new(&context, FORMAT).unwrap();
         let pixel = [255, 255, 255, 255];
         let mut ids = Vec::new();
-        for _ in 0..super::MAX_TEXTURES {
+        for _ in 0..super::INITIAL_TEXTURE_CAPACITY + 2 {
             ids.push(
                 renderer
                     .upload(1, 1, vk::Format::R8G8B8A8_UNORM, &pixel)
                     .unwrap(),
             );
         }
-        assert!(matches!(
-            renderer.upload(1, 1, vk::Format::R8G8B8A8_UNORM, &pixel),
-            Err(VulkanError::TextureLimitReached)
-        ));
+        assert_eq!(renderer.len(), ids.len());
         assert!(renderer.remove(ids[0]));
         assert!(
             renderer

@@ -424,7 +424,11 @@ impl DrmApp {
                 self.presenter.clear_textures();
                 self.presenter.invalidate_full();
             }
-            self.protocol.poll()?;
+            if let Err(error) = self.protocol.poll() {
+                // A malformed client request must never tear down the whole
+                // VT session. Log and keep serving the remaining clients.
+                eprintln!("Wayland dispatch failed: {error}");
+            }
             self.protocol.poll_xwayland();
 
             if self.paused {
@@ -564,6 +568,10 @@ impl DrmApp {
 
         let old_gpu = self.gpu.take();
         let old_targets = std::mem::replace(&mut self.targets, targets);
+        // The new `Gpu` owns a fresh renderer: every old TextureId/MaterialId is
+        // invalid and must be recreated before the next frame.
+        self.presenter
+            .on_renderer_recreated(&mut self.protocol.state.workspace);
         self.gpu = Some(gpu);
         self.connectors = connectors;
         self.requested_modes = requested_modes;
@@ -762,11 +770,10 @@ impl DrmApp {
         }
         self.paused = true;
         self.gpu = None;
-        // The renderer (and every TextureId) is gone; image handles must be
-        // re-uploaded into the renderer created on resume.
-        self.protocol.state.workspace.reset_images();
-        self.presenter.clear_textures();
-        self.presenter.invalidate_full();
+        // The renderer (and every TextureId/MaterialId) is gone; handles must be
+        // recreated in the renderer built on resume.
+        self.presenter
+            .on_renderer_recreated(&mut self.protocol.state.workspace);
         self.input.suspend();
         self.release_displays();
         self.session.suspend();

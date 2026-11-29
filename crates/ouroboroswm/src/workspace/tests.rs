@@ -2928,6 +2928,17 @@ fn ensure_images_upload_once_and_reupload_after_reset() {
 }
 
 #[test]
+fn reset_materials_drops_renderer_local_ids() {
+    let mut workspace = super::Workspace::new(&desktop()).unwrap();
+    workspace.material_ids.insert(
+        "fancy".to_owned(),
+        Some(ouroboroswm_renderer::MaterialId::from_raw(7)),
+    );
+    workspace.reset_materials();
+    assert!(workspace.material_ids.is_empty());
+}
+
+#[test]
 fn a_shadowed_toplevel_renders_its_child_content_and_crops_the_shadow() {
     use ouroboroswm_renderer::{
         Color, DEFAULT_FORMAT, DrawCommand, MaterialId, OffscreenTarget, SceneRenderer, TextureId,

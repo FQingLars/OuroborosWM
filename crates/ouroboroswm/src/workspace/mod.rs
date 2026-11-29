@@ -501,6 +501,15 @@ impl Workspace {
         self.warned.borrow_mut().clear();
     }
 
+    /// Drops `MaterialId` handles owned by the previous renderer.
+    ///
+    /// `TextureId` and `MaterialId` are renderer-local, so a renderer rebuilt
+    /// after hotplug or VT resume must not keep the old ids. The next
+    /// [`Workspace::ensure_materials`] re-registers every declared material.
+    pub fn reset_materials(&mut self) {
+        self.material_ids.clear();
+    }
+
     /// GPU texture of a declared image, if it uploaded successfully.
     #[must_use]
     pub fn image_texture(&self, name: &str) -> Option<TextureId> {
