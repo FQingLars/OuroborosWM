@@ -1,0 +1,26 @@
+[package]
+name = "ouroboroswm-inspector"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "ouroboroswm-inspector"
+path = "src/main.rs"
+
+[dependencies]
+eframe = { version = "0.37", default-features = false, features = [
+    "default_fonts",
+    "wgpu",
+    "wayland",
+    "x11",
+    "clipboard",
+    "links",
+] }
+egui = "0.37"
+ouroboroswm-inspect.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

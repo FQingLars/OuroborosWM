@@ -99,6 +99,8 @@ Cargo workspace. Не сваливай всё в один crate, но и не п
 - `ui` — Lua-мост декларативных типов/дерева/стилей: `wm.type`, `wm.spawn`,
   `wm.style`, `...ui()`, построение `StyleRuntime`. Не рендерит и не считает layout.
 - `shell` — панель, иконки, рамки, виджеты, оверлей инспектора.
+- `inspector-client` — отдельный GUI-клиент к JSON-lines IPC (eframe/egui,
+  только просмотр/редактирование, без доступа к ядру).
 - `ouroboroswm` (bin) — composition root: только сборка компонентов.
 
 Зависимости направлены внутрь: `shell -> inspect/style/wm-core`; `config ->
@@ -258,7 +260,10 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   escapes `%25/%2F/%3A/%23`), не `ObjectId`. `set`/`reset` идут через
   `set_inspector_attribute`/`reset_inspector_attribute` (inline + autosave) и
   применяются к сцене. Push-событий нет, клиент опрашивает `tree`;
-  `VIEW_FORMAT_VERSION=1` без гарантии совместимости.
+  `VIEW_FORMAT_VERSION=1` без гарантии совместимости. Отдельный GUI:
+  `cargo run -p ouroboroswm-inspector -- --socket PATH` (или env); он опрашивает
+  `tree` раз в 250 мс, редактирует через `set`/`reset`, autosave остаётся на
+  стороне композитора. Push-событий и undo в GUI пока нет.
 - **Hit-test: topmost = максимальный `(z, id)`.** `topmost_object` сортирует
   окна по `(z, id)`, поэтому явный `set_z` поднимает окно выше; при равном z
   побеждает более новый `ObjectId`. Не обходи дерево в другом месте. Клик по

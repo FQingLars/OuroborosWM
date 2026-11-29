@@ -216,3 +216,18 @@ timeout 6 env OUROBOROSWM_FRAME_STATS=1 \
 На одном выходе `full_frames` может совпадать с `frames`; пропуски выходов видны
 только при нескольких выходах и cursor-only damage. `--window` требует активную
 Wayland/X-сессию.
+
+## Смоук GUI-инспектора
+
+```sh
+cp assets/default.lua /tmp/opencode/gui.lua
+OUROBOROSWM_CONFIG=/tmp/opencode/gui.lua \
+OUROBOROSWM_INSPECTOR_SOCKET=/tmp/opencode/gui.sock \
+  target/debug/ouroboroswm --compositor &
+# дождаться сокета
+timeout 5 target/debug/ouroboroswm-inspector --socket /tmp/opencode/gui.sock
+```
+
+Окно должно открыться без паники; `timeout` завершает его с кодом 124. Клиент
+переподключается сам, если композитор перезапущен. Для проверки IPC без GUI
+используй Python-смоук выше.
