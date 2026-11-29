@@ -11,6 +11,7 @@
 mod behavior;
 mod config;
 mod error;
+mod session;
 mod style;
 
 pub use behavior::{
@@ -22,4 +23,5 @@ pub use config::{
     AppliedUi, UiConfig, UiImage, UiNode, UiStyleRule, UiVariable, builtin_image_bytes,
 };
 pub use error::UiError;
+pub use session::{SessionAction, SessionQueue, perform_session_action, session_action_argv};
 pub use style::{StyleMeta, StyleRuntime};

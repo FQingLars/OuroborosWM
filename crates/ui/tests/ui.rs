@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use ouroboroswm_core::{ObjectId, ObjectTree, Rect};
 use ouroboroswm_shell::Shell;
-use ouroboroswm_ui::{EventKind, KeyMods, UiConfig, UiDrawCommand};
+use ouroboroswm_ui::{EventKind, KeyMods, SessionAction, UiConfig, UiDrawCommand};
 use serde_json::{Value, json};
 
 fn tree_and_shell() -> (ObjectTree, Shell, ouroboroswm_core::ObjectId) {
@@ -110,17 +110,22 @@ fn rejects_bad_types_and_forward_parents() {
 #[test]
 fn default_config_declares_the_shell_ui() {
     let config = UiConfig::load(include_str!("../../../assets/default.lua")).unwrap();
-    assert_eq!(config.nodes.len(), 9);
+    assert_eq!(config.nodes.len(), 10);
 
     let (mut tree, mut shell, root) = tree_and_shell();
     let applied = config.apply(&mut tree, &mut shell, root).unwrap();
     let panel = applied.by_name["panel"];
-    let badge = applied.by_name["version-chip"];
     assert!(applied.by_name.contains_key("workspaces"));
     assert!(applied.by_name.contains_key("menu"));
     assert!(applied.by_name.contains_key("taskbar"));
     assert!(applied.by_name.contains_key("clock"));
     assert!(applied.by_name.contains_key("launcher"));
+    assert!(applied.by_name.contains_key("session"));
+    assert!(applied.by_name.contains_key("session-menu"));
+    assert!(
+        !applied.by_name.contains_key("version-chip"),
+        "the floating version chip belongs in the session menu footer"
+    );
 
     assert_eq!(
         shell.inspector().get(panel, "thickness").unwrap(),
@@ -131,11 +136,37 @@ fn default_config_declares_the_shell_ui() {
         panel_style.get("background").and_then(Value::as_str),
         Some("#1e1e2e")
     );
-    let badge_style = applied.styles.effective(badge).unwrap();
+
+    let menu = applied.by_name["session-menu"];
+    assert!(!tree.object(menu).unwrap().visible());
+}
+
+#[test]
+fn wm_session_queues_actions_for_the_compositor() {
+    let source = r#"
+        function ui()
+            wm.session("suspend")
+        end
+    "#;
+    let config = UiConfig::load(source).unwrap();
+    let (mut tree, mut shell, root) = tree_and_shell();
+    let applied = config.apply(&mut tree, &mut shell, root).unwrap();
     assert_eq!(
-        badge_style.get("color").and_then(Value::as_str),
-        Some("#11111b")
+        applied.behavior.take_session_actions(),
+        vec![SessionAction::Suspend]
     );
+    assert!(applied.behavior.take_session_actions().is_empty());
+}
+
+#[test]
+fn wm_session_rejects_unknown_actions_at_call_time() {
+    for action in ["shutdown", "halt", "", "Reboot"] {
+        let source = format!("function ui() wm.session({action:?}) end");
+        assert!(
+            UiConfig::load(&source).is_err(),
+            "wm.session({action:?}) must be rejected"
+        );
+    }
 }
 
 #[test]

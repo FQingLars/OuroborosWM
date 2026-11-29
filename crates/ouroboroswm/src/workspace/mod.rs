@@ -26,8 +26,8 @@ use ouroboroswm_style::{
     ComputedStyle, Layer, PropertyDefinition, Rule, Selector, StyleEngine, StyleSheet,
 };
 use ouroboroswm_ui::{
-    BehaviorOutcome, BehaviorRuntime, EventKind, KeyMods, StyleMeta, StyleRuntime, UiConfig,
-    UiDrawCommand, UiImage, WindowAction,
+    BehaviorOutcome, BehaviorRuntime, EventKind, KeyMods, SessionAction, StyleMeta, StyleRuntime,
+    UiConfig, UiDrawCommand, UiImage, WindowAction,
 };
 
 use crate::settings::Overrides;
@@ -1079,6 +1079,14 @@ impl Workspace {
     /// Object ids that returned `{ close = true }` since the last drain.
     pub fn take_close_requests(&mut self) -> Vec<ObjectId> {
         std::mem::take(&mut self.close_requests)
+    }
+
+    /// Session actions queued by Lua `wm.session` since the last drain.
+    ///
+    /// The compositor executes them from its poll loop, never inside a Lua
+    /// handler, so the panel menu can close before the machine goes down.
+    pub fn take_session_actions(&mut self) -> Vec<SessionAction> {
+        self.behavior.take_session_actions()
     }
 
     /// Applies an inspector-style inline edit and recomputes computed styles.

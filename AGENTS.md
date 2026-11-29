@@ -158,6 +158,17 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   null, stdout/stderr наследуются, отдельный reaper-поток ждёт `wait`, поэтому
   event loop не блокируется. Декларации лежат в `BehaviorRuntime` и доступны
   из `on_click`/`on_key_down`/`on_timer`.
+- **`wm.session` — фиксированный allowlist действий.** `wm.session(action)`
+  принимает только `logout`, `reboot`, `poweroff`, `suspend`; argv, unit'ы и
+  shell-строки из Lua не передаются. Неизвестное имя — ошибка вызова. Запрос
+  кладётся в `SessionQueue` (`crates/ui/src/session.rs`), общую для Lua-замыкания
+  и `BehaviorRuntime`; `Workspace::take_session_actions` отдаёт её
+  `Protocol::poll`, который и запускает команду на compositor-потоке. `logout`
+  идёт через `loginctl terminate-session "$XDG_SESSION_ID"` или self-`SIGTERM`,
+  а не `process::exit`, чтобы DRM/KMS восстановились штатным drop path;
+  `reboot`/`poweroff`/`suspend` — `systemctl` с фиксированным argv. Ошибки
+  запуска логируются, композитор не падает. В `--compositor`/`--capture`/
+  `--dump-frame` действий нет: нет ввода и presentation loop.
 - **`on_timer` — период, а не кадр.** `timer_interval` (мс, по умолчанию 1000)
   задаётся на типе, объекте или через `wm.behavior`; `on_timer` не всплывает.
   `nil`/`false` — обычный no-op (в отличие от `on_frame`), останавливает только
@@ -191,11 +202,19 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   `current_workspace`, клик по слоту вызывает `switch_workspace`; Shift+Tab
   передаётся как `event.shift` и листает стек назад. Maximize пересчитывается
   на resize через `layout_rules.window` по атрибуту `maximized`, без Rust-кода.
-- **Панель в `default.lua` — меню, workspace-bar, title, taskbar, clock.**
+- **Панель в `default.lua` — меню, workspace-bar, title, taskbar, clock,
+  session.**
   Слоты считает `panel_slots(width)`, поэтому на 1920 и на узких выходах виджеты
   не перекрываются (title/taskbar схлопываются в нулевую ширину, остальные
   остаются). `clock` — `on_timer` 1 с, метка живёт в Lua-upvalue, а не в
-  атрибуте, чтобы не писать `user.json` каждую минуту. `taskbar` строит элементы
+  атрибуте, чтобы не писать `user.json` каждую минуту. Кнопка питания
+  (`session-button`) закреплена в правом углу, часы стоят слева от неё, слоты
+  сжимаются на узких выходах; `session-menu` — обычный scene-объект под кнопкой
+  с пунктами Log out / Reboot / Shut down / Suspend, которые вызывают
+  `wm.session` с фиксированным именем. Версия OuroborosWM рисуется в футере меню,
+  отдельного `version-chip` на рабочем столе нет. Оба меню закрываются по `Esc`,
+  клику по панели/окну/рабочему столу, и не открываются одновременно.
+  `taskbar` строит элементы
   из `ctx.windows` в `draw` и переиспользует их rect'ы в `on_pointer_down`.
   `launcher` — обычный scene-объект (`visible=false`), меню-кнопка переключает
   его через `windows`-действие; пункты вызывают только объявленные имена
@@ -318,9 +337,17 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   вызывай `buffer.release()`: Smithay не увидит забранный буфер и не освободит
   его, клиент исчерпает shm-пул и зависнет после первых кадров.
 - **Рамка окна рисуется поверх текстуры.** Заголовок — `title_background` /
-  `title_color` / `title_height` из схемы `window` (по умолчанию 24 px), затем
-  `border_color` / `border_width`. Текстура клиента идёт под ними; не возвращай
-  старый порядок, иначе рамка и заголовок снова окажутся скрыты.
+  `title_color` / `title_height` из схемы `window` (тема ставит 30 px; fallback
+  Lua — `TITLEBAR_HEIGHT = 30`), затем `border_color` / `border_width`. Текстура
+  клиента идёт под ними; не возвращай старый порядок, иначе рамка и заголовок
+  снова окажутся скрыты.
+- **Titlebar-геометрия — одна функция на draw и hit-test.** `window_buttons(self)`
+  считает три 20 px контрола на общей базовой линии (4 px gap, 8 px отступ
+  справа); `push_window_icon` рисует иконки примитивами, а не глифами шрифта.
+  Заголовок центрируется по вертикали и обрезается `fit_text` до `x` первого
+  контрола. Полоса градиента заканчивается ровно на `title_height`; не добавляй
+  полупрозрачные hairline-квады поперёк заголовка и не рассинхронизируй
+  нарисованный rect с hitbox'ом.
 - **Ввод идёт через winit → evdev.** `window.rs::map_key` переводит
   `PhysicalKey::Code` в Linux-сканкоды, `map_button` — в `BTN_*`; неизвестные
   клавиши/кнопки игнорируются. Не привязывайся к `KeyCode` в compositor.

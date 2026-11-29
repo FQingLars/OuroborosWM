@@ -17,6 +17,7 @@ use crate::behavior::{
     BehaviorMap, BehaviorNode, BehaviorOverride, CommandTable, EventKind, UiMaterial,
     UiMaterialSpec, has_functions, parse_behavior, spawn_detached,
 };
+use crate::session::{SessionAction, SessionQueue};
 use crate::{BehaviorRuntime, StyleMeta, StyleRuntime, UiError};
 
 /// One object declared by `wm.spawn`.
@@ -114,6 +115,7 @@ pub struct UiConfig {
     materials: Vec<UiMaterial>,
     images: Vec<UiImage>,
     commands: CommandTable,
+    session: SessionQueue,
 }
 
 /// One declaration emitted by the Lua configuration.
@@ -326,7 +328,13 @@ impl UiConfig {
         };
         let state = Rc::new(RefCell::new(UiBuilder::default()));
         let commands = state.borrow().commands.clone();
-        install(&runtime, Rc::clone(&state), commands.clone())?;
+        let session = SessionQueue::default();
+        install(
+            &runtime,
+            Rc::clone(&state),
+            commands.clone(),
+            session.clone(),
+        )?;
         runtime.exec(source)?;
 
         let ui: Value = runtime.lua().globals().get("ui")?;
@@ -367,6 +375,7 @@ impl UiConfig {
             materials,
             images,
             commands,
+            session,
         })
     }
 
@@ -384,7 +393,7 @@ impl UiConfig {
     }
 
     /// Whether the source declared no types, objects, rules, variables,
-    /// materials or behavior functions.
+    /// materials, behavior functions, commands or session actions.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.types.is_empty()
@@ -399,6 +408,7 @@ impl UiConfig {
             && self.materials.is_empty()
             && self.images.is_empty()
             && self.commands.borrow().is_empty()
+            && self.session.is_empty()
     }
 
     /// Registers custom types, creates objects and computes their styles.
@@ -424,6 +434,7 @@ impl UiConfig {
             materials,
             images,
             commands,
+            session,
         } = self;
 
         for ty in types {
@@ -515,6 +526,7 @@ impl UiConfig {
                 global,
                 materials,
                 commands,
+                session,
             ),
             images,
         })
@@ -525,6 +537,7 @@ fn install(
     runtime: &ConfigRuntime,
     state: Rc<RefCell<UiBuilder>>,
     commands: CommandTable,
+    session: SessionQueue,
 ) -> Result<(), UiError> {
     let lua = runtime.lua();
     let wm: Table = lua.globals().get("wm")?;
@@ -669,6 +682,23 @@ fn install(
                 ))
             })?;
             spawn_detached(argv).map_err(lua_error)
+        })?,
+    )?;
+
+    // `wm.session` is an allowlist too: the config names one fixed action and
+    // never supplies an argv. Requests are queued and executed by the
+    // compositor after the current dispatch, so closing a menu item and
+    // powering the machine off are separate steps.
+    wm.set(
+        "session",
+        lua.create_function(move |_, action: String| {
+            let parsed = SessionAction::parse(&action).ok_or_else(|| {
+                lua_error(format!(
+                    "unknown session action `{action}`; expected logout, reboot, poweroff or suspend"
+                ))
+            })?;
+            session.request(parsed);
+            Ok(())
         })?,
     )?;
 

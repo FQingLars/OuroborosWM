@@ -55,9 +55,11 @@ local panel_metrics = {
     workspace_slot = 26,
     workspace_count = 9,
     clock_width = 84,
+    session_width = 36,
     title_width = 170,
     taskbar_min_width = 120,
     gap = 10,
+    session_gap = 6,
 }
 
 local function panel_slots(width)
@@ -67,10 +69,11 @@ local function panel_slots(width)
     local menu = { x = m.padding, y = 4, width = m.menu_width, height = inner }
 
     local workspace_x = menu.x + menu.width + m.gap
-    local clock_space = m.clock_width + m.padding
+    local session_space = m.session_width + m.padding
+    local clock_space = m.clock_width + m.session_gap + session_space
     local workspace_width = math.min(
         m.workspace_slot * m.workspace_count,
-        math.max(0, width - workspace_x - clock_space - m.padding)
+        math.max(0, width - workspace_x - clock_space)
     )
     local workspaces = {
         x = workspace_x,
@@ -79,8 +82,21 @@ local function panel_slots(width)
         height = inner,
     }
 
-    local clock_x = math.max(workspace_x + workspace_width + m.gap, width - clock_space)
-    local clock = { x = clock_x, y = 4, width = m.clock_width, height = inner }
+    -- The power button owns the far right corner; the clock sits immediately
+    -- to its left. On very narrow outputs both slots shrink instead of
+    -- colliding with the workspace bar or escaping the panel.
+    local right = width - m.padding
+    local session_x = math.max(workspace_x + workspace_width + m.gap, right - m.session_width)
+    local session_width = math.max(0, math.min(m.session_width, right - session_x))
+    local session = { x = session_x, y = 4, width = session_width, height = inner }
+
+    local clock_x = session_x - m.session_gap - m.clock_width
+    local clock_width = m.clock_width
+    if clock_x < workspace_x + workspace_width + m.gap then
+        clock_x = workspace_x + workspace_width + m.gap
+        clock_width = math.max(0, math.min(m.clock_width, session_x - m.session_gap - clock_x))
+    end
+    local clock = { x = clock_x, y = 4, width = clock_width, height = inner }
 
     -- The panel title is baseline-aligned with the rest of the bar: its rect
     -- is 22 px tall and the generic text renderer insets the glyphs by 4 px.
@@ -104,6 +120,7 @@ local function panel_slots(width)
         title = title,
         taskbar = taskbar,
         clock = clock,
+        session = session,
     }
 end
 
@@ -146,6 +163,61 @@ local function launcher_rect(width, height)
     }
 end
 
+-- Session menu: fixed allowlist of actions handed to `wm.session`. Labels are
+-- user-facing; `action` is the only value Lua may pass to the Rust allowlist.
+local session_actions = {
+    { label = "Log out", action = "logout" },
+    { label = "Reboot", action = "reboot" },
+    { label = "Shut down", action = "poweroff" },
+    { label = "Suspend", action = "suspend" },
+}
+
+local session_metrics = {
+    width = 190,
+    padding = 8,
+    header_height = 30,
+    item_height = 30,
+    item_gap = 2,
+    footer_height = 22,
+    gap = 4,
+}
+
+local function session_menu_rect(width, height)
+    width = width or config.desktop.width
+    height = height or config.desktop.height
+    local card_width = math.min(session_metrics.width, math.max(0, width - 16))
+    local rows = #session_actions * session_metrics.item_height
+    local card_height = session_metrics.header_height
+        + rows
+        + session_metrics.footer_height
+        + session_metrics.padding
+    local x = math.max(8, width - card_width - 8)
+    local y = math.min(
+        math.max(0, config.panel.height + session_metrics.gap),
+        math.max(0, height - card_height - 8)
+    )
+    return { x = x, y = y, width = card_width, height = card_height }
+end
+
+-- The row rectangles are the single source for drawing and hit-testing, so a
+-- click always lands on the label the user sees.
+local function session_rows(menu)
+    local rows = {}
+    local width = math.max(0, menu.rect.width - session_metrics.padding)
+    for index, entry in ipairs(session_actions) do
+        rows[index] = {
+            x = session_metrics.padding / 2,
+            y = session_metrics.header_height
+                + (index - 1) * session_metrics.item_height
+                + session_metrics.item_gap / 2,
+            width = width - session_metrics.padding / 2,
+            height = session_metrics.item_height - session_metrics.item_gap,
+            entry = entry,
+        }
+    end
+    return rows
+end
+
 -- Declarative UI. The Rust core only creates the root; every visible shell
 -- object below is an ordinary tree node on the same API as client windows.
 -- `ui()` is called by the UI loader and never by the layout engine.
@@ -174,12 +246,13 @@ function ui()
     local launcher_open = false
     local launcher_id = nil
 
-    -- One-shot startup animation: the badge slides in during the first quarter
-    -- second, then `stop = true` lets the compositor go idle again.
-    local badge_slide_ms = 0
-    local badge_start_x = -108
-    local badge_target_x = 16
-    local badge_duration_ms = 260
+    -- Session menu: visibility and hover are Lua policy, like the launcher.
+    -- `session_menu_id` is assigned after the scene is spawned; handlers guard
+    -- on nil so a click before that cannot fail.
+    local session_open = false
+    local session_menu_id = nil
+    local session_hover = nil
+    local wm_version = tostring(wm.version or "")
 
     -- Built-in PNG icons and the wallpaper are embedded in the binary as
     -- `builtin:<name>` images, so the shipped config stays self-contained.
@@ -229,12 +302,18 @@ function ui()
         end
         local band = height / steps
         for index = 0, steps - 1 do
+            local band_y = y + band * index
+            -- Interior strips overlap by half a pixel to hide seams; the last
+            -- strip is clamped so the ramp never bleeds past `height` (that
+            -- used to leave a hairline across the window titlebar).
+            local band_height = index == steps - 1
+                and math.max(0, y + height - band_y)
+                or band + 0.5
             cmds[#cmds + 1] = {
                 x = x,
-                y = y + band * index,
-                -- Half-pixel overlap hides seams between strips.
+                y = band_y,
                 width = width,
-                height = band + 0.5,
+                height = band_height,
                 color = mix_color(top, bottom, index / math.max(1, steps - 1)),
                 z = z,
             }
@@ -308,59 +387,6 @@ function ui()
         return math.max(0, #tostring(text or "")) * size * 0.6
     end
 
-    wm.type("badge", {
-        attributes = {
-            { name = "label", kind = "string", default = "badge" },
-            { name = "background", kind = "color", default = "#313244" },
-        },
-        -- Type-level draw: coordinates are local to the object rect. Built-in
-        -- rectangle/text commands go through the same Vulkan scene renderer.
-        draw = function(self, ctx)
-            local a = self.attributes
-            local w, h = self.rect.width, self.rect.height
-            local cmds = {}
-            -- A soft two-step shadow keeps the desktop demo chip from looking
-            -- pasted onto the wallpaper.
-            push_quad(cmds, 2, 3, w, h, "#00000040", -2)
-            push_quad(cmds, 1, 1, w, h, "#0000002a", -1)
-            push_pill(cmds, 0, 0, w, h, a.background or "#89b4fa", 0)
-            push_quad(cmds, w / 2, 0, w / 2, 1, "#ffffff30", 1)
-            push_quad(cmds, 10, h / 2 - 2, 4, 4, "#11111b", 1)
-            cmds[#cmds + 1] = {
-                text = a.label or "badge",
-                x = 20,
-                y = math.max(0, (h - 12) / 2),
-                size = 11,
-                color = "#11111b",
-                z = 1,
-            }
-            return cmds
-        end,
-        -- Type-level handler, inherited by every badge instance.
-        on_click = function(self, event)
-            return { consume = true, set = { background = "#f38ba8" } }
-        end,
-        -- Per-object animation, driven by real elapsed milliseconds. Returning
-        -- `nil`/`false` (or `stop = true`) stops further frame requests for
-        -- this object; `rect` is applied through the same outcome path as any
-        -- other handler.
-        on_frame = function(self, event)
-            badge_slide_ms = badge_slide_ms + event.dt_ms
-            local t = math.min(1, badge_slide_ms / badge_duration_ms)
-            local x = badge_start_x + (badge_target_x - badge_start_x) * t
-            local rect = {
-                x = x,
-                y = self.rect.y,
-                width = self.rect.width,
-                height = self.rect.height,
-            }
-            if t >= 1 then
-                return { stop = true, rect = rect }
-            end
-            return { rect = rect }
-        end,
-    })
-
     -- Client windows are ordinary objects of the built-in `window` type.
     -- This behavior is the entire window chrome and policy layer: the Rust
     -- compositor only creates the surface and applies the returned actions.
@@ -416,22 +442,60 @@ function ui()
     -- Double-click-to-maximize is not expressible here: pointer events carry no
     -- timestamp/click-count, so two slow clicks cannot be told apart from a
     -- double click. The titlebar button and Alt+F10 are the supported paths.
+    -- Titlebar geometry is shared by draw and hit-testing, so the visible
+    -- control rect is exactly the clickable one. A 30 px bar leaves 5 px of
+    -- breathing room above/below 20 px controls on one baseline.
+    local TITLEBAR_HEIGHT = 30
+    local TITLEBAR_TEXT_SIZE = 13
+
     local function window_buttons(self)
         local a = self.attributes
         local w, h = self.rect.width, self.rect.height
-        local th = math.max(0, math.min(a.title_height or 24, h))
-        local size = math.min(18, math.max(10, th - 6))
-        if th < 12 or w < size * 3 + 24 then
+        local th = math.max(0, math.min(a.title_height or TITLEBAR_HEIGHT, h))
+        local size = math.min(20, math.max(12, math.floor(th - 10)))
+        -- Below this width the title label has no room left; hiding the
+        -- controls is cleaner than overlapping the title.
+        if th < 16 or w < size * 3 + 44 then
             return {}
         end
-        local gap = 6
-        local y = math.max(0, (th - size) / 2)
-        local x = math.max(4, w - 8 - size * 3 - gap * 2)
+        local gap = 4
+        local y = math.floor((th - size) / 2)
+        local x = math.max(6, w - 8 - size * 3 - gap * 2)
         return {
             { kind = "minimize", x = x, y = y, width = size, height = size },
             { kind = "maximize", x = x + size + gap, y = y, width = size, height = size },
             { kind = "close", x = x + (size + gap) * 2, y = y, width = size, height = size },
         }
+    end
+
+    -- Controls are drawn as primitives instead of font glyphs: a hyphen, a
+    -- square outline and a two-stroke cross keep the same optical weight and
+    -- baseline regardless of the font's hyphen/x metrics.
+    local function push_window_icon(cmds, button, color, z)
+        local cx = button.x + button.width / 2
+        local cy = button.y + button.height / 2
+        local icon = math.min(9, math.floor(button.width / 2))
+        if button.kind == "minimize" then
+            push_quad(cmds, cx - icon / 2, cy - 1, icon, 2, color, z)
+            return
+        end
+        if button.kind == "maximize" then
+            local left = math.floor(cx - icon / 2)
+            local top = math.floor(cy - icon / 2)
+            push_quad(cmds, left, top, icon, 1, color, z)
+            push_quad(cmds, left, top + icon - 1, icon, 1, color, z)
+            push_quad(cmds, left, top, 1, icon, color, z)
+            push_quad(cmds, left + icon - 1, top, 1, icon, color, z)
+            return
+        end
+        -- Two 1.5 px staircases read as an X at titlebar scale; the renderer
+        -- has no rotated-quad primitive.
+        local left = math.floor(cx - icon / 2)
+        local top = math.floor(cy - icon / 2)
+        for index = 0, icon - 1 do
+            push_quad(cmds, left + index, top + index, 1.5, 1.5, color, z)
+            push_quad(cmds, left + index, top + icon - 1 - index, 1.5, 1.5, color, z)
+        end
     end
 
     local function sorted_windows(event)
@@ -459,8 +523,8 @@ function ui()
         return nil
     end
 
-    -- Dismissal is an ordinary visibility action; the launcher is a scene
-    -- object, not a Rust popup, so Lua owns when it is shown.
+    -- Dismissal is an ordinary visibility action; both menus are scene
+    -- objects, not Rust popups, so Lua owns when they are shown.
     local function close_launcher(windows)
         windows = windows or {}
         launcher_hover = nil
@@ -472,11 +536,27 @@ function ui()
         return windows
     end
 
+    local function close_session_menu(windows)
+        windows = windows or {}
+        session_hover = nil
+        if session_open and session_menu_id ~= nil then
+            session_open = false
+            windows[#windows + 1] = { id = session_menu_id, visible = false }
+        end
+        return windows
+    end
+
+    -- More than one overlay can be open; every outside click/Esc path closes
+    -- all of them so nothing is left floating over the desktop.
+    local function close_overlays(windows)
+        return close_session_menu(close_launcher(windows))
+    end
+
     local function dismiss_launcher(result)
         if result == nil then
             return nil
         end
-        result.windows = close_launcher(result.windows)
+        result.windows = close_overlays(result.windows)
         return result
     end
 
@@ -505,7 +585,7 @@ function ui()
             -- Focus the root so a hidden client does not keep keyboard focus.
             actions[#actions + 1] = { id = 0, focus = true }
         end
-        return { consume = true, windows = close_launcher(actions) }
+        return { consume = true, windows = close_overlays(actions) }
     end
 
     local function cycle_windows(event, step)
@@ -588,6 +668,198 @@ function ui()
         end
         return { consume = true, windows = actions }
     end
+
+    -- Session controls are ordinary scene objects. The button only sets
+    -- `session_open`; the menu rows call `wm.session` with one fixed action
+    -- name, so the Lua config can never supply a program or argv.
+    wm.type("session-button", {
+        attributes = {
+            { name = "background", kind = "color", default = "#252536" },
+            { name = "foreground", kind = "color", default = "#cdd6f4" },
+            { name = "accent", kind = "color", default = "#89b4fa" },
+        },
+        draw = function(self)
+            local a = self.attributes
+            local w, h = self.rect.width, self.rect.height
+            if w < 18 or h < 12 then
+                return {}
+            end
+            local base = a.background or "#252536"
+            local active = session_open
+            local hovered = session_hover == "button"
+            local cmds = {}
+            local color = base
+            if hovered and not active then
+                color = mix_color(base, "#ffffff", 0.07)
+            elseif active then
+                color = mix_color(base, "#89b4fa", 0.18)
+            end
+            push_pill(cmds, 0, 0, w, h, color, 0)
+            if active then
+                push_quad(cmds, 4, 0, math.max(0, w - 8), 1, with_alpha(a.accent or "#89b4fa", 0.7), 1)
+            end
+            -- Power symbol: a dotted ring with a stem through a gap at the
+            -- top. Quads only; no font glyph dependency.
+            local cx, cy = w / 2, h / 2
+            local radius = math.min(6.5, math.max(4, h / 2 - 6))
+            local icon_color = (active or hovered) and (a.accent or "#89b4fa")
+                or (a.foreground or "#cdd6f4")
+            for index = 1, 11 do
+                local angle = index / 12 * 2 * math.pi - math.pi / 2
+                push_quad(
+                    cmds,
+                    cx + math.cos(angle) * radius - 1.5,
+                    cy + math.sin(angle) * radius - 1.5,
+                    3,
+                    3,
+                    icon_color,
+                    2
+                )
+            end
+            push_quad(cmds, cx - 1, cy - radius - 2.5, 2, radius + 1.5, icon_color, 2)
+            return cmds
+        end,
+        on_pointer_move = function(self, event)
+            session_hover = "button"
+            return { consume = true }
+        end,
+        on_click = function(self, event)
+            local windows = close_launcher({})
+            session_open = not session_open
+            if session_menu_id ~= nil then
+                windows[#windows + 1] = { id = session_menu_id, visible = session_open }
+            end
+            return { consume = true, windows = windows }
+        end,
+    })
+
+    wm.type("session-menu", {
+        attributes = {
+            { name = "background", kind = "color", default = "#1b1b2a" },
+            { name = "foreground", kind = "color", default = "#cdd6f4" },
+            { name = "muted", kind = "color", default = "#7f849c" },
+            { name = "accent", kind = "color", default = "#89b4fa" },
+            { name = "border_color", kind = "color", default = "#3a3a55" },
+            { name = "font_size", kind = "float", default = 12 },
+        },
+        draw = function(self)
+            local a = self.attributes
+            local w, h = self.rect.width, self.rect.height
+            if w < 80 or h < 60 then
+                return {}
+            end
+            local size = math.max(9, math.floor(a.font_size or 12))
+            local header_size = math.max(9, size - 1)
+            local cmds = {}
+            push_quad(cmds, 4, 6, w, h, "#00000040", -2)
+            push_quad(cmds, 1, 2, w, h, "#0000002a", -1)
+            push_quad(cmds, 0, 0, w, h, a.background or "#1b1b2a", 0)
+            push_quad(cmds, 0, 0, w, 1, a.border_color or "#3a3a55", 1)
+            push_quad(cmds, 0, h - 1, w, 1, a.border_color or "#3a3a55", 1)
+            push_quad(cmds, 0, 0, 1, h, a.border_color or "#3a3a55", 1)
+            push_quad(cmds, w - 1, 0, 1, h, a.border_color or "#3a3a55", 1)
+
+            push_quad(
+                cmds,
+                session_metrics.padding,
+                math.floor((session_metrics.header_height - header_size) / 2),
+                3,
+                header_size,
+                a.accent or "#89b4fa",
+                2
+            )
+            cmds[#cmds + 1] = {
+                text = "SESSION",
+                x = session_metrics.padding + 10,
+                y = math.floor((session_metrics.header_height - header_size) / 2),
+                size = header_size,
+                color = a.muted or "#7f849c",
+                z = 2,
+            }
+            push_quad(
+                cmds,
+                session_metrics.padding,
+                session_metrics.header_height - 1,
+                w - session_metrics.padding * 2,
+                1,
+                "#ffffff12",
+                1
+            )
+
+            local dot_colors = {
+                logout = "#a6e3a1",
+                reboot = "#fab387",
+                poweroff = "#f38ba8",
+                suspend = "#89b4fa",
+            }
+            for index, row in ipairs(session_rows(self)) do
+                if session_hover == index then
+                    push_pill(cmds, row.x, row.y, row.width, row.height, "#ffffff10", 1)
+                end
+                local dot = dot_colors[row.entry.action] or (a.accent or "#89b4fa")
+                push_quad(
+                    cmds,
+                    row.x + 8,
+                    row.y + row.height / 2 - 2,
+                    4,
+                    4,
+                    dot,
+                    2
+                )
+                cmds[#cmds + 1] = {
+                    text = row.entry.label,
+                    x = row.x + 20,
+                    y = row.y + math.floor((row.height - size) / 2),
+                    size = size,
+                    color = a.foreground or "#cdd6f4",
+                    z = 2,
+                }
+            end
+
+            push_quad(
+                cmds,
+                session_metrics.padding,
+                h - session_metrics.footer_height,
+                w - session_metrics.padding * 2,
+                1,
+                "#ffffff0c",
+                1
+            )
+            cmds[#cmds + 1] = {
+                text = wm_version ~= "" and ("OuroborosWM " .. wm_version) or "OuroborosWM",
+                x = session_metrics.padding + 2,
+                y = h - session_metrics.footer_height + 6,
+                size = 9,
+                color = a.muted or "#7f849c",
+                z = 2,
+            }
+            return cmds
+        end,
+        on_pointer_move = function(self, event)
+            local x, y = event.local_x, event.local_y
+            session_hover = nil
+            for index, row in ipairs(session_rows(self)) do
+                if x >= row.x and x < row.x + row.width
+                    and y >= row.y and y < row.y + row.height then
+                    session_hover = index
+                    break
+                end
+            end
+            return { consume = true }
+        end,
+        on_pointer_down = function(self, event)
+            local x, y = event.local_x, event.local_y
+            for _, row in ipairs(session_rows(self)) do
+                if x >= row.x and x < row.x + row.width
+                    and y >= row.y and y < row.y + row.height then
+                    session_hover = nil
+                    wm.session(row.entry.action)
+                    return { consume = true, windows = close_session_menu({}) }
+                end
+            end
+            return { consume = true }
+        end,
+    })
 
     -- Window rules are plain data. Known dialogs/utilities open as small
     -- centered windows; everything else cascades from the top-left. Add your
@@ -964,6 +1236,7 @@ function ui()
                 end
             end
             taskbar_hover = hover
+            session_hover = nil
             return { consume = true }
         end,
         on_pointer_down = function(self, event)
@@ -971,9 +1244,10 @@ function ui()
             for _, item in ipairs(taskbar_items) do
                 if x >= item.x and x < item.x + item.width then
                     taskbar_hover = item.id
+                    session_hover = nil
                     return {
                         consume = true,
-                        windows = close_launcher({ {
+                        windows = close_overlays({ {
                             id = item.id,
                             visible = true,
                             focus = true,
@@ -982,6 +1256,10 @@ function ui()
                         } }),
                     }
                 end
+            end
+            -- Empty list space is still "outside" both menus.
+            if launcher_open or session_open then
+                return { consume = true, windows = close_overlays({}) }
             end
             return { consume = true }
         end,
@@ -1266,7 +1544,7 @@ function ui()
         draw = function(self)
             local a = self.attributes
             local w, h = self.rect.width, self.rect.height
-            local th = math.max(0, math.min(a.title_height or 24, h))
+            local th = math.max(0, math.min(a.title_height or TITLEBAR_HEIGHT, h))
             local focused = self.focused == true
             local cmds = {}
             -- Emulated blur: a focused window gets a three-step shadow, an
@@ -1306,22 +1584,26 @@ function ui()
                     top = mix_color(base_title, "#000000", 0.08)
                     bottom = mix_color(base_title, "#000000", 0.40)
                 end
+                -- Strips stop exactly at `th`; the separator is the only
+                -- horizontal rule, so nothing crosses the title text.
                 for _, strip in ipairs(gradient_rects(0, 0, w, th, top, bottom, 2, 4)) do
                     cmds[#cmds + 1] = strip
                 end
-                push_quad(cmds, 0, 0, w, 1, "#ffffff14", 3)
-                push_quad(cmds, 0, math.max(0, th - 1), w, 1, "#00000070", 3)
+                if th >= 1 then
+                    push_quad(cmds, 0, th - 1, w, 1, focused and "#00000090" or "#00000066", 3)
+                end
 
                 local accent = app_accent(a, "window")
                 if not focused then
                     accent = "#5a5a72"
                 end
+                local accent_height = math.min(14, math.max(0, th - 8))
                 push_quad(
                     cmds,
                     10,
-                    math.max(0, (th - 14) / 2),
+                    math.max(0, math.floor((th - accent_height) / 2)),
                     3,
-                    math.min(14, math.max(0, th - 8)),
+                    accent_height,
                     accent,
                     4
                 )
@@ -1334,71 +1616,45 @@ function ui()
                     label = "Window"
                 end
                 local buttons = window_buttons(self)
-                local label_right = w - 10
-                if buttons[1] ~= nil then
-                    label_right = buttons[1].x - 8
-                end
-                local size = math.min(13, math.max(1, th - 10))
+                local label_right = buttons[1] ~= nil and (buttons[1].x - 10) or (w - 10)
+                local label_x = 20
+                local label_width = math.max(0, label_right - label_x)
+                local size = math.min(TITLEBAR_TEXT_SIZE, math.max(1, th - 8))
                 local title_color = a.title_color or "#cdd6f4"
                 if not focused then
                     title_color = mix_color(title_color, "#20202e", 0.45)
                 end
                 cmds[#cmds + 1] = {
-                    text = fit_text(label, math.max(0, label_right - 22), size),
-                    x = 20,
-                    y = math.max(0, (th - size) / 2),
+                    text = fit_text(label, label_width, size),
+                    x = label_x,
+                    y = math.max(0, math.floor((th - size) / 2)),
                     size = size,
                     color = title_color,
-                    z = 4,
+                    z = 5,
                 }
 
-                local glyphs = {
-                    minimize = "-",
-                    maximize = "+",
-                    close = "x",
-                }
-                local glyph_colors = {
-                    minimize = focused and "#f9e2af" or "#6c7086",
-                    maximize = focused and "#a6e3a1" or "#6c7086",
+                local icon_colors = {
+                    minimize = focused and "#f9e2af" or "#7f849c",
+                    maximize = focused and "#a6e3a1" or "#7f849c",
                     close = focused and "#f38ba8" or "#8a6d7c",
                 }
                 for _, button in ipairs(buttons) do
-                    -- Ghost buttons: the close control gets a translucent red
-                    -- plate so it is discoverable, the other two stay flat.
-                    -- Hover/press colouring is not available: the engine has
-                    -- no pointer-leave event and the press closes immediately.
-                    if button.kind == "close" and focused then
+                    -- Ghost plates: the close control gets a translucent red
+                    -- plate so it is discoverable, the other two a faint
+                    -- neutral one. Unfocused windows stay quiet.
+                    if focused then
+                        local plate = button.kind == "close" and "#f38ba82e" or "#ffffff10"
                         push_pill(
                             cmds,
                             button.x,
                             button.y,
                             button.width,
                             button.height,
-                            "#f38ba840",
-                            5
-                        )
-                    elseif focused then
-                        push_pill(
-                            cmds,
-                            button.x,
-                            button.y,
-                            button.width,
-                            button.height,
-                            "#ffffff0a",
+                            plate,
                             5
                         )
                     end
-                    local glyph = glyphs[button.kind]
-                    local glyph_size = math.max(1, button.height - 6)
-                    cmds[#cmds + 1] = {
-                        text = glyph,
-                        x = button.x
-                            + (button.width - approximate_text_width(glyph, glyph_size)) / 2,
-                        y = button.y + (button.height - glyph_size) / 2,
-                        size = glyph_size,
-                        color = glyph_colors[button.kind],
-                        z = 6,
-                    }
+                    push_window_icon(cmds, button, icon_colors[button.kind], 6)
                 end
             end
             local color = a.border_color or "#45475a"
@@ -1468,6 +1724,7 @@ function ui()
             local r = self.rect
             local x, y = event.local_x, event.local_y
             taskbar_hover = nil
+            session_hover = nil
             local grip = math.max(6, math.min(a.resize_grip or 16, r.width / 4, r.height / 4))
             local left = x < grip
             local right = (not left) and x >= r.width - grip
@@ -1534,6 +1791,7 @@ function ui()
                 -- arrives when the pointer crosses onto a surface.
                 taskbar_hover = nil
                 launcher_hover = nil
+                session_hover = nil
                 return false
             end
             local r = d.rect
@@ -1603,10 +1861,10 @@ function ui()
     wm.global({
         on_key_down = function(event)
             local key = event.key
-            -- Escape dismisses the launcher even with no modifier. It is
-            -- consumed only while the dropdown is open.
-            if key == 1 and launcher_open then
-                return { consume = true, windows = close_launcher({}) }
+            -- Escape dismisses any open overlay even with no modifier. It is
+            -- consumed only while a dropdown/menu is open.
+            if key == 1 and (launcher_open or session_open) then
+                return { consume = true, windows = close_overlays({}) }
             end
             if not event.alt then
                 return false
@@ -1653,8 +1911,8 @@ function ui()
     -- Increase if corners are hard to hit on a high-DPI display.
     wm.style("theme", "window", {
         resize_grip = 16,
-        -- 30 px titlebar: the button hit boxes stay 18 px with a 6 px gap so
-        -- the existing Lua chrome geometry keeps working.
+        -- 30 px titlebar with 20 px controls on one baseline; the title text
+        -- is centered and truncated before the control cluster.
         title_height = 30,
         title_color = "#e6e9ff",
         title_background = "#24243a",
@@ -1676,11 +1934,6 @@ function ui()
         foreground = "#cdd6f4",
         border_color = "#45475a",
         border_width = 1,
-    })
-    wm.style("theme", ".badge", {
-        background = "#89b4fa",
-        color = "#11111b",
-        size = 12,
     })
 
     -- Full-output scene object below client windows. Two jobs: it draws the
@@ -1729,14 +1982,15 @@ function ui()
             return cmds
         end,
         on_pointer_down = function(self, event)
-            if launcher_open then
-                return close_launcher({ consume = true })
+            if launcher_open or session_open then
+                return { consume = true, windows = close_overlays({}) }
             end
             return { consume = true }
         end,
         on_pointer_move = function(self, event)
             taskbar_hover = nil
             launcher_hover = nil
+            session_hover = nil
             return { consume = true }
         end,
     })
@@ -1757,16 +2011,17 @@ function ui()
         -- Clicking empty panel space dismisses the launcher. Child widgets are
         -- hit first, so this never steals their clicks.
         on_pointer_down = function(self, event)
-            if launcher_open then
-                return { consume = true, windows = close_launcher({}) }
+            if launcher_open or session_open then
+                return { consume = true, windows = close_overlays({}) }
             end
             return false
         end,
         -- Moves that reach the panel (over its title, clock or empty space)
-        -- clear the taskbar highlight; there is no pointer-leave event.
+        -- clear widget highlights; there is no pointer-leave event.
         on_pointer_move = function(self, event)
             taskbar_hover = nil
             launcher_hover = nil
+            session_hover = nil
             return false
         end,
     })
@@ -1847,15 +2102,14 @@ function ui()
             return cmds
         end,
         -- The launcher is a normal scene object; only its visibility changes.
+        -- Opening it closes the session dropdown and vice versa.
         on_click = function(self, event)
+            local windows = close_session_menu({})
             launcher_open = not launcher_open
-            if launcher_id == nil then
-                return { consume = true }
+            if launcher_id ~= nil then
+                windows[#windows + 1] = { id = launcher_id, visible = launcher_open }
             end
-            return {
-                consume = true,
-                windows = { { id = launcher_id, visible = launcher_open } },
-            }
+            return { consume = true, windows = windows }
         end,
     })
 
@@ -1883,6 +2137,19 @@ function ui()
         },
     })
 
+    -- Far-right power button. It is a normal scene object: the Rust core only
+    -- knows the window tree and hit-testing.
+    wm.spawn("session-button", panel, {
+        name = "session",
+        z = 1002,
+        rect = slots.session,
+        attributes = {
+            background = "#252536",
+            foreground = "#cdd6f4",
+            accent = config.focus.border,
+        },
+    })
+
     launcher_id = wm.spawn("launcher", nil, {
         name = "launcher",
         z = 1500,
@@ -1897,17 +2164,19 @@ function ui()
         },
     })
 
-    wm.spawn("badge", nil, {
-        name = "version-chip",
-        classes = { "badge" },
-        rect = {
-            x = 16,
-            y = config.desktop.height - 42,
-            width = 120,
-            height = 26,
-        },
+    -- Session dropdown: hidden by default, anchored under the power button.
+    -- The version lives in its footer instead of a floating desktop chip.
+    session_menu_id = wm.spawn("session-menu", nil, {
+        name = "session-menu",
+        z = 1600,
+        visible = false,
+        rect = session_menu_rect(config.desktop.width, config.desktop.height),
         attributes = {
-            label = "OuroborosWM",
+            background = "#1b1b2a",
+            foreground = "#cdd6f4",
+            muted = "#7f849c",
+            accent = config.focus.border,
+            border_color = "#3a3a55",
         },
     })
 end
@@ -2010,10 +2279,6 @@ layout_rules.button = function(object, ctx)
     return place(object, panel_slots(ctx.width).menu)
 end
 
-layout_rules.badge = function(object, ctx)
-    return rect(object, 16, ctx.height - 42, 96, 26)
-end
-
 layout_rules["workspace-bar"] = function(object, ctx)
     return place(object, panel_slots(ctx.width).workspaces)
 end
@@ -2024,6 +2289,15 @@ end
 
 layout_rules.clock = function(object, ctx)
     return place(object, panel_slots(ctx.width).clock)
+end
+
+layout_rules["session-button"] = function(object, ctx)
+    return place(object, panel_slots(ctx.width).session)
+end
+
+layout_rules["session-menu"] = function(object, ctx)
+    local slot = session_menu_rect(ctx.width, ctx.height)
+    return rect(object, slot.x, slot.y, slot.width, slot.height)
 end
 
 layout_rules.launcher = function(object, ctx)

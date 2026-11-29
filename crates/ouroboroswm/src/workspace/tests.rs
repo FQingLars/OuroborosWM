@@ -248,6 +248,20 @@ fn opened_window(workspace: &mut super::Workspace) -> ObjectId {
     window
 }
 
+/// Center of one titlebar control. Controls are 20 px wide with a 4 px gap and
+/// an 8 px right margin, so their centers are 10/34/58 px from the right edge.
+fn titlebar_control_center(
+    workspace: &super::Workspace,
+    window: ObjectId,
+    distance_from_right: f32,
+) -> (f64, f64) {
+    let rect = workspace.tree.object(window).unwrap().rect();
+    (
+        f64::from(rect.x + rect.width - distance_from_right),
+        f64::from(rect.y + 15.0),
+    )
+}
+
 #[test]
 fn windows_of_the_same_app_get_distinct_names() {
     let mut workspace = super::Workspace::new(&desktop()).unwrap();
@@ -369,7 +383,14 @@ fn lua_shift_tab_cycles_the_stack_backwards() {
 #[test]
 fn default_panel_widgets_do_not_overlap() {
     let mut workspace = super::Workspace::new(&desktop()).unwrap();
-    let names = ["menu", "workspaces", "panel-title", "taskbar", "clock"];
+    let names = [
+        "menu",
+        "workspaces",
+        "panel-title",
+        "taskbar",
+        "clock",
+        "session",
+    ];
     for (width, height) in [
         (1920.0, 1080.0),
         (1366.0, 768.0),
@@ -574,8 +595,9 @@ fn lua_maximize_toggles_the_window_rect() {
 fn lua_titlebar_close_button_queues_a_close_request() {
     let mut workspace = super::Workspace::new(&desktop()).unwrap();
     let window = opened_window(&mut workspace);
+    let (x, y) = titlebar_control_center(&workspace, window, 10.0);
     let down = workspace
-        .dispatch_pointer(EventKind::PointerDown, 883.0, 112.0, Some(0x110))
+        .dispatch_pointer(EventKind::PointerDown, x, y, Some(0x110))
         .unwrap();
     assert!(down.consumed);
     assert_eq!(workspace.take_close_requests(), vec![window]);
@@ -585,8 +607,9 @@ fn lua_titlebar_close_button_queues_a_close_request() {
 fn lua_titlebar_minimize_button_hides_the_window() {
     let mut workspace = super::Workspace::new(&desktop()).unwrap();
     let window = opened_window(&mut workspace);
+    let (x, y) = titlebar_control_center(&workspace, window, 58.0);
     let down = workspace
-        .dispatch_pointer(EventKind::PointerDown, 835.0, 112.0, Some(0x110))
+        .dispatch_pointer(EventKind::PointerDown, x, y, Some(0x110))
         .unwrap();
     assert!(down.consumed);
     assert!(!workspace.tree.object(window).unwrap().visible());
@@ -599,9 +622,10 @@ fn lua_titlebar_maximize_button_toggles_the_window_rect() {
     let window = opened_window(&mut workspace);
     let original = workspace.tree.object(window).unwrap().rect();
 
+    let (x, y) = titlebar_control_center(&workspace, window, 34.0);
     assert!(
         workspace
-            .dispatch_pointer(EventKind::PointerDown, 859.0, 112.0, Some(0x110))
+            .dispatch_pointer(EventKind::PointerDown, x, y, Some(0x110))
             .unwrap()
             .consumed
     );
@@ -611,13 +635,114 @@ fn lua_titlebar_maximize_button_toggles_the_window_rect() {
     );
     assert_eq!(workspace.take_resized_windows(), vec![window]);
 
+    let (x, y) = titlebar_control_center(&workspace, window, 34.0);
     assert!(
         workspace
-            .dispatch_pointer(EventKind::PointerDown, 1879.0, 52.0, Some(0x110))
+            .dispatch_pointer(EventKind::PointerDown, x, y, Some(0x110))
             .unwrap()
             .consumed
     );
     assert_eq!(workspace.tree.object(window).unwrap().rect(), original);
+}
+
+#[test]
+fn session_button_opens_the_menu_and_logout_queues_an_action() {
+    let mut workspace = super::Workspace::new(&desktop()).unwrap();
+    let button = workspace
+        .names
+        .iter()
+        .find_map(|(id, name)| (name == "session").then_some(*id))
+        .unwrap();
+    let menu = workspace
+        .names
+        .iter()
+        .find_map(|(id, name)| (name == "session-menu").then_some(*id))
+        .unwrap();
+    assert!(!workspace.tree.object(menu).unwrap().visible());
+
+    let rect = workspace.tree.object(button).unwrap().rect();
+    assert!(
+        workspace
+            .dispatch_pointer(
+                EventKind::Click,
+                f64::from(rect.x + rect.width / 2.0),
+                f64::from(rect.y + rect.height / 2.0),
+                Some(1),
+            )
+            .unwrap()
+            .consumed
+    );
+    assert!(workspace.tree.object(menu).unwrap().visible());
+
+    // Logout row: menu header + half a row.
+    let menu_rect = workspace.tree.object(menu).unwrap().rect();
+    assert!(
+        workspace
+            .dispatch_pointer(
+                EventKind::PointerDown,
+                f64::from(menu_rect.x + menu_rect.width / 2.0),
+                f64::from(menu_rect.y + 30.0 + 15.0),
+                Some(1),
+            )
+            .unwrap()
+            .consumed
+    );
+    assert_eq!(
+        workspace.take_session_actions(),
+        vec![ouroboroswm_ui::SessionAction::Logout]
+    );
+    assert!(!workspace.tree.object(menu).unwrap().visible());
+}
+
+#[test]
+fn escape_closes_the_session_menu() {
+    let mut workspace = super::Workspace::new(&desktop()).unwrap();
+    let button = workspace
+        .names
+        .iter()
+        .find_map(|(id, name)| (name == "session").then_some(*id))
+        .unwrap();
+    let menu = workspace
+        .names
+        .iter()
+        .find_map(|(id, name)| (name == "session-menu").then_some(*id))
+        .unwrap();
+
+    let rect = workspace.tree.object(button).unwrap().rect();
+    workspace
+        .dispatch_pointer(
+            EventKind::Click,
+            f64::from(rect.x + rect.width / 2.0),
+            f64::from(rect.y + rect.height / 2.0),
+            Some(1),
+        )
+        .unwrap();
+    assert!(workspace.tree.object(menu).unwrap().visible());
+
+    assert!(
+        workspace
+            .dispatch_key(EventKind::KeyDown, 1, 0.0, 0.0, false, false)
+            .unwrap()
+    );
+    assert!(!workspace.tree.object(menu).unwrap().visible());
+}
+
+#[test]
+fn session_menu_stays_inside_the_output_at_common_widths() {
+    for (width, height) in [(1920.0, 1080.0), (1366.0, 768.0), (800.0, 600.0)] {
+        let mut workspace = super::Workspace::new(&desktop()).unwrap();
+        workspace.resize(width, height).unwrap();
+        let menu = workspace
+            .names
+            .iter()
+            .find_map(|(id, name)| (name == "session-menu").then_some(*id))
+            .unwrap();
+        let rect = workspace.tree.object(menu).unwrap().rect();
+        assert!(rect.x >= 0.0, "{width}px: {rect:?}");
+        assert!(rect.x + rect.width <= width, "{width}px: {rect:?}");
+        assert!(rect.y >= 36.0, "{width}px: {rect:?}");
+        assert!(rect.y + rect.height <= height, "{width}px: {rect:?}");
+    }
 }
 
 #[test]
@@ -1859,18 +1984,18 @@ fn inspector_filter_limits_the_object_list_and_accepts_text() {
     let desktop = desktop();
     let mut workspace = Workspace::new(&desktop).unwrap();
     workspace.handle_inspector_key(88, false).unwrap();
-    let badge = workspace
+    let clock = workspace
         .names
         .iter()
-        .find_map(|(id, name)| (name == "version-chip").then_some(*id))
+        .find_map(|(id, name)| (name == "clock").then_some(*id))
         .unwrap();
 
     assert!(workspace.begin_filter().unwrap());
-    for character in "version-chip".chars() {
+    for character in "clock".chars() {
         workspace.handle_inspector_filter_text(character).unwrap();
     }
-    assert_eq!(workspace.inspector.as_ref().unwrap().filter, "version-chip");
-    assert_eq!(workspace.inspector.as_ref().unwrap().objects, vec![badge]);
+    assert_eq!(workspace.inspector.as_ref().unwrap().filter, "clock");
+    assert_eq!(workspace.inspector.as_ref().unwrap().objects, vec![clock]);
 
     workspace.inspector.as_mut().unwrap().filter.clear();
     workspace.refresh_inspector().unwrap();

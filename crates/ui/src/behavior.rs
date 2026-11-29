@@ -20,6 +20,7 @@ use ouroboroswm_inspect::{AttributeKind, Inspector};
 use serde_json::Value as JsonValue;
 
 use crate::StyleRuntime;
+use crate::session::{SessionAction, SessionQueue};
 
 /// Pointer, keyboard and window-lifecycle events dispatched to Lua handlers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -223,6 +224,7 @@ pub struct BehaviorRuntime {
     global: BehaviorOverride,
     materials: Vec<UiMaterial>,
     commands: CommandTable,
+    session: SessionQueue,
 }
 
 impl fmt::Debug for BehaviorRuntime {
@@ -242,6 +244,7 @@ impl fmt::Debug for BehaviorRuntime {
                 "commands",
                 &self.commands.borrow().keys().collect::<Vec<_>>(),
             )
+            .field("session_actions", &self.session.len())
             .finish()
     }
 }
@@ -257,6 +260,7 @@ impl BehaviorRuntime {
             global: BehaviorOverride::default(),
             materials: Vec::new(),
             commands: CommandTable::default(),
+            session: SessionQueue::default(),
         }
     }
 
@@ -267,6 +271,7 @@ impl BehaviorRuntime {
         global: BehaviorOverride,
         materials: Vec<UiMaterial>,
         commands: CommandTable,
+        session: SessionQueue,
     ) -> Self {
         Self {
             runtime: Some(runtime),
@@ -275,7 +280,17 @@ impl BehaviorRuntime {
             global,
             materials,
             commands,
+            session,
         }
+    }
+
+    /// Takes session actions queued by `wm.session` since the last call.
+    ///
+    /// The compositor drains this once per poll and runs the fixed commands;
+    /// Lua handlers only enqueue, so they never block the event loop.
+    #[must_use]
+    pub fn take_session_actions(&self) -> Vec<SessionAction> {
+        self.session.drain()
     }
 
     /// Runs a command declared with `wm.command`.

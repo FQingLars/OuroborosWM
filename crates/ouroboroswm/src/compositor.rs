@@ -68,7 +68,7 @@ use smithay::xwayland::XWaylandClientData;
 use ouroboroswm_core::{ObjectId, Rect};
 use ouroboroswm_inspect::Inspector;
 use ouroboroswm_renderer::{Color, DEFAULT_FORMAT, OffscreenTarget, SceneRenderer, VulkanContext};
-use ouroboroswm_ui::{EventKind, set_child_environment};
+use ouroboroswm_ui::{EventKind, perform_session_action, set_child_environment};
 
 use crate::xwayland::{FocusTarget, XWaylandHost, XWaylandState, configure_surface};
 
@@ -383,6 +383,18 @@ impl Protocol {
         self.dirty = true;
     }
 
+    /// Executes session actions requested by Lua with `wm.session`.
+    ///
+    /// `logout` asks the session manager to terminate the login session (or
+    /// falls back to a self SIGTERM), so the compositor leaves through the
+    /// regular signal/drop path and restores DRM/KMS state. Failures are
+    /// logged by the action runner; a missing `systemctl` never panics.
+    fn drain_session_actions(&mut self) {
+        for action in self.state.workspace.take_session_actions() {
+            perform_session_action(action);
+        }
+    }
+
     /// Accepts at most one waiting client, then dispatches and flushes.
     pub(crate) fn poll(&mut self) -> Result<(), Box<dyn Error>> {
         if let Some(stream) = self.listener.accept()? {
@@ -392,6 +404,9 @@ impl Protocol {
         }
         self.display.dispatch_clients(&mut self.state)?;
         self.state.screencopy.prune();
+        // Lua handlers only enqueue `wm.session`; run the fixed command here on
+        // the compositor thread so a handler never forks mid-dispatch.
+        self.drain_session_actions();
         // Window creation, app-id renames and `window_restore` run from protocol
         // handlers, not only from input dispatch; apply their queued configures
         // before the flush so a hidden workspace window gets `Suspended` now.
