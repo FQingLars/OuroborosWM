@@ -1,0 +1,7 @@
+[Desktop Entry]
+Name=OuroborosWM
+Comment=Native Wayland compositor with Lua configuration
+Exec=/usr/local/bin/ouroboroswm --drm
+TryExec=/usr/local/bin/ouroboroswm
+Type=Application
+DesktopNames=OuroborosWM

@@ -83,6 +83,18 @@ cargo run -p ouroboroswm -- --init-config --force
 отсутствии темы остаётся заглушка. Frame stats включаются
 `OUROBOROSWM_FRAME_STATS=1`.
 
+### Установка как Wayland-сессия
+
+```sh
+cargo build --release -p ouroboroswm
+sudo ./packaging/install-session.sh
+```
+
+Скрипт ставит бинарь в `/usr/local/bin/ouroboroswm` и session-файл в
+`/usr/share/wayland-sessions/ouroboroswm.desktop` с запуском `--drm`. После
+этого в plasmalogin/SDDM появляется пункт **OuroborosWM**. Вернуться обратно
+можно выбором Plasma при следующем входе.
+
 ## Конфигурация
 
 Порядок поиска базового конфига:
