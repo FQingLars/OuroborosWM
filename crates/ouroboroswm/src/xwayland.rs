@@ -611,6 +611,10 @@ impl XWaylandHost {
                         // ready; make the X11 selection owner reflect it now.
                         state.sync_selection_to_xwm();
                         println!("OuroborosWM XWayland — DISPLAY=:{display_number}");
+                        ouroboroswm_ui::set_child_environment(
+                            "DISPLAY",
+                            &format!(":{display_number}"),
+                        );
                         state.mark_dirty();
                     }
                     Err(error) => {

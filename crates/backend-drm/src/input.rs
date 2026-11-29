@@ -281,9 +281,21 @@ fn touch_slot_id(slot: Option<u32>) -> i32 {
 }
 
 fn scroll_event(event: &impl PointerScrollEvent) -> InputEvent {
+    // libinput treats a query for an axis not present in this event as a
+    // client bug and floods the log. Read only the axes the event carries.
+    let horizontal = if event.has_axis(Axis::Horizontal) {
+        event.scroll_value(Axis::Horizontal)
+    } else {
+        0.0
+    };
+    let vertical = if event.has_axis(Axis::Vertical) {
+        event.scroll_value(Axis::Vertical)
+    } else {
+        0.0
+    };
     InputEvent::Axis {
-        horizontal: event.scroll_value(Axis::Horizontal),
-        vertical: event.scroll_value(Axis::Vertical),
+        horizontal,
+        vertical,
     }
 }
 

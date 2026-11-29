@@ -186,6 +186,9 @@ impl Protocol {
             state.workspace.debug_objects();
         }
         let listener = ListeningSocket::bind_auto("wayland", 1..33)?;
+        if let Some(socket) = listener.socket_name() {
+            set_child_environment("WAYLAND_DISPLAY", &socket.to_string_lossy());
+        }
         let inspector = if config_path.is_some() {
             match crate::ipc::InspectorServer::new() {
                 Ok(Some(server)) => {

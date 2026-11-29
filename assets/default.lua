@@ -1898,7 +1898,7 @@ function ui()
     })
 
     wm.spawn("badge", nil, {
-        name = "badge",
+        name = "version-chip",
         classes = { "badge" },
         rect = {
             x = 16,

@@ -791,6 +791,25 @@ fn lua_window_restore_applies_persisted_workspace_and_minimized_state() {
 }
 
 #[test]
+fn fresh_window_ignores_a_persisted_minimized_override() {
+    let mut workspace = super::Workspace::new(&desktop()).unwrap();
+    workspace
+        .overrides
+        .set("window:test", "minimized", serde_json::json!(true));
+    let window = opened_window(&mut workspace);
+    workspace.assign_window_name(window, "test").unwrap();
+    assert_eq!(
+        workspace
+            .shell
+            .inspector()
+            .get_computed(window, "minimized")
+            .unwrap(),
+        serde_json::json!(false)
+    );
+    assert!(workspace.tree.object(window).unwrap().visible());
+}
+
+#[test]
 fn lua_alt_f4_queues_a_close_request() {
     let mut workspace = super::Workspace::new(&desktop()).unwrap();
     let window = opened_window(&mut workspace);
@@ -1843,14 +1862,14 @@ fn inspector_filter_limits_the_object_list_and_accepts_text() {
     let badge = workspace
         .names
         .iter()
-        .find_map(|(id, name)| (name == "badge").then_some(*id))
+        .find_map(|(id, name)| (name == "version-chip").then_some(*id))
         .unwrap();
 
     assert!(workspace.begin_filter().unwrap());
-    for character in "badge".chars() {
+    for character in "version-chip".chars() {
         workspace.handle_inspector_filter_text(character).unwrap();
     }
-    assert_eq!(workspace.inspector.as_ref().unwrap().filter, "badge");
+    assert_eq!(workspace.inspector.as_ref().unwrap().filter, "version-chip");
     assert_eq!(workspace.inspector.as_ref().unwrap().objects, vec![badge]);
 
     workspace.inspector.as_mut().unwrap().filter.clear();

@@ -1298,7 +1298,11 @@ impl Workspace {
         Ok(())
     }
 
-    fn apply_overrides_for_object(&mut self, object: ObjectId) -> Result<(), Box<dyn Error>> {
+    fn apply_overrides_for_object(
+        &mut self,
+        object: ObjectId,
+        skip_minimized: bool,
+    ) -> Result<(), Box<dyn Error>> {
         let path = self.object_path(object)?;
         let key = path.key();
         let mut keys = Vec::new();
@@ -1311,6 +1315,11 @@ impl Workspace {
         for key in keys {
             if let Some(properties) = self.overrides.get(&key).cloned() {
                 for (property, value) in properties {
+                    // A fresh launch should show its window even if an older
+                    // session persisted `minimized=true` for the same app.
+                    if skip_minimized && property == "minimized" {
+                        continue;
+                    }
                     self.styles.set_inline(object, property, value);
                 }
             }
@@ -1375,11 +1384,20 @@ impl Workspace {
     /// Assigns a stable persistence name to a tree object. Existing overrides
     /// for its path (or legacy name) are applied immediately.
     pub fn name_object(&mut self, object: ObjectId, name: String) -> Result<(), Box<dyn Error>> {
+        self.name_object_impl(object, name, false)
+    }
+
+    fn name_object_impl(
+        &mut self,
+        object: ObjectId,
+        name: String,
+        skip_minimized: bool,
+    ) -> Result<(), Box<dyn Error>> {
         if self.names.get(&object) == Some(&name) {
             return Ok(());
         }
         self.names.insert(object, name);
-        self.apply_overrides_for_object(object)?;
+        self.apply_overrides_for_object(object, skip_minimized)?;
         self.refresh_styles()?;
         if self.is_window(object) {
             self.dispatch_window_restore(object)?;
@@ -1419,7 +1437,7 @@ impl Workspace {
         if current.as_deref() == Some(candidate.as_str()) {
             return Ok(());
         }
-        self.name_object(object, candidate)
+        self.name_object_impl(object, candidate, true)
     }
 
     /// Flushes pending inspector edits after the autosave debounce.

@@ -429,6 +429,37 @@ impl DrmSession {
         &self.saved
     }
 
+    /// Clears any cursor plane left enabled by the previous DRM master.
+    ///
+    /// The greeter may hand over the card with its own hardware cursor still
+    /// programmed; our compositor draws a software cursor, so leaving that
+    /// plane alone shows two pointers.
+    #[allow(deprecated)]
+    pub fn clear_cursor(&self) -> Result<(), Error> {
+        let card = self.card();
+        for crtc in &self.saved.crtcs {
+            card.set_cursor(crtc.handle, None::<&drm::control::dumbbuffer::DumbBuffer>)
+                .map_err(|source| drm_error("clear cursor", source))?;
+        }
+        Ok(())
+    }
+
+    /// Disables inherited CRTCs so the greeter's framebuffer cannot remain
+    /// visible underneath the Vulkan display plane.
+    ///
+    /// Taking DRM master does not clear the previous mode; without an explicit
+    /// blank the login manager's primary plane can keep scanning out while our
+    /// overlay/display plane appears above it.
+    #[allow(deprecated)]
+    pub fn blank_outputs(&self) -> Result<(), Error> {
+        let card = self.card();
+        for crtc in &self.saved.crtcs {
+            card.set_crtc(crtc.handle, None, (0, 0), &[], None)
+                .map_err(|source| drm_error("blank CRTC", source))?;
+        }
+        Ok(())
+    }
+
     #[must_use]
     pub const fn holds_master(&self) -> bool {
         self.master

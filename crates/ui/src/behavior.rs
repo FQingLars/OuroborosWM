@@ -10,6 +10,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
+use std::sync::{Mutex, OnceLock};
 
 use chrono::{Datelike, Offset, Timelike};
 use mlua::{Function, RegistryKey, Table, Value};
@@ -1102,6 +1103,24 @@ fn windows_table(
 ///
 /// A short-lived reaper thread calls `wait`, so finished commands do not stay
 /// as zombies while long-running applications keep the compositor loop free.
+static CHILD_ENVIRONMENT: OnceLock<Mutex<Vec<(String, String)>>> = OnceLock::new();
+
+/// Sets an environment variable inherited by every `wm.exec` child.
+///
+/// `std::env::set_var` is unsafe in edition 2024 and would also affect the
+/// compositor itself; children only need the compositor's Wayland/X11 endpoints.
+pub fn set_child_environment(key: &str, value: &str) {
+    let mut environment = CHILD_ENVIRONMENT
+        .get_or_init(|| Mutex::new(Vec::new()))
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((_, current)) = environment.iter_mut().find(|(name, _)| name == key) {
+        *current = value.to_owned();
+    } else {
+        environment.push((key.to_owned(), value.to_owned()));
+    }
+}
+
 pub(crate) fn spawn_detached(argv: &[String]) -> Result<u32, String> {
     let Some((program, args)) = argv.split_first() else {
         return Err("command argv must not be empty".to_owned());
@@ -1112,6 +1131,12 @@ pub(crate) fn spawn_detached(argv: &[String]) -> Result<u32, String> {
     let mut command = Command::new(program);
     command.args(args);
     command.stdin(Stdio::null());
+    if let Some(environment) = CHILD_ENVIRONMENT.get() {
+        let environment = environment
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        command.envs(environment.iter().map(|(key, value)| (key, value)));
+    }
     let mut child = command
         .spawn()
         .map_err(|error| format!("cannot run `{program}`: {error}"))?;

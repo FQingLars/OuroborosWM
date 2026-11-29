@@ -115,7 +115,7 @@ fn default_config_declares_the_shell_ui() {
     let (mut tree, mut shell, root) = tree_and_shell();
     let applied = config.apply(&mut tree, &mut shell, root).unwrap();
     let panel = applied.by_name["panel"];
-    let badge = applied.by_name["badge"];
+    let badge = applied.by_name["version-chip"];
     assert!(applied.by_name.contains_key("workspaces"));
     assert!(applied.by_name.contains_key("menu"));
     assert!(applied.by_name.contains_key("taskbar"));

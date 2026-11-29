@@ -74,6 +74,12 @@ pub fn run(desktop: &DesktopConfig, config: &ConfigInput) -> Result<(), Box<dyn 
     } else {
         DrmSession::open(&seat)?
     };
+    if let Err(error) = session.clear_cursor() {
+        eprintln!("cannot clear the inherited DRM cursor: {error}");
+    }
+    if let Err(error) = session.blank_outputs() {
+        eprintln!("cannot blank the inherited DRM framebuffer: {error}");
+    }
     let selected = session.select_outputs()?;
     let connectors: Vec<ConnectorCandidate> = selected
         .iter()
@@ -748,6 +754,12 @@ impl DrmApp {
 
     fn resume(&mut self) -> Result<(), Box<dyn Error>> {
         self.session.acquire_master()?;
+        if let Err(error) = self.session.clear_cursor() {
+            eprintln!("cannot clear the inherited DRM cursor: {error}");
+        }
+        if let Err(error) = self.session.blank_outputs() {
+            eprintln!("cannot blank the inherited DRM framebuffer: {error}");
+        }
         let requests: Vec<vulkan::AcquireRequest<'_>> = self
             .connectors
             .iter()

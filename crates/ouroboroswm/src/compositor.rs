@@ -68,7 +68,7 @@ use smithay::xwayland::XWaylandClientData;
 use ouroboroswm_core::{ObjectId, Rect};
 use ouroboroswm_inspect::Inspector;
 use ouroboroswm_renderer::{Color, DEFAULT_FORMAT, OffscreenTarget, SceneRenderer, VulkanContext};
-use ouroboroswm_ui::EventKind;
+use ouroboroswm_ui::{EventKind, set_child_environment};
 
 use crate::xwayland::{FocusTarget, XWaylandHost, XWaylandState, configure_surface};
 
