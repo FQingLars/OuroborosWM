@@ -2,6 +2,82 @@ use super::*;
 use smithay::wayland::compositor::{RectangleKind, RegionAttributes};
 use smithay::wayland::pointer_constraints::PointerConstraint;
 
+impl State {
+    /// Resolves the active constraint on the pointer's current focus and
+    /// applies it to a requested scene-space location.
+    ///
+    /// A popup grab owns pointer input, so constraints are skipped entirely
+    /// while one is active: outside-click dismissal and focus restore must not
+    /// be confined or frozen by a client.
+    pub(super) fn constrain_motion(
+        &mut self,
+        requested: Point<f64, Logical>,
+        popup_grab_active: bool,
+    ) -> PointerMotion {
+        let Some(target) = self.pointer.current_focus() else {
+            return PointerMotion::Send(requested);
+        };
+        let Some(surface) = target.wl_surface() else {
+            return PointerMotion::Send(requested);
+        };
+        let Some(geometry) = self.surface_geometry(&surface) else {
+            return PointerMotion::Send(requested);
+        };
+        let Some(record) = self.constraints.get(surface.as_ref()) else {
+            return PointerMotion::Send(requested);
+        };
+        let pointer = record.pointer.clone();
+        let frozen = record.locked_at;
+        let constraint = if popup_grab_active {
+            None
+        } else {
+            active_constraint(surface.as_ref(), &pointer)
+        };
+        let (motion, frozen) = constraint_motion(
+            popup_grab_active,
+            requested,
+            geometry.loc,
+            geometry.size,
+            constraint.as_ref(),
+            frozen,
+        );
+        if let Some(frozen) = frozen
+            && let Some(record) = self.constraints.get_mut(surface.as_ref())
+        {
+            record.locked_at = Some(frozen);
+        }
+        motion
+    }
+
+    /// Activates a constraint once the pointer actually enters its surface and
+    /// region. This covers constraints created before the pointer arrived.
+    pub(super) fn activate_constraint_at_cursor(&mut self) {
+        let Some((_, target, local)) = self.window_at_point() else {
+            return;
+        };
+        let Some(surface) = target.wl_surface() else {
+            return;
+        };
+        let Some(record) = self.constraints.get(surface.as_ref()) else {
+            return;
+        };
+        let pointer = record.pointer.clone();
+        let Some(geometry) = self.surface_geometry(&surface) else {
+            return;
+        };
+        let Some(active) = activate_constraint_if_inside(&surface, &pointer, local, geometry.size)
+        else {
+            return;
+        };
+        if active.kind == ConstraintKind::Locked
+            && let Some(record) = self.constraints.get_mut(surface.as_ref())
+            && record.locked_at.is_none()
+        {
+            record.locked_at = Some(local);
+        }
+    }
+}
+
 /// Kind of pointer constraint a client requested for a surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ConstraintKind {

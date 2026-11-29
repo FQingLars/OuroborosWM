@@ -1,7 +1,8 @@
+use super::geometry::topmost_object;
 use super::{
     ActiveConstraint, ConstraintKind, FocusState, OutputInfo, PointerMotion, Protocol,
     apply_layer_attributes, confine_local, constraint_motion, copy_shm, global_bounds,
-    ime_parent_geometry, left_to_right_positions, popup_rect, topmost_object,
+    ime_parent_geometry, left_to_right_positions, popup_rect,
 };
 use crate::workspace::{DesktopConfig, Workspace};
 use ash::vk;
