@@ -110,7 +110,7 @@ fn rejects_bad_types_and_forward_parents() {
 #[test]
 fn default_config_declares_the_shell_ui() {
     let config = UiConfig::load(include_str!("../../../assets/default.lua")).unwrap();
-    assert_eq!(config.nodes.len(), 8);
+    assert_eq!(config.nodes.len(), 9);
 
     let (mut tree, mut shell, root) = tree_and_shell();
     let applied = config.apply(&mut tree, &mut shell, root).unwrap();
@@ -124,7 +124,7 @@ fn default_config_declares_the_shell_ui() {
 
     assert_eq!(
         shell.inspector().get(panel, "thickness").unwrap(),
-        json!(32.0)
+        json!(36.0)
     );
     let panel_style = applied.styles.effective(panel).unwrap();
     assert_eq!(

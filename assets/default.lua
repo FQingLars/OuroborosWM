@@ -10,14 +10,18 @@ config = {
     desktop = {
         width = 1920,
         height = 1080,
-        background = "#11111b",
+        background = "#0c0c14",
         -- `wm.image` name drawn full-screen under every object. The image is
         -- declared as `builtin:wallpaper` in `ui()` below, so the shipped
         -- config needs no external files.
         wallpaper = "wallpaper",
     },
     panel = {
-        height = 32,
+        -- 36 px leaves room for a two-line clock and 28 px pills without
+        -- crowding the titlebar rhythm of client windows.
+        height = 36,
+        -- Kept as the flat fallback under `background_gradient`; the theme
+        -- rule below ramps it and draws a 1 px border.
         background = "#1e1e2e",
         foreground = "#cdd6f4",
     },
@@ -47,13 +51,13 @@ end
 -- and draws nothing instead of covering its neighbour.
 local panel_metrics = {
     padding = 8,
-    menu_width = 64,
-    workspace_slot = 24,
+    menu_width = 80,
+    workspace_slot = 26,
     workspace_count = 9,
-    clock_width = 60,
-    title_width = 160,
+    clock_width = 84,
+    title_width = 170,
     taskbar_min_width = 120,
-    gap = 8,
+    gap = 10,
 }
 
 local function panel_slots(width)
@@ -70,17 +74,19 @@ local function panel_slots(width)
     )
     local workspaces = {
         x = workspace_x,
-        y = 2,
+        y = 4,
         width = workspace_width,
-        height = math.max(0, height - 4),
+        height = inner,
     }
 
     local clock_x = math.max(workspace_x + workspace_width + m.gap, width - clock_space)
     local clock = { x = clock_x, y = 4, width = m.clock_width, height = inner }
 
+    -- The panel title is baseline-aligned with the rest of the bar: its rect
+    -- is 22 px tall and the generic text renderer insets the glyphs by 4 px.
     local title_x = workspace_x + workspace_width + m.gap
     local title_width = math.min(m.title_width, math.max(0, clock_x - m.padding - title_x))
-    local title = { x = title_x, y = 8, width = title_width, height = 20 }
+    local title = { x = title_x, y = 7, width = title_width, height = 22 }
 
     local taskbar_x = title_x + title_width
     if title_width > 0 then
@@ -111,20 +117,32 @@ local launcher_commands = {
     { label = "Browser", command = "browser", argv = { "firefox" }, icon = "icon-browser" },
 }
 
--- Launcher dropdown geometry, shared by draw, hit-testing and layout.
+-- Launcher modal geometry, shared by draw, hit-testing and layout. The card
+-- is centered in the output instead of hanging under the menu button: at
+-- 1920x1080 it becomes a 440x320 modal, and narrower outputs clamp it.
 local launcher_metrics = {
-    padding = 6,
-    width = 200,
-    item_height = 30,
+    padding = 20,
+    width = 440,
+    height = 320,
+    gap = 16,
+    title_height = 58,
+    footer_height = 24,
+    item_height = 150,
+    icon_size = 36,
 }
 
-local function launcher_rect(width)
+local function launcher_rect(width, height)
+    width = width or config.desktop.width
+    height = height or config.desktop.height
+    local card_width = math.min(launcher_metrics.width, math.max(200, width - 48))
+    local card_height = math.min(launcher_metrics.height, math.max(160, height - 64))
     return {
-        x = panel_metrics.padding,
-        y = config.panel.height + 2,
-        width = math.max(0, math.min(launcher_metrics.width, width - panel_metrics.padding * 2)),
-        height = launcher_metrics.padding * 2
-            + launcher_metrics.item_height * #launcher_commands,
+        x = (width - card_width) / 2,
+        -- Sit a hair above the optical center so the card reads as attached
+        -- to the workspace instead of floating over it.
+        y = math.max(0, (height - card_height) / 2 - 8),
+        width = card_width,
+        height = card_height,
     }
 end
 
@@ -141,18 +159,27 @@ function ui()
     -- Wall-clock label for the panel clock. It lives in a Lua upvalue instead
     -- of an attribute so the one-second timer never writes user.json.
     local clock_label = "--:--"
+    local clock_date = ""
     -- Item geometry from the last taskbar/launcher draw, reused by hit tests.
     local taskbar_items = {}
     local launcher_items = {}
+    -- Hover state is shared between the widgets and the objects under them.
+    -- Pointer-move events are the only hover signal the engine exposes (there
+    -- is no pointer-leave), so every handler that can receive a move resets
+    -- the others: moving from a pill into the clock, the desktop or a client
+    -- window clears the highlight instead of leaving it stuck.
+    local taskbar_hover = nil
+    local launcher_hover = nil
+    local launcher_pressed = nil
     local launcher_open = false
     local launcher_id = nil
 
     -- One-shot startup animation: the badge slides in during the first quarter
     -- second, then `stop = true` lets the compositor go idle again.
     local badge_slide_ms = 0
-    local badge_start_x = -88
-    local badge_target_x = 8
-    local badge_duration_ms = 240
+    local badge_start_x = -108
+    local badge_target_x = 16
+    local badge_duration_ms = 260
 
     -- Built-in PNG icons and the wallpaper are embedded in the binary as
     -- `builtin:<name>` images, so the shipped config stays self-contained.
@@ -186,6 +213,14 @@ function ui()
         )
     end
 
+    -- Replaces the alpha channel of a hex colour. Draw commands accept
+    -- `#rrggbbaa`, so translucent accents/highlights need no extra material.
+    local function with_alpha(hex, alpha)
+        hex = tostring(hex or "#ffffff"):gsub("#", "")
+        local value = math.floor(math.max(0, math.min(1, alpha)) * 255 + 0.5)
+        return "#" .. hex:sub(1, 6) .. string.format("%02x", value)
+    end
+
     local function gradient_rects(x, y, width, height, top, bottom, z, steps)
         steps = math.max(1, steps or 10)
         local cmds = {}
@@ -207,6 +242,72 @@ function ui()
         return cmds
     end
 
+    local function push_quad(cmds, x, y, width, height, color, z)
+        if width > 0 and height > 0 then
+            cmds[#cmds + 1] = {
+                x = x,
+                y = y,
+                width = width,
+                height = height,
+                color = color,
+                z = z or 0,
+            }
+        end
+    end
+
+    -- No rounded-rect shader exists, so pills are a plus-shaped stack of three
+    -- quads: the short middle rect plus two wider bands inset from the corners.
+    -- At a 22-28 px height the notch reads as a 4-6 px radius.
+    local function push_pill(cmds, x, y, width, height, color, z)
+        local radius = math.min(height / 2, math.max(3, height / 5))
+        if width <= radius * 2 then
+            push_quad(cmds, x, y, width, height, color, z)
+            return
+        end
+        push_quad(cmds, x + radius, y, width - radius * 2, height, color, z)
+        push_quad(cmds, x, y + radius, width, height - radius * 2, color, z)
+    end
+
+    -- Same trick with an explicit small radius for cards and menus. A pill
+    -- radius would scale with height, which turns a 150 px card into a cross.
+    local function push_rounded(cmds, x, y, width, height, radius, color, z)
+        radius = math.max(0, math.min(radius, width / 2, height / 2))
+        if radius <= 0 then
+            push_quad(cmds, x, y, width, height, color, z)
+            return
+        end
+        push_quad(cmds, x + radius, y, width - radius * 2, height, color, z)
+        push_quad(cmds, x, y + radius, width, height - radius * 2, color, z)
+    end
+
+    -- App accents for taskbar dots and the titlebar marker. Without a protocol
+    -- icon channel the only stable per-app signal is `app_id`; hashing it into
+    -- a small palette keeps the same app the same colour across windows.
+    local accent_palette = {
+        "#89b4fa",
+        "#a6e3a1",
+        "#fab387",
+        "#f5c2e7",
+        "#94e2d5",
+        "#f9e2af",
+        "#b4befe",
+        "#f38ba8",
+        "#74c7ec",
+    }
+
+    local function app_accent(attributes, fallback)
+        local key = tostring((attributes and attributes.app_id) or fallback or "window")
+        local hash = 0
+        for index = 1, #key do
+            hash = (hash * 31 + key:byte(index)) % 1000003
+        end
+        return accent_palette[hash % #accent_palette + 1]
+    end
+
+    local function approximate_text_width(text, size)
+        return math.max(0, #tostring(text or "")) * size * 0.6
+    end
+
     wm.type("badge", {
         attributes = {
             { name = "label", kind = "string", default = "badge" },
@@ -215,23 +316,25 @@ function ui()
         -- Type-level draw: coordinates are local to the object rect. Built-in
         -- rectangle/text commands go through the same Vulkan scene renderer.
         draw = function(self, ctx)
-            return {
-                {
-                    x = 0,
-                    y = 0,
-                    width = self.rect.width,
-                    height = self.rect.height,
-                    color = self.attributes.background or "#89b4fa",
-                },
-                {
-                    text = self.attributes.label or "badge",
-                    x = 6,
-                    y = 4,
-                    size = 12,
-                    color = "#11111b",
-                    z = 1,
-                },
+            local a = self.attributes
+            local w, h = self.rect.width, self.rect.height
+            local cmds = {}
+            -- A soft two-step shadow keeps the desktop demo chip from looking
+            -- pasted onto the wallpaper.
+            push_quad(cmds, 2, 3, w, h, "#00000040", -2)
+            push_quad(cmds, 1, 1, w, h, "#0000002a", -1)
+            push_pill(cmds, 0, 0, w, h, a.background or "#89b4fa", 0)
+            push_quad(cmds, w / 2, 0, w / 2, 1, "#ffffff30", 1)
+            push_quad(cmds, 10, h / 2 - 2, 4, 4, "#11111b", 1)
+            cmds[#cmds + 1] = {
+                text = a.label or "badge",
+                x = 20,
+                y = math.max(0, (h - 12) / 2),
+                size = 11,
+                color = "#11111b",
+                z = 1,
             }
+            return cmds
         end,
         -- Type-level handler, inherited by every badge instance.
         on_click = function(self, event)
@@ -309,6 +412,10 @@ function ui()
 
     -- Titlebar buttons are pure Lua chrome: the same rectangles are used for
     -- drawing and hit-testing, so there is no Rust-side button table.
+    --
+    -- Double-click-to-maximize is not expressible here: pointer events carry no
+    -- timestamp/click-count, so two slow clicks cannot be told apart from a
+    -- double click. The titlebar button and Alt+F10 are the supported paths.
     local function window_buttons(self)
         local a = self.attributes
         local w, h = self.rect.width, self.rect.height
@@ -356,6 +463,8 @@ function ui()
     -- object, not a Rust popup, so Lua owns when it is shown.
     local function close_launcher(windows)
         windows = windows or {}
+        launcher_hover = nil
+        launcher_pressed = nil
         if launcher_open and launcher_id ~= nil then
             launcher_open = false
             windows[#windows + 1] = { id = launcher_id, visible = false }
@@ -555,14 +664,16 @@ function ui()
             }
         end
         -- Classic cascade. `event.windows` includes the new window, so the
-        -- first tile starts at (100, 100) and later ones step by 28 px.
+        -- first tile starts at (100, 100) and later ones step by 28 px. The
+        -- 64 px offset is chosen so the 36 px panel still lands the first
+        -- window at the same comfortable y as before.
         local count = math.max(0, #(event.windows or {}) - 1)
         local offset = (count % 8) * 28
         local width = math.min(800, math.max(320, screen.width - 80))
         local height = math.min(600, math.max(200, available_height - 48))
         return {
             x = math.min(100 + offset, math.max(0, screen.width - width)),
-            y = math.min(top + 68 + offset, math.max(top, screen.height - height)),
+            y = math.min(top + 64 + offset, math.max(top, screen.height - height)),
             width = width,
             height = height,
         }
@@ -620,20 +731,49 @@ function ui()
             local cmds = {}
             for index = 1, count do
                 local active = index == current_workspace
+                local pill_width = math.max(1, slot - 4)
+                local pill_x = (index - 1) * slot + 2
+                local pill_y = 3
+                local pill_height = math.max(1, h - 6)
+                if active then
+                    push_pill(
+                        cmds,
+                        pill_x,
+                        pill_y,
+                        pill_width,
+                        pill_height,
+                        a.active_color or "#89b4fa",
+                        0
+                    )
+                    -- A 1 px top highlight gives the filled pill a little depth
+                    -- without another shader.
+                    push_quad(
+                        cmds,
+                        pill_x + 3,
+                        pill_y,
+                        math.max(0, pill_width - 6),
+                        1,
+                        "#ffffff40",
+                        1
+                    )
+                else
+                    push_pill(
+                        cmds,
+                        pill_x,
+                        pill_y,
+                        pill_width,
+                        pill_height,
+                        a.inactive_color or "#262636",
+                        0
+                    )
+                end
+                local label = tostring(index)
                 cmds[#cmds + 1] = {
-                    x = (index - 1) * slot + 2,
-                    y = 2,
-                    width = math.max(1, slot - 4),
-                    height = math.max(1, h - 4),
-                    color = active and (a.active_color or "#89b4fa") or (a.inactive_color or "#313244"),
-                    z = 0,
-                }
-                cmds[#cmds + 1] = {
-                    text = tostring(index),
-                    x = (index - 1) * slot + slot / 2 - 4,
+                    text = label,
+                    x = pill_x + (pill_width - size * 0.6) / 2,
                     y = math.max(0, (h - size) / 2),
                     size = size,
-                    color = a.foreground or "#11111b",
+                    color = active and (a.foreground or "#11111b") or "#8a8fa8",
                     z = 1,
                 }
             end
@@ -649,11 +789,19 @@ function ui()
 
     -- Panel clock: the one-second `on_timer` formats `event.time` (local wall
     -- clock from the compositor) into a label held in a Lua upvalue. `os` is
-    -- not available in the sandbox, so no date library is used here.
+    -- not available in the sandbox, so no date library is used here. The same
+    -- tick also formats the small date line, so no extra timer wakes the
+    -- compositor.
+    local month_names = {
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun",
+        "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    }
+
     wm.type("clock", {
         attributes = {
             { name = "foreground", kind = "color", default = "#cdd6f4" },
             { name = "font_size", kind = "float", default = 14 },
+            { name = "date_color", kind = "color", default = "#7f849c" },
             { name = "hour12", kind = "bool", default = false },
         },
         timer_interval = 1000,
@@ -676,6 +824,8 @@ function ui()
             else
                 clock_label = string.format("%02d:%02d", hour, minute)
             end
+            local month = month_names[math.max(1, math.min(12, now.month or 1))]
+            clock_date = string.format("%d %s", now.day or 1, month)
             return true
         end,
         draw = function(self)
@@ -685,30 +835,45 @@ function ui()
             if width < 20 then
                 return {}
             end
-            local label_width = #clock_label * size * 0.6
-            return {
+            local label_width = approximate_text_width(clock_label, size)
+            local cmds = {
                 {
                     text = clock_label,
-                    x = math.max(0, (width - label_width) / 2),
-                    y = math.max(0, (self.rect.height - size) / 2),
+                    x = math.max(0, width - label_width - 2),
+                    y = math.max(0, (self.rect.height - size) / 2 - 4),
                     size = size,
                     color = a.foreground or "#cdd6f4",
                 },
             }
+            if clock_date ~= "" and self.rect.height >= 20 then
+                local date_size = math.max(8, size - 5)
+                cmds[#cmds + 1] = {
+                    text = clock_date,
+                    x = math.max(0, width - approximate_text_width(clock_date, date_size) - 2),
+                    y = math.max(0, (self.rect.height + size) / 2 - 3),
+                    size = date_size,
+                    color = a.date_color or "#7f849c",
+                    z = 1,
+                }
+            end
+            return cmds
         end,
     })
 
     -- Window list: draw reads `ctx.windows` (already visible-only) and stores
-    -- item rects for the next click. Focused windows get an accent bar.
+    -- item rects for the next click. Each pill carries an app accent dot and a
+    -- focused window gets a brighter fill plus a hairline. Hover comes from
+    -- pointer-move events; the panel and the other widgets clear `taskbar_hover`
+    -- when the pointer leaves, because the engine has no pointer-leave event.
     wm.type("taskbar", {
         attributes = {
             { name = "item_width", kind = "float", default = 168 },
             { name = "item_gap", kind = "float", default = 4 },
-            { name = "background", kind = "color", default = "#313244" },
-            { name = "active_background", kind = "color", default = "#45475a" },
+            { name = "background", kind = "color", default = "#202031" },
+            { name = "active_background", kind = "color", default = "#313248" },
             { name = "foreground", kind = "color", default = "#cdd6f4" },
             { name = "active_color", kind = "color", default = "#89b4fa" },
-            { name = "font_size", kind = "float", default = 12 },
+            { name = "font_size", kind = "float", default = 11 },
         },
         draw = function(self, ctx)
             local a = self.attributes
@@ -733,8 +898,10 @@ function ui()
                 a.item_width or 168,
                 (width - gap * (#windows - 1)) / #windows
             )
-            local size = a.font_size or 12
+            local size = a.font_size or 11
             local cmds = {}
+            local pill_height = math.max(14, height - 8)
+            local pill_y = math.max(0, (height - pill_height) / 2)
             for index, window in ipairs(windows) do
                 local x = (index - 1) * (item_width + gap)
                 if x + 1 > width then
@@ -743,46 +910,39 @@ function ui()
                 local cell = math.min(item_width, width - x)
                 if cell > 4 then
                     local active = window.focused == true
-                    local top = active and (a.active_background or "#45475a")
-                        or (a.background or "#313244")
-                    local bottom = mix_color(top, "#181825", 0.35)
-                    for _, strip in ipairs(gradient_rects(
-                        x,
-                        0,
-                        cell,
-                        height,
-                        top,
-                        bottom,
-                        0,
-                        4
-                    )) do
-                        cmds[#cmds + 1] = strip
-                    end
-                    cmds[#cmds + 1] = {
-                        x = x,
-                        y = 0,
-                        width = cell,
-                        height = 1,
-                        color = active and (a.active_color or "#89b4fa") or "#45475a",
-                        z = 1,
-                    }
+                    local hovered = taskbar_hover == window.id
+                    local fill = active and (a.active_background or "#313248")
+                        or (hovered and "#2a2a3e" or (a.background or "#202031"))
+                    push_pill(cmds, x, pill_y, cell, pill_height, fill, 0)
                     if active then
-                        cmds[#cmds + 1] = {
-                            x = x,
-                            y = 0,
-                            width = math.min(3, cell),
-                            height = height,
-                            color = a.active_color or "#89b4fa",
-                            z = 1,
-                        }
+                        push_quad(cmds, x + 4, pill_y, math.max(0, cell - 8), 1, "#ffffff1f", 1)
+                        push_pill(
+                            cmds,
+                            x,
+                            pill_y,
+                            math.min(3, cell),
+                            pill_height,
+                            a.active_color or "#89b4fa",
+                            1
+                        )
+                    elseif hovered then
+                        push_quad(cmds, x + 4, pill_y, math.max(0, cell - 8), 1, "#ffffff12", 1)
                     end
-                    if cell >= 40 then
+                    local accent = app_accent(window.attributes, window.name)
+                    if cell >= 24 then
+                        local dot = math.min(6, math.max(3, cell / 12))
+                        local dot_x = x + 10
+                        local dot_y = pill_y + (pill_height - dot) / 2
+                        push_quad(cmds, dot_x, dot_y, dot, dot, active and accent or "#8a8a9e", 2)
+                    end
+                    if cell >= 44 then
+                        local dot = math.min(6, math.max(3, cell / 12))
                         cmds[#cmds + 1] = {
-                            text = fit_text(window_label(window), cell - 14, size),
-                            x = x + 8,
-                            y = math.max(0, (height - size) / 2),
+                            text = fit_text(window_label(window), cell - 30, size),
+                            x = x + 10 + dot + 8,
+                            y = math.max(0, pill_y + (pill_height - size) / 2),
                             size = size,
-                            color = a.foreground or "#cdd6f4",
+                            color = active and (a.foreground or "#cdd6f4") or "#a6adc8",
                             z = 2,
                         }
                     end
@@ -795,10 +955,22 @@ function ui()
             end
             return cmds
         end,
+        on_pointer_move = function(self, event)
+            local hover = nil
+            for _, item in ipairs(taskbar_items) do
+                if event.local_x >= item.x and event.local_x < item.x + item.width then
+                    hover = item.id
+                    break
+                end
+            end
+            taskbar_hover = hover
+            return { consume = true }
+        end,
         on_pointer_down = function(self, event)
             local x = event.local_x
             for _, item in ipairs(taskbar_items) do
                 if x >= item.x and x < item.x + item.width then
+                    taskbar_hover = item.id
                     return {
                         consume = true,
                         windows = close_launcher({ {
@@ -815,21 +987,29 @@ function ui()
         end,
     })
 
-    -- Launcher dropdown: a normal scene object toggled through the same
-    -- `windows` visibility action as client windows. Items only reference
-    -- allowlisted command names, never arbitrary argv.
+    -- Launcher modal: a normal scene object toggled through the same
+    -- `windows` visibility action as client windows. It is centered, draws its
+    -- own card/shadow (no rounded-rect shader, so the card stays rectangular
+    -- with a 1 px accent edge), and lists only allowlisted command names.
+    --
+    -- Open/close fade is intentionally not attempted: `on_frame` targets are
+    -- one-shot per config build (the workspace only re-arms an object after a
+    -- rebuild or a tree-size change), so a handler that finishes while the
+    -- menu is closed never runs again, and keeping it alive would pin the
+    -- compositor at 60 fps while idle. The modal therefore appears atomically;
+    -- the static card is tuned to carry the transition instead.
     wm.type("launcher", {
         attributes = {
-            { name = "item_height", kind = "int", default = launcher_metrics.item_height },
+            { name = "item_height", kind = "int", default = 150 },
             { name = "padding", kind = "int", default = launcher_metrics.padding },
-            { name = "font_size", kind = "float", default = 13 },
-            { name = "background", kind = "color", default = "#1e1e2e" },
+            { name = "font_size", kind = "float", default = 12 },
+            { name = "background", kind = "color", default = "#202031" },
             { name = "foreground", kind = "color", default = "#cdd6f4" },
             { name = "hint_color", kind = "color", default = "#6c7086" },
             { name = "accent", kind = "color", default = "#89b4fa" },
             { name = "border", kind = "color", default = "#45475a" },
         },
-        draw = function(self)
+        draw = function(self, ctx)
             local a = self.attributes
             local width, height = self.rect.width, self.rect.height
             launcher_items = {}
@@ -837,89 +1017,246 @@ function ui()
                 return {}
             end
             local padding = a.padding or launcher_metrics.padding
-            local item_height = a.item_height or launcher_metrics.item_height
-            local size = a.font_size or 13
-            local cmds = gradient_rects(
+            local size = a.font_size or 12
+            local count = #launcher_commands
+            local gap = launcher_metrics.gap
+            local title_height = launcher_metrics.title_height
+            local footer_height = launcher_metrics.footer_height
+            local cmds = {}
+
+            -- Modal scrim: one translucent quad covering the output. It is
+            -- drawn from the launcher object, so it does not need its own tree
+            -- node and disappears with the card. Clients still receive clicks
+            -- through it; the desktop/panel/window handlers dismiss instead.
+            if ctx ~= nil and ctx.width ~= nil and ctx.height ~= nil then
+                push_quad(
+                    cmds,
+                    -self.rect.x,
+                    -self.rect.y,
+                    ctx.width,
+                    ctx.height,
+                    "#07070db8",
+                    -20
+                )
+            end
+
+            -- Emulated blur: three hard offset quads with decreasing alpha.
+            -- There is no blur shader and adding one is out of scope for the
+            -- default config; the stack reads as a soft edge at this size.
+            push_quad(cmds, 10, 18, width, height, "#00000038", -13)
+            push_quad(cmds, 6, 12, width, height, "#00000050", -12)
+            push_quad(cmds, 3, 6, width, height, "#00000068", -11)
+
+            local background = a.background or "#202031"
+            for _, strip in ipairs(gradient_rects(
                 0,
                 0,
                 width,
                 height,
-                a.background or "#1e1e2e",
-                mix_color(a.background or "#1e1e2e", "#000000", 0.35),
+                mix_color(background, "#ffffff", 0.06),
+                mix_color(background, "#000000", 0.45),
                 0,
-                16
+                18
+            )) do
+                cmds[#cmds + 1] = strip
+            end
+            -- Hairline frame: a brighter top edge and a subtle accent segment
+            -- under the title.
+            push_quad(cmds, 0, 0, width, 1, "#ffffff26", 1)
+            push_quad(cmds, 0, height - 1, width, 1, "#00000066", 1)
+            push_quad(cmds, 0, 0, 1, height, a.border or "#45475a", 1)
+            push_quad(cmds, width - 1, 0, 1, height, a.border or "#45475a", 1)
+            push_quad(cmds, padding, title_height - 16, width - padding * 2, 1, "#ffffff14", 1)
+
+            -- Header: accent bar + title + item count.
+            push_quad(cmds, padding, 21, 3, 18, a.accent or "#89b4fa", 2)
+            cmds[#cmds + 1] = {
+                text = "Applications",
+                x = padding + 14,
+                y = 20,
+                size = 16,
+                color = a.foreground or "#cdd6f4",
+                z = 2,
+            }
+            local count_label = string.format("%d apps", count)
+            local count_size = 10
+            cmds[#cmds + 1] = {
+                text = count_label,
+                x = width - padding - approximate_text_width(count_label, count_size),
+                y = 24,
+                size = count_size,
+                color = a.hint_color or "#6c7086",
+                z = 2,
+            }
+
+            -- Three columns of equal cards. The grid is recomputed from the
+            -- live rect, so a narrow output shrinks the cards instead of
+            -- letting them escape the card.
+            local inner = math.max(0, width - padding * 2)
+            local card_width = math.max(1, (inner - gap * (count - 1)) / count)
+            local card_height = math.min(
+                a.item_height or launcher_metrics.item_height,
+                math.max(76, height - title_height - footer_height - padding)
             )
-            cmds[#cmds + 1] = {
-                x = 0,
-                y = 0,
-                width = width,
-                height = math.min(2, height),
-                color = a.accent or "#89b4fa",
-                z = 1,
-            }
-            cmds[#cmds + 1] = {
-                x = 0,
-                y = math.max(0, height - 1),
-                width = width,
-                height = 1,
-                color = a.border or "#45475a",
-                z = 1,
-            }
+            local available = math.max(0, height - title_height - footer_height - padding)
+            local card_y = title_height + math.max(0, (available - card_height) / 2)
+            local icon_size = math.max(
+                18,
+                math.min(
+                    launcher_metrics.icon_size,
+                    card_width * 0.42,
+                    card_height * 0.38
+                )
+            )
             for index, entry in ipairs(launcher_commands) do
-                local y = padding + (index - 1) * item_height
-                if y + item_height <= height then
-                    local icon_size = math.min(16, math.max(10, item_height - 10))
-                    local text_x = 12
-                    if entry.icon ~= nil then
-                        cmds[#cmds + 1] = {
-                            image = entry.icon,
-                            x = 12,
-                            y = y + math.max(0, (item_height - icon_size) / 2),
-                            width = icon_size,
-                            height = icon_size,
-                            z = 2,
-                        }
-                        text_x = 12 + icon_size + 8
-                    end
+                local card_x = padding + (index - 1) * (card_width + gap)
+                local hovered = launcher_hover == index
+                local pressed = launcher_pressed == index
+                local fill = "#2b2b40"
+                if pressed then
+                    fill = with_alpha(a.accent or "#89b4fa", 0.30)
+                elseif hovered then
+                    fill = "#363653"
+                end
+                push_rounded(cmds, card_x, card_y, card_width, card_height, 8, fill, 1)
+                push_quad(
+                    cmds,
+                    card_x + 4,
+                    card_y,
+                    math.max(0, card_width - 8),
+                    1,
+                    hovered and with_alpha(a.accent or "#89b4fa", 0.55) or "#ffffff12",
+                    2
+                )
+                if hovered or pressed then
+                    push_quad(
+                        cmds,
+                        card_x,
+                        card_y + card_height - 2,
+                        card_width,
+                        2,
+                        with_alpha(a.accent or "#89b4fa", pressed and 1.0 or 0.6),
+                        2
+                    )
+                end
+                -- Icon plate: a small rounded tile behind the PNG, so the
+                -- 24 px builtin icon does not float in an empty card.
+                local tile = math.min(card_width - 16, math.max(36, icon_size + 20))
+                local tile_x = card_x + (card_width - tile) / 2
+                local tile_y = card_y + 22
+                push_rounded(
+                    cmds,
+                    tile_x,
+                    tile_y,
+                    tile,
+                    tile,
+                    10,
+                    hovered and with_alpha(a.accent or "#89b4fa", 0.22) or "#ffffff17",
+                    2
+                )
+                push_quad(cmds, tile_x + 8, tile_y, math.max(0, tile - 16), 1, "#ffffff1f", 3)
+                if entry.icon ~= nil then
                     cmds[#cmds + 1] = {
-                        text = entry.label,
-                        x = text_x,
-                        y = y + math.max(0, (item_height - size) / 2),
-                        size = size,
-                        color = a.foreground or "#cdd6f4",
-                        z = 2,
-                    }
-                    local hint = fit_text(entry.argv[1] or "", width * 0.4, size - 2)
-                    if width >= 140 then
-                        cmds[#cmds + 1] = {
-                            text = hint,
-                            x = width - 12 - #hint * (size - 2) * 0.6,
-                            y = y + math.max(0, (item_height - size) / 2),
-                            size = size - 2,
-                            color = a.hint_color or "#6c7086",
-                            z = 2,
-                        }
-                    end
-                    launcher_items[#launcher_items + 1] = {
-                        y = y,
-                        height = item_height,
-                        command = entry.command,
+                        image = entry.icon,
+                        x = card_x + (card_width - icon_size) / 2,
+                        y = tile_y + (tile - icon_size) / 2,
+                        width = icon_size,
+                        height = icon_size,
+                        z = 3,
                     }
                 end
+                local label_y = card_y + card_height - 42
+                local label = fit_text(entry.label, card_width - 12, size)
+                cmds[#cmds + 1] = {
+                    text = label,
+                    x = card_x + (card_width - approximate_text_width(label, size)) / 2,
+                    y = label_y,
+                    size = size,
+                    color = a.foreground or "#cdd6f4",
+                    z = 3,
+                }
+                local hint = fit_text(entry.argv[1] or "", card_width - 12, size - 2)
+                cmds[#cmds + 1] = {
+                    text = hint,
+                    x = card_x
+                        + (card_width - approximate_text_width(hint, size - 2)) / 2,
+                    y = label_y + size + 4,
+                    size = size - 2,
+                    color = a.hint_color or "#6c7086",
+                    z = 3,
+                }
+                launcher_items[#launcher_items + 1] = {
+                    x = card_x,
+                    y = card_y,
+                    width = card_width,
+                    height = card_height,
+                    command = entry.command,
+                }
             end
+
+            -- Footer hint. It doubles as documentation for the Esc shortcut,
+            -- which lives in `wm.global` rather than this handler.
+            cmds[#cmds + 1] = {
+                text = "Click an app  ·  Esc closes",
+                x = padding,
+                y = height - footer_height + 6,
+                size = 9,
+                color = a.hint_color or "#6c7086",
+                z = 2,
+            }
             return cmds
         end,
+        on_pointer_move = function(self, event)
+            local found = nil
+            for index, item in ipairs(launcher_items) do
+                if event.local_x >= item.x and event.local_x < item.x + item.width
+                    and event.local_y >= item.y and event.local_y < item.y + item.height then
+                    found = index
+                    break
+                end
+            end
+            launcher_hover = found
+            taskbar_hover = nil
+            return { consume = true }
+        end,
         on_pointer_down = function(self, event)
+            launcher_pressed = nil
+            for index, item in ipairs(launcher_items) do
+                if event.local_x >= item.x and event.local_x < item.x + item.width
+                    and event.local_y >= item.y and event.local_y < item.y + item.height then
+                    launcher_pressed = index
+                    break
+                end
+            end
+            return { consume = true }
+        end,
+        on_pointer_up = function(self, event)
+            launcher_pressed = nil
+            return { consume = true }
+        end,
+        -- Launch on click, not on press: the card gets a visible pressed state
+        -- and a drag off the item cancels the launch (the engine only sends
+        -- `click` when the release happens over the same object).
+        on_click = function(self, event)
+            local launched = false
             for _, item in ipairs(launcher_items) do
-                if event.local_y >= item.y and event.local_y < item.y + item.height then
+                if event.local_x >= item.x and event.local_x < item.x + item.width
+                    and event.local_y >= item.y and event.local_y < item.y + item.height then
                     local ok, error = pcall(wm.exec, item.command)
                     if not ok then
                         -- Missing binaries are logged; the compositor stays up.
                         wm.log("launcher: " .. tostring(error))
                     end
+                    launched = true
                     break
                 end
             end
+            launcher_pressed = nil
+            if not launched then
+                -- Clicks on the title/padding keep the modal open.
+                return { consume = true }
+            end
+            launcher_hover = nil
             launcher_open = false
             return { consume = true, windows = { { id = self.id, visible = false } } }
         end,
@@ -930,29 +1267,25 @@ function ui()
             local a = self.attributes
             local w, h = self.rect.width, self.rect.height
             local th = math.max(0, math.min(a.title_height or 24, h))
+            local focused = self.focused == true
             local cmds = {}
-            -- Hard-edged drop shadow, drawn one layer below the window fill
-            -- and texture. No blur; the primitive is a plain offset quad.
+            -- Emulated blur: a focused window gets a three-step shadow, an
+            -- unfocused one only a single muted quad. No blur shader.
             if w > 0 and h > 0 then
-                cmds[#cmds + 1] = {
-                    x = 6,
-                    y = 8,
-                    width = w,
-                    height = h,
-                    color = "#00000055",
-                    z = -1,
-                }
+                if focused then
+                    push_quad(cmds, 7, 12, w, h, "#00000026", -4)
+                    push_quad(cmds, 4, 8, w, h, "#0000003d", -3)
+                    push_quad(cmds, 2, 5, w, h, "#0000005c", -2)
+                else
+                    push_quad(cmds, 3, 5, w, h, "#00000040", -2)
+                end
             end
+            -- Opaque underlay so a window without a client buffer does not
+            -- show the wallpaper through its content area.
+            push_quad(cmds, 0, 0, w, h, "#14141e", 0)
             local bg = a.background
             if bg and bg ~= "#00000000" then
-                cmds[#cmds + 1] = {
-                    x = 0,
-                    y = 0,
-                    width = w,
-                    height = h,
-                    color = bg,
-                    z = 0,
-                }
+                push_quad(cmds, 0, 0, w, h, bg, 0)
             end
             cmds[#cmds + 1] = {
                 texture = true,
@@ -964,14 +1297,35 @@ function ui()
                 z = 1,
             }
             if th > 0 then
-                cmds[#cmds + 1] = {
-                    x = 0,
-                    y = 0,
-                    width = w,
-                    height = th,
-                    color = a.title_background or "#1e1e2e",
-                    z = 2,
-                }
+                local base_title = a.title_background or "#20202e"
+                local top, bottom
+                if focused then
+                    top = mix_color(base_title, "#ffffff", 0.10)
+                    bottom = mix_color(base_title, "#000000", 0.25)
+                else
+                    top = mix_color(base_title, "#000000", 0.08)
+                    bottom = mix_color(base_title, "#000000", 0.40)
+                end
+                for _, strip in ipairs(gradient_rects(0, 0, w, th, top, bottom, 2, 4)) do
+                    cmds[#cmds + 1] = strip
+                end
+                push_quad(cmds, 0, 0, w, 1, "#ffffff14", 3)
+                push_quad(cmds, 0, math.max(0, th - 1), w, 1, "#00000070", 3)
+
+                local accent = app_accent(a, "window")
+                if not focused then
+                    accent = "#5a5a72"
+                end
+                push_quad(
+                    cmds,
+                    10,
+                    math.max(0, (th - 14) / 2),
+                    3,
+                    math.min(14, math.max(0, th - 8)),
+                    accent,
+                    4
+                )
+
                 local label = a.app_id
                 if label == nil or label == "" then
                     label = a.title
@@ -979,49 +1333,77 @@ function ui()
                 if label == nil or label == "" then
                     label = "Window"
                 end
-                local size = math.min(14, math.max(1, th - 4))
+                local buttons = window_buttons(self)
+                local label_right = w - 10
+                if buttons[1] ~= nil then
+                    label_right = buttons[1].x - 8
+                end
+                local size = math.min(13, math.max(1, th - 10))
+                local title_color = a.title_color or "#cdd6f4"
+                if not focused then
+                    title_color = mix_color(title_color, "#20202e", 0.45)
+                end
                 cmds[#cmds + 1] = {
-                    text = label,
-                    x = 8,
+                    text = fit_text(label, math.max(0, label_right - 22), size),
+                    x = 20,
                     y = math.max(0, (th - size) / 2),
                     size = size,
-                    color = a.title_color or "#cdd6f4",
-                    z = 3,
+                    color = title_color,
+                    z = 4,
                 }
+
                 local glyphs = {
                     minimize = "-",
-                    maximize = "[]",
+                    maximize = "+",
                     close = "x",
                 }
-                local accents = {
-                    minimize = "#f9e2af",
-                    maximize = "#a6e3a1",
-                    close = "#f38ba8",
+                local glyph_colors = {
+                    minimize = focused and "#f9e2af" or "#6c7086",
+                    maximize = focused and "#a6e3a1" or "#6c7086",
+                    close = focused and "#f38ba8" or "#8a6d7c",
                 }
-                for _, button in ipairs(window_buttons(self)) do
-                    local fill = self.focused and accents[button.kind] or "#6c7086"
-                    cmds[#cmds + 1] = {
-                        x = button.x,
-                        y = button.y,
-                        width = button.width,
-                        height = button.height,
-                        color = fill,
-                        z = 5,
-                    }
+                for _, button in ipairs(buttons) do
+                    -- Ghost buttons: the close control gets a translucent red
+                    -- plate so it is discoverable, the other two stay flat.
+                    -- Hover/press colouring is not available: the engine has
+                    -- no pointer-leave event and the press closes immediately.
+                    if button.kind == "close" and focused then
+                        push_pill(
+                            cmds,
+                            button.x,
+                            button.y,
+                            button.width,
+                            button.height,
+                            "#f38ba840",
+                            5
+                        )
+                    elseif focused then
+                        push_pill(
+                            cmds,
+                            button.x,
+                            button.y,
+                            button.width,
+                            button.height,
+                            "#ffffff0a",
+                            5
+                        )
+                    end
+                    local glyph = glyphs[button.kind]
                     local glyph_size = math.max(1, button.height - 6)
                     cmds[#cmds + 1] = {
-                        text = glyphs[button.kind],
-                        x = button.x + (button.width - glyph_size) / 2,
+                        text = glyph,
+                        x = button.x
+                            + (button.width - approximate_text_width(glyph, glyph_size)) / 2,
                         y = button.y + (button.height - glyph_size) / 2,
                         size = glyph_size,
-                        color = "#11111b",
+                        color = glyph_colors[button.kind],
                         z = 6,
                     }
                 end
             end
             local color = a.border_color or "#45475a"
             local bw = a.border_width or 0
-            if self.focused then
+            if focused then
                 color = a.focus_border or "#89b4fa"
                 bw = a.focus_width or 2
             end
@@ -1085,6 +1467,7 @@ function ui()
             local a = self.attributes
             local r = self.rect
             local x, y = event.local_x, event.local_y
+            taskbar_hover = nil
             local grip = math.max(6, math.min(a.resize_grip or 16, r.width / 4, r.height / 4))
             local left = x < grip
             local right = (not left) and x >= r.width - grip
@@ -1146,6 +1529,11 @@ function ui()
         on_pointer_move = function(self, event)
             local d = window_drag
             if d == nil or d.id ~= self.id then
+                -- Moving from a taskbar pill into a client window must not leave
+                -- the pill highlighted: this handler is the only event that
+                -- arrives when the pointer crosses onto a surface.
+                taskbar_hover = nil
+                launcher_hover = nil
                 return false
             end
             local r = d.rect
@@ -1184,8 +1572,18 @@ function ui()
         draw = function(self)
             local a = self.attributes
             local w, h = self.rect.width, self.rect.height
-            local cmds = {
-                { texture = true, x = 0, y = 0, width = w, height = h, tint = "#ffffff", z = 0 },
+            local cmds = {}
+            if w > 0 and h > 0 then
+                push_quad(cmds, 3, 6, w, h, "#00000040", -2)
+            end
+            cmds[#cmds + 1] = {
+                texture = true,
+                x = 0,
+                y = 0,
+                width = w,
+                height = h,
+                tint = "#ffffff",
+                z = 0,
             }
             local bw = a.border_width or 0
             if bw > 0 then
@@ -1241,8 +1639,12 @@ function ui()
         -- Vertical ramp from the generic object renderer; the flat
         -- `background` above remains the fallback if the gradient is edited
         -- into an invalid shape.
-        background_gradient = { "#24243a", "#181825" },
-        shadow = "#00000066",
+        background_gradient = { "#272740", "#171724" },
+        -- A 1 px border is the closest the generic renderer gets to the
+        -- hairline highlight/shadow pair: it is drawn on every edge at once.
+        border_color = "#30304a",
+        border_width = 1,
+        shadow = "#00000080",
         shadow_offset = { 0, 3 },
         foreground = config.panel.foreground,
         thickness = config.panel.height,
@@ -1251,6 +1653,13 @@ function ui()
     -- Increase if corners are hard to hit on a high-DPI display.
     wm.style("theme", "window", {
         resize_grip = 16,
+        -- 30 px titlebar: the button hit boxes stay 18 px with a 6 px gap so
+        -- the existing Lua chrome geometry keeps working.
+        title_height = 30,
+        title_color = "#e6e9ff",
+        title_background = "#24243a",
+        border_color = "#34344a",
+        border_width = 1,
         focus_border = config.focus.border,
         focus_width = config.focus.width,
     })
@@ -1260,7 +1669,7 @@ function ui()
     })
     wm.style("theme", ".panel-title", {
         color = config.panel.foreground,
-        size = 16,
+        size = 13,
     })
     wm.style("theme", "button", {
         background = "#313244",
@@ -1272,6 +1681,64 @@ function ui()
         background = "#89b4fa",
         color = "#11111b",
         size = 12,
+    })
+
+    -- Full-output scene object below client windows. Two jobs: it draws the
+    -- vignette over the builtin wallpaper, and it gives empty desktop clicks a
+    -- target so "click outside" can dismiss the launcher. It is not a
+    -- privileged layer: the same object API and hit-testing apply.
+    wm.type("desktop", { attributes = {} })
+    wm.spawn("desktop", nil, {
+        name = "desktop",
+        z = -2500,
+        rect = {
+            x = 0,
+            y = 0,
+            width = config.desktop.width,
+            height = config.desktop.height,
+        },
+        draw = function(self, ctx)
+            local w = math.max(0, ctx.width or self.rect.width)
+            local h = math.max(0, ctx.height or self.rect.height)
+            local cmds = {}
+            -- Stepped vignette: separate bands (no overlap) with a quadratic
+            -- falloff, so the edge reads as a smooth darkening instead of the
+            -- hard seam two large translucent rectangles would leave. No
+            -- shader, no external image.
+            local function bands(horizontal, side, depth, steps, alpha)
+                depth = math.min(depth, horizontal and w / 2 or h / 2)
+                steps = math.max(1, steps)
+                local step = depth / steps
+                for index = 0, steps - 1 do
+                    local t = (index + 0.5) / steps
+                    local color = with_alpha("#05050b", alpha * (1 - t) * (1 - t))
+                    local offset = index * step
+                    if horizontal then
+                        local x = side == "left" and offset or (w - depth + (steps - 1 - index) * step)
+                        push_quad(cmds, x, 0, step, h, color, 0)
+                    else
+                        local y = side == "top" and offset or (h - depth + (steps - 1 - index) * step)
+                        push_quad(cmds, 0, y, w, step, color, 0)
+                    end
+                end
+            end
+            bands(true, "left", 180, 18, 0.16)
+            bands(true, "right", 180, 18, 0.16)
+            bands(false, "top", 110, 10, 0.10)
+            bands(false, "bottom", 190, 16, 0.20)
+            return cmds
+        end,
+        on_pointer_down = function(self, event)
+            if launcher_open then
+                return close_launcher({ consume = true })
+            end
+            return { consume = true }
+        end,
+        on_pointer_move = function(self, event)
+            taskbar_hover = nil
+            launcher_hover = nil
+            return { consume = true }
+        end,
     })
 
     local panel = wm.spawn("panel", nil, {
@@ -1295,6 +1762,13 @@ function ui()
             end
             return false
         end,
+        -- Moves that reach the panel (over its title, clock or empty space)
+        -- clear the taskbar highlight; there is no pointer-leave event.
+        on_pointer_move = function(self, event)
+            taskbar_hover = nil
+            launcher_hover = nil
+            return false
+        end,
     })
 
     local slots = panel_slots(config.desktop.width)
@@ -1306,7 +1780,7 @@ function ui()
         rect = slots.title,
         attributes = {
             content = config.name,
-            size = 16,
+            size = 13,
             color = config.panel.foreground,
         },
     })
@@ -1318,9 +1792,9 @@ function ui()
         attributes = {
             count = workspace_limit,
             active_color = config.focus.border,
-            inactive_color = "#313244",
+            inactive_color = "#262636",
             foreground = "#11111b",
-            font_size = 12,
+            font_size = 11,
         },
     })
 
@@ -1330,9 +1804,48 @@ function ui()
         rect = slots.menu,
         attributes = {
             label = "Menu",
-            background = "#313244",
-            foreground = "#cdd6f4",
+            background = "#252536",
+            foreground = "#a6adc8",
         },
+        -- Custom draw so the builtin terminal icon and the label share the
+        -- badge rectangle instead of the generic icon/text stack overlapping.
+        -- The node keeps the builtin `button` type and its style attributes.
+        draw = function(self)
+            local a = self.attributes
+            local w, h = self.rect.width, self.rect.height
+            local cmds = {}
+            local active = launcher_open
+            push_pill(cmds, 0, 0, w, h, a.background or "#252536", 0)
+            if active then
+                push_pill(cmds, 0, 0, w, h, with_alpha("#89b4fa", 0.16), 1)
+            end
+            push_quad(
+                cmds,
+                3,
+                0,
+                math.max(0, w - 6),
+                1,
+                active and with_alpha("#89b4fa", 0.55) or "#ffffff14",
+                1
+            )
+            cmds[#cmds + 1] = {
+                image = "icon-terminal",
+                x = 10,
+                y = math.max(0, (h - 16) / 2),
+                width = 16,
+                height = 16,
+                z = 2,
+            }
+            cmds[#cmds + 1] = {
+                text = "Menu",
+                x = 32,
+                y = math.max(0, (h - 13) / 2),
+                size = 13,
+                color = active and "#e6e9ff" or (a.foreground or "#a6adc8"),
+                z = 2,
+            }
+            return cmds
+        end,
         -- The launcher is a normal scene object; only its visibility changes.
         on_click = function(self, event)
             launcher_open = not launcher_open
@@ -1354,6 +1867,7 @@ function ui()
             item_width = 168,
             item_gap = 4,
             active_color = config.focus.border,
+            font_size = 11,
         },
     })
 
@@ -1363,7 +1877,8 @@ function ui()
         rect = slots.clock,
         attributes = {
             foreground = config.panel.foreground,
-            font_size = 14,
+            date_color = "#7f849c",
+            font_size = 13,
             hour12 = false,
         },
     })
@@ -1372,11 +1887,11 @@ function ui()
         name = "launcher",
         z = 1500,
         visible = false,
-        rect = launcher_rect(config.desktop.width),
+        rect = launcher_rect(config.desktop.width, config.desktop.height),
         attributes = {
-            item_height = launcher_metrics.item_height,
+            item_height = 150,
             padding = launcher_metrics.padding,
-            background = "#1e1e2e",
+            background = "#202031",
             foreground = "#cdd6f4",
             accent = config.focus.border,
         },
@@ -1386,13 +1901,13 @@ function ui()
         name = "badge",
         classes = { "badge" },
         rect = {
-            x = 8,
-            y = config.panel.height + 8,
-            width = 96,
-            height = 20,
+            x = 16,
+            y = config.desktop.height - 42,
+            width = 120,
+            height = 26,
         },
         attributes = {
-            label = "Lua UI",
+            label = "OuroborosWM",
         },
     })
 end
@@ -1470,6 +1985,10 @@ layout_rules.root = function(object, ctx)
     return rect(object, 0, 0, ctx.width, ctx.height)
 end
 
+layout_rules.desktop = function(object, ctx)
+    return rect(object, 0, 0, ctx.width, ctx.height)
+end
+
 layout_rules.panel = function(object, ctx)
     local thickness = object.attributes.thickness or config.panel.height
     local edge = object.attributes.edge or "top"
@@ -1492,7 +2011,7 @@ layout_rules.button = function(object, ctx)
 end
 
 layout_rules.badge = function(object, ctx)
-    return rect(object, 8, config.panel.height + 8, 96, 20)
+    return rect(object, 16, ctx.height - 42, 96, 26)
 end
 
 layout_rules["workspace-bar"] = function(object, ctx)
@@ -1508,7 +2027,7 @@ layout_rules.clock = function(object, ctx)
 end
 
 layout_rules.launcher = function(object, ctx)
-    local slot = launcher_rect(ctx.width)
+    local slot = launcher_rect(ctx.width, ctx.height)
     return rect(object, slot.x, slot.y, slot.width, slot.height)
 end
 

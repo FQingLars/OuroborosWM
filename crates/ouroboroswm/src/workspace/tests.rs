@@ -52,7 +52,7 @@ fn default_config_provides_desktop_values() {
     assert_eq!(desktop.name, "OuroborosWM");
     assert_eq!(desktop.width, 1920.0);
     assert_eq!(desktop.height, 1080.0);
-    assert_eq!(desktop.panel_height, 32.0);
+    assert_eq!(desktop.panel_height, 36.0);
 }
 
 #[test]
@@ -128,7 +128,7 @@ fn theme_rule_computes_panel_style() {
     );
     assert_eq!(
         style.get("thickness").and_then(|value| value.as_f64()),
-        Some(32.0)
+        Some(36.0)
     );
 }
 
@@ -372,6 +372,7 @@ fn default_panel_widgets_do_not_overlap() {
     let names = ["menu", "workspaces", "panel-title", "taskbar", "clock"];
     for (width, height) in [
         (1920.0, 1080.0),
+        (1366.0, 768.0),
         (1280.0, 720.0),
         (800.0, 600.0),
         (400.0, 300.0),
@@ -504,7 +505,7 @@ fn lua_maximize_uses_attributes_and_tracks_output_resize() {
     workspace.resize(1280.0, 720.0).unwrap();
     assert_eq!(
         workspace.tree.object(window).unwrap().rect(),
-        Rect::new(0.0, 40.0, 1280.0, 672.0)
+        Rect::new(0.0, 44.0, 1280.0, 668.0)
     );
 
     assert!(
@@ -556,9 +557,9 @@ fn lua_maximize_toggles_the_window_rect() {
     );
     let maximized = workspace.tree.object(window).unwrap().rect();
     assert_eq!(maximized.x, 0.0);
-    assert_eq!(maximized.y, 32.0 + 8.0);
+    assert_eq!(maximized.y, 36.0 + 8.0);
     assert_eq!(maximized.width, 1920.0);
-    assert_eq!(maximized.height, 1080.0 - 40.0 - 8.0);
+    assert_eq!(maximized.height, 1080.0 - 44.0 - 8.0);
     assert_eq!(workspace.take_resized_windows(), vec![window]);
 
     assert!(
@@ -606,7 +607,7 @@ fn lua_titlebar_maximize_button_toggles_the_window_rect() {
     );
     assert_eq!(
         workspace.tree.object(window).unwrap().rect(),
-        Rect::new(0.0, 40.0, 1920.0, 1032.0)
+        Rect::new(0.0, 44.0, 1920.0, 1028.0)
     );
     assert_eq!(workspace.take_resized_windows(), vec![window]);
 
@@ -869,7 +870,7 @@ fn default_layout_computes_root_and_panel_geometry() {
     );
     assert_eq!(
         workspace.tree.object(workspace.panel).unwrap().rect(),
-        Rect::new(0.0, 0.0, 1920.0, 32.0)
+        Rect::new(0.0, 0.0, 1920.0, 36.0)
     );
 }
 
