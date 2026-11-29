@@ -2226,6 +2226,7 @@ dependencies = [
  "wayland-client",
  "wayland-protocols",
  "winit",
+ "xcursor",
 ]
 
 [[package]]

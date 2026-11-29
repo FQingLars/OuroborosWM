@@ -4,6 +4,7 @@ use std::path::PathBuf;
 use serde_json::Value;
 
 mod compositor;
+mod cursor;
 mod drm;
 mod ipc;
 mod layer;

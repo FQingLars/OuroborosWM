@@ -298,11 +298,13 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   `State.toplevels` и конфигурирует изменённые размеры. После dispatch
   `sync_keyboard_focus_if_changed` зеркалит Lua-фокус в Smithay. Окно должно
   оставаться в `toplevels` до `toplevel_destroyed`.
-- **Курсор — оверлей композитора.** Две заглушки-квада (тёмная рамка + светлое
-  тело) добавляются после `Workspace::scene` с `z = i32::MAX`; системный курсор
+- **Курсор — оверлей композитора из XCursor-темы.** `crates/ouroboroswm/src/cursor.rs`
+  читает `XCURSOR_THEME`/`XCURSOR_SIZE`, грузит `left_ptr` и выбирает кадр под
+  `desktop.scale`; `Presenter` рисует текстуру с учётом hotspot на `z = i32::MAX`.
+  Если тема/иконка недоступны, остаются две заглушки-квада. Системный курсор
   скрыт через `window.set_cursor_visible(false)`, видимость переключают
-  `CursorEntered`/`CursorLeft` (`App.cursor_visible`). Нет темы и
-  картинки-ассета — не считай это багом.
+  `CursorEntered`/`CursorLeft` (`App.cursor_visible`). Анимированные курсоры и
+  смена формы по контексту пока не реализованы.
 - **Popup — обычный объект сцены.** `new_popup` находит родителя через
   `get_parent_surface` + `windows`, строит rect из `positioner.get_geometry()`
   относительно родителя, вызывает `Shell::spawn_popup`, кладёт z =

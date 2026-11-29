@@ -15,6 +15,7 @@ use ouroboroswm_renderer::{
 };
 
 use crate::compositor::Protocol;
+use crate::cursor;
 use crate::screencopy::{capture_bounds, deliver_frame, render_capture};
 use crate::workspace::{DesktopConfig, WindowDraw, quad};
 
@@ -63,9 +64,21 @@ impl FrameStats {
     }
 }
 
+#[derive(Clone, Copy)]
+struct CursorMeta {
+    width: u32,
+    height: u32,
+    hotspot_x: f32,
+    hotspot_y: f32,
+}
+
 pub(crate) struct Presenter {
     textures: HashMap<ObjectId, TextureId>,
     dnd_texture: Option<TextureId>,
+    cursor_texture: Option<TextureId>,
+    cursor_meta: Option<CursorMeta>,
+    cursor_scale: f64,
+    cursor_failed: bool,
     cursor_visible: bool,
     damage: DamageTracker,
     last_cursor: Option<(f64, f64)>,
@@ -81,6 +94,10 @@ impl Default for Presenter {
         Self {
             textures: HashMap::new(),
             dnd_texture: None,
+            cursor_texture: None,
+            cursor_meta: None,
+            cursor_scale: 0.0,
+            cursor_failed: false,
             cursor_visible: false,
             damage: DamageTracker::new(),
             last_cursor: None,
@@ -101,6 +118,10 @@ impl Presenter {
     pub(crate) fn clear_textures(&mut self) {
         self.textures.clear();
         self.dnd_texture = None;
+        self.cursor_texture = None;
+        self.cursor_meta = None;
+        self.cursor_scale = 0.0;
+        self.cursor_failed = false;
     }
 
     /// Forces the next frame, e.g. after a swapchain or config rebuild.
@@ -129,7 +150,16 @@ impl Presenter {
         if current == self.last_cursor {
             return;
         }
-        for rect in cursor_damage(self.last_cursor, current) {
+        let image = self.cursor_meta.map(|meta| {
+            (
+                meta.width,
+                meta.height,
+                meta.hotspot_x,
+                meta.hotspot_y,
+                self.cursor_scale,
+            )
+        });
+        for rect in cursor_damage(self.last_cursor, current, image) {
             self.damage.add(rect);
         }
         self.last_cursor = current;
@@ -172,6 +202,7 @@ impl Presenter {
 
         self.upload_pending(renderer, protocol);
         self.upload_dnd_icon(renderer, protocol);
+        self.ensure_cursor(renderer, desktop.scale);
         let mut scene = self.build_scene(renderer, protocol, desktop)?;
         self.add_dnd_icon(&mut scene, renderer, protocol, desktop);
         self.add_cursor(&mut scene, renderer, protocol, desktop);
@@ -295,7 +326,51 @@ impl Presenter {
             .scene(desktop, &windows, renderer.material())
     }
 
-    /// Appends the two placeholder cursor quads when the cursor is on screen.
+    /// Loads and uploads the themed cursor for `scale`, or marks it failed so
+    /// the placeholder quads are used without a retry every frame.
+    fn ensure_cursor(&mut self, renderer: &mut SceneRenderer<'_>, scale: f64) {
+        if self.cursor_failed {
+            return;
+        }
+        let scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
+        if self.cursor_texture.is_some() && (self.cursor_scale - scale).abs() < 0.001 {
+            return;
+        }
+        let Some(image) = cursor::load_cursor(scale) else {
+            eprintln!("cannot load XCursor theme; using placeholder cursor");
+            self.cursor_failed = true;
+            return;
+        };
+        match renderer.textures_mut().upload(
+            image.width,
+            image.height,
+            ash::vk::Format::R8G8B8A8_UNORM,
+            &image.pixels,
+        ) {
+            Ok(texture) => {
+                if let Some(old) = self.cursor_texture.replace(texture) {
+                    renderer.textures_mut().remove(old);
+                }
+                self.cursor_meta = Some(CursorMeta {
+                    width: image.width,
+                    height: image.height,
+                    hotspot_x: image.hotspot_x,
+                    hotspot_y: image.hotspot_y,
+                });
+                self.cursor_scale = image.scale;
+            }
+            Err(error) => {
+                eprintln!("cannot upload cursor image: {error}");
+                self.cursor_failed = true;
+            }
+        }
+    }
+
+    /// Appends the themed cursor texture, or the two placeholder quads.
     fn add_cursor(
         &self,
         scene: &mut Scene,
@@ -314,6 +389,21 @@ impl Presenter {
             || x >= f64::from(desktop.width)
             || y >= f64::from(desktop.height)
         {
+            return;
+        }
+        if let (Some(texture), Some(meta)) = (self.cursor_texture, self.cursor_meta) {
+            let scale = desktop.scale.max(f64::EPSILON) as f32;
+            scene.push(DrawCommand::Texture {
+                rect: Rect::new(
+                    x as f32 - meta.hotspot_x / scale,
+                    y as f32 - meta.hotspot_y / scale,
+                    meta.width as f32 / scale,
+                    meta.height as f32 / scale,
+                ),
+                texture,
+                tint: Color::WHITE,
+                z: i32::MAX,
+            });
             return;
         }
         let material = renderer.material();
@@ -366,6 +456,7 @@ impl Presenter {
                 return;
             }
         };
+        self.ensure_cursor(renderer, desktop.scale);
         let with_cursor =
             if self.cursor_visible && pending.iter().any(|request| request.overlay_cursor) {
                 let mut scene = plain.clone();
@@ -472,12 +563,30 @@ fn damaged_output_indices(output_rects: &[Rect], regions: &[Rect]) -> Vec<usize>
         .collect()
 }
 
-fn cursor_damage(old: Option<(f64, f64)>, new: Option<(f64, f64)>) -> Vec<Rect> {
+fn cursor_damage(
+    old: Option<(f64, f64)>,
+    new: Option<(f64, f64)>,
+    image: Option<(u32, u32, f32, f32, f64)>,
+) -> Vec<Rect> {
     let mut rects = Vec::with_capacity(4);
     for cursor in [old, new].into_iter().flatten() {
-        let [border, body] = cursor_quads(cursor.0, cursor.1);
-        rects.push(border);
-        rects.push(body);
+        if let Some((width, height, hotspot_x, hotspot_y, scale)) = image {
+            let scale = if scale.is_finite() && scale > 0.0 {
+                scale
+            } else {
+                1.0
+            } as f32;
+            rects.push(Rect::new(
+                cursor.0 as f32 - hotspot_x / scale,
+                cursor.1 as f32 - hotspot_y / scale,
+                width as f32 / scale,
+                height as f32 / scale,
+            ));
+        } else {
+            let [border, body] = cursor_quads(cursor.0, cursor.1);
+            rects.push(border);
+            rects.push(body);
+        }
     }
     rects
 }
@@ -523,10 +632,17 @@ mod tests {
 
     #[test]
     fn cursor_damage_covers_both_old_and_new_positions() {
-        let rects = cursor_damage(Some((10.0, 10.0)), Some((40.0, 20.0)));
+        let rects = cursor_damage(Some((10.0, 10.0)), Some((40.0, 20.0)), None);
         assert_eq!(rects.len(), 4);
         assert!(rects.contains(&Rect::new(9.0, 9.0, 12.0, 16.0)));
         assert!(rects.contains(&Rect::new(39.0, 19.0, 12.0, 16.0)));
-        assert!(cursor_damage(None, None).is_empty());
+        assert!(cursor_damage(None, None, None).is_empty());
+    }
+
+    #[test]
+    fn themed_cursor_damage_uses_the_hotspot_and_scale() {
+        let rects = cursor_damage(Some((100.0, 50.0)), None, Some((32, 32, 4.0, 6.0, 2.0)));
+        assert_eq!(rects, vec![Rect::new(98.0, 47.0, 16.0, 16.0)]);
+        assert!(cursor_damage(None, None, Some((32, 32, 4.0, 6.0, 0.0))).is_empty());
     }
 }
