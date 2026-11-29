@@ -1256,6 +1256,7 @@ dependencies = [
  "ouroboroswm-shell",
  "ouroboroswm-style",
  "ouroboroswm-ui",
+ "serde",
  "serde_json",
  "signal-hook",
  "smithay",

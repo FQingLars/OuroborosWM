@@ -90,6 +90,43 @@ impl ObjectPath {
             .join("/")
     }
 
+    /// Parses a canonical key produced by [`ObjectPath::key`].
+    ///
+    /// A legacy top-level name such as `panel` has no type in the key and is
+    /// represented as a name-only segment; resolution then matches it by name.
+    #[must_use]
+    pub fn parse(key: &str) -> Option<Self> {
+        if key.is_empty() {
+            return Some(Self::default());
+        }
+        let mut segments = Vec::new();
+        for raw in key.split('/') {
+            if raw.is_empty() {
+                return None;
+            }
+            if let Some(position) = raw.find([':', '#']) {
+                let separator = raw.as_bytes()[position] as char;
+                let type_name = unescape(&raw[..position]);
+                let tail = &raw[position + 1..];
+                if type_name.is_empty() || tail.is_empty() {
+                    return None;
+                }
+                if separator == '#' {
+                    segments.push(PathSegment::new(type_name, "", tail.parse().ok()?));
+                } else {
+                    segments.push(PathSegment::new(type_name, unescape(tail), 0));
+                }
+            } else {
+                let name = unescape(raw);
+                if name.is_empty() {
+                    return None;
+                }
+                segments.push(PathSegment::new("", name, 0));
+            }
+        }
+        Some(Self::new(segments))
+    }
+
     /// Last named segment, used as a compatibility fallback for old overrides.
     #[must_use]
     pub fn legacy_name(&self) -> Option<&str> {
@@ -110,6 +147,41 @@ fn escape(value: &str) -> String {
             ':' => out.push_str("%3A"),
             '#' => out.push_str("%23"),
             other => out.push(other),
+        }
+    }
+    out
+}
+
+fn unescape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut characters = value.chars();
+    while let Some(character) = characters.next() {
+        if character != '%' {
+            out.push(character);
+            continue;
+        }
+        let high = characters.next();
+        let low = characters.next();
+        let decoded = match (high, low) {
+            (Some(high), Some(low)) => u8::from_str_radix(&format!("{high}{low}"), 16)
+                .ok()
+                .and_then(|byte| char::from_u32(u32::from(byte))),
+            _ => None,
+        };
+        match decoded {
+            Some('%') => out.push('%'),
+            Some('/') => out.push('/'),
+            Some(':') => out.push(':'),
+            Some('#') => out.push('#'),
+            _ => {
+                out.push('%');
+                if let Some(high) = high {
+                    out.push(high);
+                }
+                if let Some(low) = low {
+                    out.push(low);
+                }
+            }
         }
     }
     out
@@ -161,5 +233,34 @@ mod tests {
             PathSegment::new("text", "", 0),
         ]);
         assert_eq!(path.legacy_name(), Some("menu"));
+    }
+
+    #[test]
+    fn parse_reads_named_and_indexed_segments() {
+        let path = ObjectPath::parse("panel/button:menu/text#2").unwrap();
+        assert_eq!(
+            path.segments(),
+            &[
+                PathSegment::new("", "panel", 0),
+                PathSegment::new("button", "menu", 0),
+                PathSegment::new("text", "", 2),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_unescapes_separators_in_names() {
+        let path = ObjectPath::parse("window%3Aa%2Fb/text#1").unwrap();
+        assert_eq!(path.segments()[0].name, "window:a/b");
+        assert_eq!(path.key(), "window%3Aa%2Fb/text#1");
+    }
+
+    #[test]
+    fn parse_rejects_empty_or_malformed_keys() {
+        assert!(ObjectPath::parse("").unwrap().is_empty());
+        assert!(ObjectPath::parse("a//b").is_none());
+        assert!(ObjectPath::parse("text#x").is_none());
+        assert!(ObjectPath::parse(":name").is_none());
+        assert!(ObjectPath::parse("#0").is_none());
     }
 }

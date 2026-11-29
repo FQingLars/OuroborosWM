@@ -155,3 +155,37 @@ grep -q 'reloaded config' /tmp/opencode/owm/reload.out
 Ошибка Lua в файле не должна ронять композитор: в логе будет ошибка, а старое
 состояние останется. Sidecar `user.json` пишется только через
 `Workspace::set_style_attribute`/`save_overrides_now`; вручную его не редактируй.
+
+## Смоук внешнего инспектора
+
+```sh
+cp assets/default.lua /tmp/opencode/ipc-config.lua
+rm -f /tmp/opencode/ipc-smoke.sock /tmp/opencode/user.json
+OUROBOROSWM_CONFIG=/tmp/opencode/ipc-config.lua \
+OUROBOROSWM_INSPECTOR_SOCKET=/tmp/opencode/ipc-smoke.sock \
+  timeout 20 target/debug/ouroboroswm --compositor > /tmp/opencode/ipc.out 2>&1 &
+pid=$!
+for i in $(seq 1 50); do [ -S /tmp/opencode/ipc-smoke.sock ] && break; sleep 0.1; done
+python3 - <<'PYCLIENT'
+import json, socket
+s = socket.socket(socket.AF_UNIX); s.connect('/tmp/opencode/ipc-smoke.sock')
+buf = b''
+def rq(method, **params):
+    global buf
+    s.sendall((json.dumps({'id': 1, 'method': method, **params}) + '\n').encode())
+    while b'\n' not in buf:
+        buf += s.recv(65536)
+    line, buf = buf.split(b'\n', 1)
+    return json.loads(line)
+t = rq('tree'); assert t['ok'] and t['result']['format_version'] == 1
+assert any(o['path'] == 'panel' for o in t['result']['objects'])
+assert rq('set', path='panel', property='background', value='#123456')['ok']
+assert rq('get', path='panel')['ok']
+assert rq('reset', path='panel', property='background')['ok']
+print('ipc ok')
+PYCLIENT
+kill $pid; wait $pid 2>/dev/null
+```
+
+Успех: `ipc ok`. Сокет удаляется при выходе; `set` пишет `user.json` рядом с
+конфигом (не в репозиторий), `reset` снимает override.

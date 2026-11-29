@@ -17,6 +17,7 @@ mod inspector;
 mod path;
 mod registry;
 mod schema;
+mod view;
 
 pub use change::Change;
 pub use error::InspectError;
@@ -25,5 +26,6 @@ pub use inspector::Inspector;
 pub use path::{ObjectPath, PathSegment};
 pub use registry::TypeRegistry;
 pub use schema::{AttributeDef, AttributeKind, ObjectType};
+pub use view::{AttributeView, ObjectView, RectView, TreeView, VIEW_FORMAT_VERSION};
 
 pub use ouroboroswm_core::ObjectId;

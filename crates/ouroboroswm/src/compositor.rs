@@ -227,6 +227,8 @@ pub(crate) struct Protocol {
     shift_pressed: bool,
     /// Last size sent to a client during a Lua-driven resize.
     configured_size: Option<(i32, i32)>,
+    /// External inspector JSON socket, absent in tests/one-shot dumps.
+    inspector: Option<crate::ipc::InspectorServer>,
     /// Set by input/config/protocol changes; consumed by the presenter.
     dirty: bool,
 }
@@ -341,6 +343,11 @@ impl Protocol {
         self.display.dispatch_clients(&mut self.state)?;
         self.state.screencopy.prune();
         self.display.flush_clients()?;
+        if let Some(inspector) = &mut self.inspector
+            && inspector.poll(&mut self.state.workspace)
+        {
+            self.mark_dirty();
+        }
         Ok(())
     }
 

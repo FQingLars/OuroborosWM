@@ -83,7 +83,7 @@ impl Workspace {
 
     /// Recomputes the cascade for every bound object and refreshes the cached
     /// panel style used by diagnostics.
-    pub(super) fn set_inspector_attribute(
+    pub(crate) fn set_inspector_attribute(
         &mut self,
         object: ObjectId,
         property: &str,
@@ -108,6 +108,18 @@ impl Workspace {
         }
         self.redo.clear();
         self.apply_style_value(object, property, Some(value))
+    }
+
+    /// Removes the inline/persisted override for one attribute. Unlike
+    /// `undo_inspector` this is an explicit «restore cascade» action, so it is
+    /// not pushed into the undo history.
+    pub(crate) fn reset_inspector_attribute(
+        &mut self,
+        object: ObjectId,
+        property: &str,
+    ) -> Result<(), Box<dyn Error>> {
+        self.apply_style_value(object, property, None)?;
+        self.refresh_inspector()
     }
 
     /// Writes (or removes, for `None`) one inline value and its autosave entry.
@@ -786,7 +798,7 @@ impl Workspace {
         self.refresh_inspector()
     }
 
-    pub(super) fn refresh_inspector(&mut self) -> Result<(), Box<dyn Error>> {
+    pub(crate) fn refresh_inspector(&mut self) -> Result<(), Box<dyn Error>> {
         let Some(inspector) = self.inspector.as_ref() else {
             return Ok(());
         };

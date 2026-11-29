@@ -11,7 +11,10 @@ use smithay::input::keyboard::keysyms;
 
 use ouroboroswm_config::ConfigRuntime;
 use ouroboroswm_core::{ObjectId, ObjectTree, Point, Rect};
-use ouroboroswm_inspect::{AttributeKind, ObjectPath, PathSegment};
+use ouroboroswm_inspect::{
+    AttributeKind, AttributeView, ObjectPath, ObjectView, PathSegment, RectView, TreeView,
+    VIEW_FORMAT_VERSION,
+};
 use ouroboroswm_layout::{LayoutEngine, LayoutScene, apply_assignments};
 use ouroboroswm_renderer::{
     Color, DEFAULT_FORMAT, DrawCommand, MaterialId, OffscreenTarget, RenderedFrame, Scene,
@@ -683,6 +686,140 @@ impl Workspace {
     /// Canonical override/IPC key for an object.
     pub fn object_path_key(&self, object: ObjectId) -> Result<String, Box<dyn Error>> {
         Ok(self.object_path(object)?.key())
+    }
+
+    /// Resolves an [`ObjectPath`] back to the current runtime handle.
+    ///
+    /// Segments with a type only match that type; named segments match the
+    /// explicit name. This is the IPC/override counterpart of [`Self::object_path`].
+    pub fn object_by_path(&self, path: &ObjectPath) -> Result<ObjectId, Box<dyn Error>> {
+        let mut current = self.root;
+        for segment in path.segments() {
+            let children = self.tree.children(current)?;
+            let mut index = 0;
+            let mut found = None;
+            for child in children {
+                if !segment.type_name.is_empty()
+                    && self.object_type_name(*child) != segment.type_name
+                {
+                    continue;
+                }
+                if segment.name.is_empty() {
+                    if index == segment.index {
+                        found = Some(*child);
+                        break;
+                    }
+                    index += 1;
+                } else if self
+                    .names
+                    .get(child)
+                    .is_some_and(|name| name == &segment.name)
+                {
+                    found = Some(*child);
+                    break;
+                }
+            }
+            current = found.ok_or_else(|| format!("object path not found: {}", path.key()))?;
+        }
+        Ok(current)
+    }
+
+    /// Serializable snapshot of one object, addressed by `ObjectPath`.
+    pub fn object_view(&self, object: ObjectId) -> Result<ObjectView, Box<dyn Error>> {
+        let paths = self.path_map()?;
+        self.object_view_with_paths(object, &paths)
+    }
+
+    /// Serializable preorder snapshot used by the external inspector.
+    pub fn tree_view(&self) -> Result<TreeView, Box<dyn Error>> {
+        let paths = self.path_map()?;
+        let objects = self
+            .tree
+            .preorder()
+            .into_iter()
+            .map(|id| self.object_view_with_paths(id, &paths))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(TreeView {
+            format_version: VIEW_FORMAT_VERSION,
+            root: String::new(),
+            objects,
+        })
+    }
+
+    fn path_map(&self) -> Result<HashMap<ObjectId, String>, Box<dyn Error>> {
+        let mut paths = HashMap::new();
+        for id in self.tree.preorder() {
+            paths.insert(id, self.object_path_key(id)?);
+        }
+        Ok(paths)
+    }
+
+    fn object_view_with_paths(
+        &self,
+        object: ObjectId,
+        paths: &HashMap<ObjectId, String>,
+    ) -> Result<ObjectView, Box<dyn Error>> {
+        let node = self.tree.object(object)?;
+        let path = paths
+            .get(&object)
+            .cloned()
+            .ok_or_else(|| format!("missing path for {object}"))?;
+        let type_name = if object == self.root {
+            "root".to_owned()
+        } else {
+            self.object_type_name(object)
+        };
+        let attributes = self
+            .shell
+            .inspector()
+            .bound_type(object)
+            .ok()
+            .and_then(|type_id| self.shell.inspector().schema(type_id).ok())
+            .map(|definitions| {
+                definitions
+                    .iter()
+                    .map(|definition| {
+                        let overridden = self
+                            .styles
+                            .engine()
+                            .inline(object.get())
+                            .is_some_and(|inline| inline.contains_key(&definition.name));
+                        let source = self.source_attribute_value(object, &definition.name);
+                        let computed = self
+                            .styles
+                            .effective(object)
+                            .and_then(|style| style.get(&definition.name))
+                            .cloned()
+                            .or_else(|| {
+                                self.shell
+                                    .inspector()
+                                    .get_computed(object, &definition.name)
+                                    .ok()
+                            })
+                            .unwrap_or_else(|| definition.default.clone());
+                        AttributeView::from_definition(definition, source, computed, overridden)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let children = node
+            .children()
+            .iter()
+            .filter_map(|child| paths.get(child).cloned())
+            .collect();
+        let parent = node.parent().and_then(|parent| paths.get(&parent).cloned());
+        Ok(ObjectView {
+            path,
+            type_name,
+            name: self.names.get(&object).cloned(),
+            parent,
+            rect: RectView::from(node.rect()),
+            z: node.z(),
+            visible: node.visible(),
+            focused: self.tree.focused() == Some(object),
+            children,
+            attributes,
+        })
     }
 
     /// Applies persisted overrides by path, with a legacy-name fallback for

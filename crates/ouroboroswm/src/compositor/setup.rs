@@ -186,6 +186,21 @@ impl Protocol {
             state.workspace.debug_objects();
         }
         let listener = ListeningSocket::bind_auto("wayland", 1..33)?;
+        let inspector = if config_path.is_some() {
+            match crate::ipc::InspectorServer::new() {
+                Ok(Some(server)) => {
+                    println!("OuroborosWM inspector IPC — {}", server.path().display());
+                    Some(server)
+                }
+                Ok(None) => None,
+                Err(error) => {
+                    eprintln!("cannot start inspector IPC: {error}");
+                    None
+                }
+            }
+        } else {
+            None
+        };
 
         Ok(Self {
             display,
@@ -207,6 +222,7 @@ impl Protocol {
             shift_pressed: false,
             configured_size: None,
             xwayland_host: None,
+            inspector,
             dirty: true,
         })
     }

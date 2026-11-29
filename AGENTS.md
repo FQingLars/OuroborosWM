@@ -249,6 +249,16 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   computed не сохраняется; `*` отмечает override. История undo — in-memory,
   максимум 128, только правки инспектора (Lua `set` не записывается).
   `List/Map` только читаются. Не добавляй отдельный привилегированный UI-слой.
+- **Внешний инспектор — Unix-socket JSON-lines.** `crates/ouroboroswm/src/ipc.rs`
+  слушает `OUROBOROSWM_INSPECTOR_SOCKET` (по умолчанию
+  `$XDG_RUNTIME_DIR/ouroboroswm-inspector.sock`, `off` отключает) только у
+  config-driven frontends. Методы `ping/tree/get/set/reset`; запрос
+  `{id, method, path?, property?, value?}`, ответ `{id, ok, result|error}`.
+  `ObjectPath` — стабильный ключ (`type:name`, `type#index`, `/`-разделитель,
+  escapes `%25/%2F/%3A/%23`), не `ObjectId`. `set`/`reset` идут через
+  `set_inspector_attribute`/`reset_inspector_attribute` (inline + autosave) и
+  применяются к сцене. Push-событий нет, клиент опрашивает `tree`;
+  `VIEW_FORMAT_VERSION=1` без гарантии совместимости.
 - **Hit-test: topmost = максимальный `(z, id)`.** `topmost_object` сортирует
   окна по `(z, id)`, поэтому явный `set_z` поднимает окно выше; при равном z
   побеждает более новый `ObjectId`. Не обходи дерево в другом месте. Клик по
@@ -483,8 +493,8 @@ glslc -fshader-stage=frag -O -o textured.frag.spv textured.frag
 
 ## Открытые вопросы
 
-Пока не решены и требуют вопроса перед реализацией: multi-GPU, HDR, формат IPC
-для внешнего инспектора, политика фокуса.
+Пока не решены и требуют вопроса перед реализацией: multi-GPU, HDR, политика
+фокуса.
 
 ## Инженерные правила
 

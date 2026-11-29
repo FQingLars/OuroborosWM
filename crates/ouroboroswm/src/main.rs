@@ -5,6 +5,7 @@ use serde_json::Value;
 
 mod compositor;
 mod drm;
+mod ipc;
 mod layer;
 mod presenter;
 mod screencopy;
