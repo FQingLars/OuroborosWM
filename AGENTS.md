@@ -338,6 +338,13 @@ popup grab имеет приоритет. IME реализован: `zwp_text_in
   `new_selection`/`send_selection` зеркалят владельца и переносят только
   текстовые MIME (`UTF8_STRING`, `TEXT`, `STRING`, `text/plain*`), включая X11
   INCR; не-текстовые selection'ы не рекламируются.
+- **Tablet/stylus — только инструмент, pad не поддержан Smithay.**
+  `zwp_tablet_manager_v2` регистрируется через `TabletManagerState`; libinput
+  tablet-события (`proximity`, `motion`, `axis`, `tip`, `button`) идут в
+  `compositor/tablet.rs` через `TabletToolHandle`, координаты logical, фокус —
+  общий hit-test с surface-origin. Frame шлётся после каждого tool-события.
+  `zwp_tablet_pad_v2` в Smithay отсутствует, поэтому pad buttons/rings/strips
+  не транслируются. Pen не эмулирует `wl_pointer`; X11 tablet-события не получает.
 - **Layer-shell — такие же объекты сцены, без привилегированного слоя.**
   `zwlr_layer_shell_v1` регистрируется через `WlrLayerShellState` в `State`.
   `new_layer_surface` выбирает output (явный `wl_output`, иначе output под

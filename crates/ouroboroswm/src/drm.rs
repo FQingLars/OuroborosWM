@@ -607,6 +607,38 @@ impl DrmApp {
             InputEvent::TouchUp { slot } => self.protocol.touch_up(slot),
             InputEvent::TouchCancel => self.protocol.touch_cancel(),
             InputEvent::TouchFrame => self.protocol.touch_frame(),
+            InputEvent::TabletDeviceAdded(tablet) => {
+                self.protocol.tablet_device_added(tablet);
+            }
+            InputEvent::TabletDeviceRemoved(tablet) => {
+                self.protocol.tablet_device_removed(tablet);
+            }
+            InputEvent::TabletProximity {
+                tablet,
+                tool,
+                state,
+                x,
+                y,
+                axes,
+            } => {
+                let (x, y) = self.clamp_cursor(x, y);
+                self.protocol
+                    .tablet_proximity(tablet, tool, state, x, y, axes);
+            }
+            InputEvent::TabletAxis { tool, x, y, axes } => {
+                let (x, y) = self.clamp_cursor(x, y);
+                self.protocol.tablet_axis(tool, x, y, axes);
+            }
+            InputEvent::TabletTip { tool, state, x, y } => {
+                let (x, y) = self.clamp_cursor(x, y);
+                self.protocol.tablet_tip(tool, state, x, y);
+            }
+            InputEvent::TabletButton {
+                tool,
+                button,
+                pressed,
+            } => self.protocol.tablet_button(tool, button, pressed),
+            InputEvent::TabletFrame(tool) => self.protocol.tablet_frame(&tool),
         }
     }
 

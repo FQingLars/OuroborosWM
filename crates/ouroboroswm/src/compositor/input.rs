@@ -511,7 +511,7 @@ impl Protocol {
         let hit = self.state.touch_target_at(x, y);
         let serial = self.next_serial();
         if let Some((object, target, _)) = &hit
-            && touch_should_set_keyboard_focus(&self.state, *object)
+            && press_should_set_keyboard_focus(&self.state, *object)
         {
             self.state.set_keyboard_focus(Some(target.clone()), serial);
         }
@@ -593,11 +593,11 @@ impl Protocol {
     }
 }
 
-/// Whether a touch down on `object` may move keyboard focus.
+/// Whether a touch or tablet tip contact on `object` may move keyboard focus.
 ///
 /// Client windows follow only an existing tree focus (Lua owns focus/raise);
 /// layer surfaces keep their existing click-focus policy.
-pub(super) fn touch_should_set_keyboard_focus(state: &State, object: ObjectId) -> bool {
+pub(super) fn press_should_set_keyboard_focus(state: &State, object: ObjectId) -> bool {
     if state.workspace.is_window_object(object) {
         state.workspace.tree.focused() == Some(object)
     } else {
@@ -612,7 +612,7 @@ fn touch_slot(slot: i32) -> TouchSlot {
 
 #[cfg(test)]
 mod tests {
-    use super::{touch_should_set_keyboard_focus, touch_slot};
+    use super::{press_should_set_keyboard_focus, touch_slot};
     use crate::compositor::{Protocol, State};
     use ouroboroswm_core::Rect;
     use smithay::backend::input::TouchSlot;
@@ -657,9 +657,9 @@ mod tests {
         assert!(state.workspace.is_window_object(window));
 
         state.workspace.tree.set_focus(None).unwrap();
-        assert!(!touch_should_set_keyboard_focus(state, window));
+        assert!(!press_should_set_keyboard_focus(state, window));
 
         state.workspace.tree.set_focus(Some(window)).unwrap();
-        assert!(touch_should_set_keyboard_focus(state, window));
+        assert!(press_should_set_keyboard_focus(state, window));
     }
 }

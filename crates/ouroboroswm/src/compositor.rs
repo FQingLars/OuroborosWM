@@ -60,6 +60,7 @@ use smithay::wayland::shell::xdg::{
     XdgShellState, XdgToplevelSurfaceData,
 };
 use smithay::wayland::shm::{BufferData, ShmHandler, ShmState, with_buffer_contents};
+use smithay::wayland::tablet_manager::TabletManagerState;
 use smithay::wayland::text_input::{TextInputActivation, TextInputManagerState, TextInputSeat};
 use smithay::wayland::xwayland_shell::XWaylandShellState;
 use smithay::xwayland::XWaylandClientData;
@@ -473,6 +474,7 @@ mod reload;
 mod scale;
 mod selection;
 mod setup;
+mod tablet;
 
 use self::capture::*;
 use self::constraints::*;
@@ -491,6 +493,9 @@ pub(crate) struct State {
     pub(crate) screencopy: ScreencopyState,
     seat_state: SeatState<State>,
     seat: Seat<State>,
+    /// `zwp_tablet_manager_v2` global. Holding the state keeps the global alive
+    /// for the lifetime of the display.
+    _tablet_manager_state: TabletManagerState,
     keyboard: KeyboardHandle<State>,
     pointer: PointerHandle<State>,
     touch: TouchHandle<State>,

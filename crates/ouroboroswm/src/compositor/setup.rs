@@ -137,6 +137,10 @@ impl Protocol {
                 true
             });
         let screencopy = ScreencopyState::new::<State>(&dh);
+        // `zwp_tablet_manager_v2` advertises tablets and tools on the seat. The
+        // `--drm` libinput pump registers devices/tools; focus and forwarding
+        // stay compositor-side, like pointer/touch.
+        let tablet_manager_state = TabletManagerState::new::<State>(&dh);
         let mut seat_state = SeatState::new();
         let mut seat = seat_state.new_wl_seat(&dh, "seat0");
         let keyboard = seat.add_keyboard(XkbConfig::default(), 200, 25)?;
@@ -151,6 +155,7 @@ impl Protocol {
             screencopy,
             seat_state,
             seat,
+            _tablet_manager_state: tablet_manager_state,
             keyboard,
             pointer,
             touch,

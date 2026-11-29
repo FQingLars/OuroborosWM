@@ -64,7 +64,9 @@
   `assets/default.lua`.
 - `wm.api_version = 1` есть, но внешних пользователей и гарантий стабильности
   Lua API пока нет.
-- Нет tablet/stylus-ввода (`zwp_tablet_manager_v2` и tablet-pad не подключены).
+- Tablet/stylus реализован для DRM/libinput, но `zwp_tablet_pad_v2` отсутствует в
+  Smithay: pad buttons/rings/strips не транслируются. Pen не эмулирует
+  `wl_pointer`, X11-окна tablet-события не получают.
 
 ## Config / Persistence
 

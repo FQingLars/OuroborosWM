@@ -63,6 +63,19 @@ impl State {
             .map(|(object, target, local)| (object, target, surface_origin(point, local)))
     }
 
+    /// Topmost client surface under a scene-space tablet tool position.
+    ///
+    /// Tablet tool focus uses the same tuple shape as touch: Smithay subtracts
+    /// the surface origin from every global tool position when forwarding to
+    /// the focused target.
+    pub(super) fn tablet_target_at(
+        &self,
+        x: f64,
+        y: f64,
+    ) -> Option<(ObjectId, FocusTarget, Point<f64, Logical>)> {
+        self.touch_target_at(x, y)
+    }
+
     /// Scene-space rectangle of a mapped client surface.
     pub(super) fn surface_geometry(&self, surface: &WlSurface) -> Option<Rectangle<f64, Logical>> {
         let object = *self.windows.get(surface)?;
