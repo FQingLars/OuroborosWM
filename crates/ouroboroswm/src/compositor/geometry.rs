@@ -20,7 +20,15 @@ impl State {
                 .object(*object)
                 .ok()
                 .filter(|window| window.visible())
-                .map(|window| (object.get(), window.rect(), window.z()))
+                .map(|window| {
+                    (
+                        object.get(),
+                        self.workspace
+                            .content_rect(*object)
+                            .unwrap_or_else(|| window.rect()),
+                        window.z(),
+                    )
+                })
         });
         let x11 = self
             .x11_hit_targets()
@@ -31,11 +39,25 @@ impl State {
                     .object(object)
                     .ok()
                     .filter(|window| window.visible())
-                    .map(|window| (object.get(), window.rect(), window.z()))
+                    .map(|window| {
+                        (
+                            object.get(),
+                            self.workspace
+                                .content_rect(object)
+                                .unwrap_or_else(|| window.rect()),
+                            window.z(),
+                        )
+                    })
             });
         let id = topmost_object(wayland.chain(x11), x, y)?;
         let object = ObjectId::from_raw(id);
-        let rect = self.workspace.tree.object(object).ok()?.rect();
+        let rect = self.workspace.content_rect(object).or_else(|| {
+            self.workspace
+                .tree
+                .object(object)
+                .ok()
+                .map(|node| node.rect())
+        })?;
         let target = self.focus_target_for_object(object)?;
         let mut local = Point::new(x - f64::from(rect.x), y - f64::from(rect.y));
         // CSD clients position their real content inside the surface buffer

@@ -150,6 +150,8 @@ pub struct Workspace {
     pub panel: ObjectId,
     pub panel_style: ComputedStyle,
     styles: StyleRuntime,
+    /// Declaration key from `wm.spawn` to the object created at apply time.
+    declarations: HashMap<u64, ObjectId>,
     behavior: BehaviorRuntime,
     material_ids: HashMap<String, Option<MaterialId>>,
     /// RGBA8 images declared by `wm.image`, decoded at config load time.
@@ -295,6 +297,7 @@ impl Workspace {
         let mut shell = Shell::new()?;
         let ui = UiConfig::load_with_assets(layout_source, asset_root)?;
         let mut names = HashMap::new();
+        let mut declarations = HashMap::new();
         let mut behavior = BehaviorRuntime::empty();
         let mut images = Vec::new();
         let styles = if ui.is_empty() {
@@ -315,6 +318,7 @@ impl Workspace {
             for (name, id) in applied.by_name {
                 names.insert(id, name);
             }
+            declarations = applied.declarations;
             behavior = applied.behavior;
             images = applied.images;
             applied.styles
@@ -346,6 +350,7 @@ impl Workspace {
             panel,
             panel_style: ComputedStyle::default(),
             styles,
+            declarations,
             behavior,
             material_ids: HashMap::new(),
             images,
@@ -756,6 +761,50 @@ impl Workspace {
         }
     }
 
+    /// Rectangle available to a client surface after `content_inset`.
+    ///
+    /// `content_inset` is a style property: a map `{ top, right, bottom, left }`
+    /// or a four-element array in that order. Values are clamped so the content
+    /// area is at least 1x1. Objects without the property keep their full rect.
+    #[must_use]
+    pub fn content_rect(&self, id: ObjectId) -> Option<Rect> {
+        let rect = self.tree.object(id).ok()?.rect();
+        let Some(style) = self.styles.effective(id) else {
+            return Some(rect);
+        };
+        let Some(value) = style.get("content_inset") else {
+            return Some(rect);
+        };
+        let (top, right, bottom, left) = content_insets(value);
+        let horizontal = (rect.width - 1.0).max(0.0);
+        let left = left.clamp(0.0, horizontal);
+        let right = right.clamp(0.0, (horizontal - left).max(0.0));
+        let vertical = (rect.height - 1.0).max(0.0);
+        let top = top.clamp(0.0, vertical);
+        let bottom = bottom.clamp(0.0, (vertical - top).max(0.0));
+        Some(Rect::new(
+            rect.x + left,
+            rect.y + top,
+            (rect.width - left - right).max(1.0),
+            (rect.height - top - bottom).max(1.0),
+        ))
+    }
+
+    /// Resolves a Lua-supplied id: declaration keys win, then real objects.
+    ///
+    /// `wm.spawn` returns a 1-based declaration key, while `event.windows`
+    /// exposes real `ObjectId`s. They often coincide by accident, so actions
+    /// from `ui()` must resolve the declaration map explicitly.
+    #[must_use]
+    pub fn resolve_object(&self, raw: ObjectId) -> Option<ObjectId> {
+        if let Some(object) = self.declarations.get(&raw.get())
+            && self.tree.contains(*object)
+        {
+            return Some(*object);
+        }
+        self.tree.contains(raw).then_some(raw)
+    }
+
     /// Topmost visible bound object under a scene point, ordered by `(z, id)`.
     #[must_use]
     pub fn object_at(&self, x: f64, y: f64) -> Option<ObjectId> {
@@ -1034,38 +1083,38 @@ impl Workspace {
 
     fn apply_window_actions(&mut self, actions: Vec<WindowAction>) -> Result<(), Box<dyn Error>> {
         for action in actions {
-            if !self.tree.contains(action.id) {
+            let Some(object) = self.resolve_object(action.id) else {
                 continue;
-            }
+            };
             for (property, value) in action.set {
-                self.set_style_attribute(action.id, &property, value)?;
+                self.set_style_attribute(object, &property, value)?;
             }
             if let Some(visible) = action.visible {
                 let changed = self
                     .tree
-                    .object(action.id)
+                    .object(object)
                     .is_ok_and(|node| node.visible() != visible);
-                self.tree.set_visible(action.id, visible)?;
+                self.tree.set_visible(object, visible)?;
                 if changed {
-                    self.note_visibility(action.id, visible);
+                    self.note_visibility(object, visible);
                 }
             }
             if let Some(rect) = action.rect {
-                self.tree.set_rect(action.id, rect)?;
-                self.note_resize(action.id);
+                self.tree.set_rect(object, rect)?;
+                self.note_resize(object);
             }
-            if action.focus && action.raise && action.id != self.root {
-                self.focus_window(action.id)?;
+            if action.focus && action.raise && object != self.root {
+                self.focus_window(object)?;
             } else {
                 if action.focus {
-                    self.tree.set_focus(Some(action.id))?;
+                    self.tree.set_focus(Some(object))?;
                 }
                 if action.raise {
-                    self.raise_window(action.id)?;
+                    self.raise_window(object)?;
                 }
             }
             if action.close {
-                self.close_requests.push(action.id);
+                self.close_requests.push(object);
             }
         }
         Ok(())
@@ -1546,6 +1595,34 @@ pub fn ppm_bytes(frame: &RenderedFrame) -> Vec<u8> {
         }
     }
     bytes
+}
+
+fn content_insets(value: &serde_json::Value) -> (f32, f32, f32, f32) {
+    let number = |value: Option<&serde_json::Value>| {
+        value
+            .and_then(serde_json::Value::as_f64)
+            .filter(|value| value.is_finite())
+            .map_or(0.0, |value| value as f32)
+    };
+    if let Some(values) = value.as_array()
+        && values.len() >= 4
+    {
+        return (
+            number(values.first()),
+            number(values.get(1)),
+            number(values.get(2)),
+            number(values.get(3)),
+        );
+    }
+    if let Some(values) = value.as_object() {
+        return (
+            number(values.get("top")),
+            number(values.get("right")),
+            number(values.get("bottom")),
+            number(values.get("left")),
+        );
+    }
+    (0.0, 0.0, 0.0, 0.0)
 }
 
 pub fn string(runtime: &ConfigRuntime, expression: &str) -> Result<String, Box<dyn Error>> {

@@ -88,13 +88,17 @@ impl Protocol {
         let Ok(node) = self.state.workspace.tree.object(object) else {
             return;
         };
-        let rect = node.rect();
+        let content = self
+            .state
+            .workspace
+            .content_rect(object)
+            .unwrap_or(node.rect());
         let visible = node.visible();
         let activated = self.state.workspace.tree.focused() == Some(object);
         let desired = WindowConfigure::new(
             (
-                rect.width.round().max(1.0) as i32,
-                rect.height.round().max(1.0) as i32,
+                content.width.round().max(1.0) as i32,
+                content.height.round().max(1.0) as i32,
             ),
             visible,
             activated,
@@ -111,11 +115,11 @@ impl Protocol {
                 eprintln!("cannot sync X11 window visibility: {error}");
             }
             let target = Rectangle::<i32, Logical>::new(
-                Point::from((rect.x.round() as i32, rect.y.round() as i32)),
+                Point::from((content.x.round() as i32, content.y.round() as i32)),
                 Size::from(desired.size),
             );
             if surface.last_configure() != target {
-                configure_surface(&surface, rect);
+                configure_surface(&surface, content);
             }
             return;
         }

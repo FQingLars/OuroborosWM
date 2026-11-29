@@ -71,6 +71,10 @@ fn integer(name: &str, default: i64) -> AttributeDef {
     AttributeDef::new(name, AttributeKind::Int, json!(default))
 }
 
+fn map(name: &str, default: serde_json::Value) -> AttributeDef {
+    AttributeDef::new(name, AttributeKind::Map, default)
+}
+
 fn window_attributes() -> Vec<AttributeDef> {
     vec![
         text("title", ""),
@@ -86,6 +90,7 @@ fn window_attributes() -> Vec<AttributeDef> {
         number("focus_width", 2.0),
         number("resize_grip", 16.0),
         number("opacity", 1.0),
+        map("content_inset", json!({})),
         integer("workspace", 1),
         flag("minimized", false),
         flag("maximized", false),

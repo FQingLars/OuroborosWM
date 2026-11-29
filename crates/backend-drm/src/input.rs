@@ -222,7 +222,20 @@ impl LibinputPump {
                 }
                 input::Event::Device(device) => {
                     let added = matches!(device, DeviceEvent::Added(_));
-                    let device = device.device();
+                    let mut device = device.device();
+                    if added
+                        && device.has_capability(DeviceCapability::Pointer)
+                        && device.config_tap_finger_count() > 0
+                    {
+                        // libinput disables tap-to-click unless the compositor
+                        // opts in. One-finger tap is then BTN_LEFT.
+                        if let Err(error) = device.config_tap_set_enabled(true) {
+                            eprintln!("cannot enable tap-to-click: {error:?}");
+                        }
+                        if let Err(error) = device.config_dwt_set_enabled(true) {
+                            eprintln!("cannot enable disable-while-typing: {error:?}");
+                        }
+                    }
                     if device.has_capability(DeviceCapability::TabletTool) {
                         let descriptor = tablet_descriptor(&device);
                         events.push(if added {

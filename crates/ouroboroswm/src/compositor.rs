@@ -58,6 +58,8 @@ use smithay::wayland::shell::wlr_layer::{
     KeyboardInteractivity, Layer, LayerSurface, LayerSurfaceCachedState, LayerSurfaceConfigure,
     WlrLayerShellHandler, WlrLayerShellState,
 };
+use smithay::reexports::wayland_protocols::xdg::decoration::zv1::server::zxdg_toplevel_decoration_v1::Mode as DecorationMode;
+use smithay::wayland::shell::xdg::decoration::{XdgDecorationHandler, XdgDecorationState};
 use smithay::wayland::shell::xdg::{
     PopupSurface, PositionerState, ToplevelSurface, XdgPopupSurfaceData, XdgShellHandler,
     XdgShellState, XdgToplevelSurfaceData,
@@ -575,6 +577,9 @@ use self::subsurface::*;
 pub(crate) struct State {
     compositor_state: CompositorState,
     xdg_shell_state: XdgShellState,
+    /// `zxdg_decoration_manager_v1`; clients are told to use server-side
+    /// decorations so they do not paint a second titlebar inside our chrome.
+    _decoration_state: XdgDecorationState,
     layer_shell_state: WlrLayerShellState,
     shm_state: ShmState,
     /// `zwlr_screencopy_unstable_v1` global and its pending frame objects.

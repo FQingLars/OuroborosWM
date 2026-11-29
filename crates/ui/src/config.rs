@@ -155,6 +155,8 @@ pub struct AppliedUi {
     pub nodes: Vec<ObjectId>,
     /// Objects that declared a `name`, keyed by it.
     pub by_name: HashMap<String, ObjectId>,
+    /// Declaration key (1-based `wm.spawn` value) to the object it created.
+    pub declarations: HashMap<u64, ObjectId>,
     /// Cascade and computed style state for the created objects.
     pub styles: StyleRuntime,
     /// Lua handlers, draw functions and materials.
@@ -476,6 +478,7 @@ impl UiConfig {
         let mut by_name = HashMap::new();
         let mut meta = HashMap::new();
         let mut behavior_nodes = HashMap::new();
+        let mut declarations = HashMap::new();
 
         for node in &nodes {
             let type_id = shell.inspector().registry().id_by_name(&node.type_name)?;
@@ -493,6 +496,7 @@ impl UiConfig {
             tree.set_visible(id, node.visible)?;
 
             ids.push(id);
+            declarations.insert(node.key, id);
             if let Some(name) = &node.name {
                 by_name.insert(name.clone(), id);
             }
@@ -518,6 +522,7 @@ impl UiConfig {
         Ok(AppliedUi {
             nodes: ids,
             by_name,
+            declarations,
             styles,
             behavior: BehaviorRuntime::new(
                 runtime,

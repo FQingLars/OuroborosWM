@@ -116,7 +116,9 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
 - **`ui()` выполняется только в config-рантайме.** `layout`-рантайм исполняет тот
   же исходник, но глобальный `ui()` не вызывает; UI-декларации держи внутри
   `ui()`, иначе они применятся дважды. `wm.spawn` возвращает 1-based ключ,
-  `parent=nil` — корень.
+  `parent=nil` — корень. В `windows`/`set`/`rect`-действиях `id` сначала
+  резолвится через карту declaration key (`Workspace::resolve_object`), потом
+  как реальный `ObjectId`; не полагайся на случайное совпадение чисел.
 - **Поведение Lua: тип + override объекта.** `wm.type`, `wm.spawn` и
   `wm.behavior(type, spec)` принимают `draw` и
   `on_click`/`on_pointer_down|up|move`/`on_key_down|up`/`on_window_open`/
@@ -351,6 +353,11 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
 - **Ввод идёт через winit → evdev.** `window.rs::map_key` переводит
   `PhysicalKey::Code` в Linux-сканкоды, `map_button` — в `BTN_*`; неизвестные
   клавиши/кнопки игнорируются. Не привязывайся к `KeyCode` в compositor.
+- **Tap-to-click включает композитор.** libinput по умолчанию не генерирует
+  `BTN_LEFT` на тап. `backend-drm/src/input.rs` на `DeviceEvent::Added` для
+  pointer-устройства с `config_tap_finger_count() > 0` вызывает
+  `config_tap_set_enabled(true)` и `config_dwt_set_enabled(true)`. Не убирай
+  это: без него тачпад в `--drm` остаётся без ЛКМ.
 - **Все клавиатурные коды — raw evdev.** `Protocol::key` сам добавляет XKB-offset
   (`+8`) для `smithay::Keycode`; backend-drm/libinput и winit передают evdev без
   смещения. Не добавляй `+8` в бэкендах и не сравнивай с XKB-кодами.
@@ -397,6 +404,13 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   внутри объекта. Толщина края — стилевой атрибут `window.resize_grip` (по
   умолчанию 16 logical px, минимум 6), верхняя кромка принадлежит заголовку.
   `Workspace.drag` и `interaction.rs` удалены — не возвращай зоны/кламп в Rust.
+  `content_inset` (map `{top,right,bottom,left}` или массив) отделяет chrome от
+  клиента: `Workspace::content_rect` отдаёт область поверхности, `configure`
+  шлёт клиенту её размер/позицию, сцена рисует `Surface` только там, а
+  `window_at` не отдаёт клиенту клики по заголовку/рамке. Не рисуй текстуру на
+  весь rect окна — это снова спрячет 30 верхних строк контента. CSD-клиентам
+  отвечаем `ServerSide` через `zxdg_decoration_manager_v1`, иначе они рисуют
+  второй titlebar внутри нашего.
   При ресайзе `Protocol::configure_window` шлёт `xdg_toplevel.configure` с новым
   размером (throttle по последнему размеру), иначе клиентская текстура просто
   растягивается и шрифт мылится.

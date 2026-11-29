@@ -1321,11 +1321,11 @@ fn a_csd_shadow_window_draws_its_cropped_geometry_and_child_content() {
         object: window,
         texture: Some(toplevel),
         buffer_size: Some((890, 690)),
-        geometry: Some(Rect::new(45.0, 45.0, 800.0, 600.0)),
+        geometry: Some(Rect::new(45.0, 45.0, 796.0, 568.0)),
         scale: 1.0,
         children: vec![super::ChildDraw {
             texture: child,
-            buffer_size: (800, 600),
+            buffer_size: (796, 568),
             offset: (45.0, 45.0),
         }],
     };
@@ -1351,15 +1351,15 @@ fn a_csd_shadow_window_draws_its_cropped_geometry_and_child_content() {
         textures[0].0, toplevel,
         "the toplevel buffer is drawn first"
     );
-    assert_eq!(textures[0].1, Rect::new(100.0, 100.0, 800.0, 600.0));
+    assert_eq!(textures[0].1, Rect::new(102.0, 130.0, 796.0, 568.0));
     assert_eq!(
         textures[0].2,
-        Some(Rect::new(45.0, 45.0, 800.0, 600.0)),
+        Some(Rect::new(45.0, 45.0, 796.0, 568.0)),
         "the shadow margin is cropped, not stretched"
     );
     assert_eq!(textures[1].0, child, "then the subsurface content");
-    assert_eq!(textures[1].1, Rect::new(100.0, 100.0, 800.0, 600.0));
-    assert_eq!(textures[1].2, Some(Rect::new(0.0, 0.0, 800.0, 600.0)));
+    assert_eq!(textures[1].1, Rect::new(102.0, 130.0, 796.0, 568.0));
+    assert_eq!(textures[1].2, Some(Rect::new(0.0, 0.0, 796.0, 568.0)));
     assert_eq!(
         textures[0].3, textures[1].3,
         "child content shares the surface z so it stays under the titlebar"
@@ -1386,8 +1386,8 @@ fn a_child_outside_the_window_geometry_is_clipped_to_the_visible_rect() {
     let draw = WindowDraw {
         object: window,
         texture: None,
-        buffer_size: Some((800, 600)),
-        geometry: Some(Rect::new(0.0, 0.0, 800.0, 600.0)),
+        buffer_size: Some((796, 568)),
+        geometry: Some(Rect::new(0.0, 0.0, 796.0, 568.0)),
         scale: 1.0,
         children: vec![super::ChildDraw {
             texture: TextureId::from_raw(3),
@@ -1406,7 +1406,7 @@ fn a_child_outside_the_window_geometry_is_clipped_to_the_visible_rect() {
             _ => None,
         })
         .expect("child texture command");
-    assert_eq!(child.0, Rect::new(100.0, 120.0, 100.0, 100.0));
+    assert_eq!(child.0, Rect::new(102.0, 150.0, 100.0, 100.0));
     assert_eq!(child.1, Some(Rect::new(100.0, 0.0, 100.0, 100.0)));
 }
 
@@ -2936,6 +2936,39 @@ fn reset_materials_drops_renderer_local_ids() {
     );
     workspace.reset_materials();
     assert!(workspace.material_ids.is_empty());
+}
+
+#[test]
+fn window_content_rect_respects_content_inset() {
+    let mut workspace = super::Workspace::new(&desktop()).unwrap();
+    let window = workspace
+        .shell
+        .spawn_window(
+            &mut workspace.tree,
+            Some(workspace.root),
+            Rect::new(100.0, 100.0, 800.0, 600.0),
+        )
+        .unwrap();
+    workspace.refresh_styles().unwrap();
+    assert_eq!(
+        workspace.content_rect(window),
+        Some(Rect::new(102.0, 130.0, 796.0, 568.0))
+    );
+}
+
+#[test]
+fn declaration_keys_resolve_to_the_objects_they_created() {
+    let workspace = super::Workspace::new(&desktop()).unwrap();
+    let (key, object) = workspace
+        .declarations
+        .iter()
+        .next()
+        .map(|(key, object)| (*key, *object))
+        .unwrap();
+    assert_eq!(
+        workspace.resolve_object(ObjectId::from_raw(key)),
+        Some(object)
+    );
 }
 
 #[test]

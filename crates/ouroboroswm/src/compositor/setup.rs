@@ -112,6 +112,7 @@ impl Protocol {
             vec![wl_shm::Format::Argb8888, wl_shm::Format::Xrgb8888],
         );
         let xdg_shell_state = XdgShellState::new::<State>(&dh);
+        let decoration_state = XdgDecorationState::new::<State>(&dh);
         let layer_shell_state = WlrLayerShellState::new::<State>(&dh);
         PointerConstraintsState::new::<State>(&dh);
         FractionalScaleManagerState::new::<State>(&dh);
@@ -154,6 +155,7 @@ impl Protocol {
         let state = State {
             compositor_state,
             xdg_shell_state,
+            _decoration_state: decoration_state,
             layer_shell_state,
             shm_state,
             screencopy,

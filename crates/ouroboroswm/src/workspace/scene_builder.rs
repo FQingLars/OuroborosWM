@@ -138,6 +138,7 @@ impl Workspace {
             };
             let type_name = self.object_type_name(id);
             let window = surfaces.get(&id).copied();
+            let content = self.content_rect(id).unwrap_or(node.rect());
             let drawn = self.behavior.draw(
                 &self.tree,
                 self.shell.inspector(),
@@ -151,6 +152,7 @@ impl Workspace {
                 Some(Ok(commands)) => push_ui_commands(
                     &mut scene,
                     node.rect(),
+                    content,
                     node.z(),
                     &commands,
                     &assets,
@@ -166,7 +168,7 @@ impl Workspace {
                         style,
                         &assets,
                     )?;
-                    push_surface(&mut scene, node.rect(), node.z(), window);
+                    push_surface(&mut scene, content, node.z(), window);
                 }
                 None => {
                     push_object(
@@ -177,7 +179,7 @@ impl Workspace {
                         style,
                         &assets,
                     )?;
-                    push_surface(&mut scene, node.rect(), node.z(), window);
+                    push_surface(&mut scene, content, node.z(), window);
                 }
             }
         }
@@ -284,6 +286,7 @@ fn unit_scale(scale: f32) -> f32 {
 fn push_ui_commands(
     scene: &mut Scene,
     origin: Rect,
+    surface: Rect,
     z: i32,
     commands: &[UiDrawCommand],
     assets: &SceneAssets<'_>,
@@ -343,7 +346,7 @@ fn push_ui_commands(
                     z: base.saturating_add(*z),
                 });
             }
-            UiDrawCommand::Surface { rect, tint, z } => {
+            UiDrawCommand::Surface { rect: _, tint, z } => {
                 let Some(window) = window else {
                     continue;
                 };
@@ -351,18 +354,9 @@ fn push_ui_commands(
                     eprintln!("lua draw: invalid surface tint '{tint}'");
                     continue;
                 };
-                push_window_surface(
-                    scene,
-                    Rect::new(
-                        origin.x + rect.x,
-                        origin.y + rect.y,
-                        rect.width,
-                        rect.height,
-                    ),
-                    base.saturating_add(*z),
-                    window,
-                    tint,
-                );
+                // The engine owns the content area; a Lua draw command cannot
+                // paint the client over the titlebar/borders.
+                push_window_surface(scene, surface, base.saturating_add(*z), window, tint);
             }
             UiDrawCommand::Image {
                 name,

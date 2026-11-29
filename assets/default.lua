@@ -1957,6 +1957,8 @@ function ui()
         -- 30 px titlebar with 20 px controls on one baseline; the title text
         -- is centered and truncated before the control cluster.
         title_height = 30,
+        -- Client content starts below the 30 px titlebar and inside the border.
+        content_inset = { top = 30, right = 2, bottom = 2, left = 2 },
         title_color = "#e6e9ff",
         title_background = "#24243a",
         border_color = "#34344a",
