@@ -11,6 +11,7 @@ use std::fmt;
 use std::process::{Command, Stdio};
 use std::rc::Rc;
 
+use chrono::{Datelike, Offset, Timelike};
 use mlua::{Function, RegistryKey, Table, Value};
 use ouroboroswm_config::{ConfigError, ConfigRuntime};
 use ouroboroswm_core::{ObjectId, ObjectTree, Point, Rect};
@@ -441,6 +442,9 @@ impl BehaviorRuntime {
     /// stops on `{ stop = true }` or on an error. `dt_ms` is the real time
     /// since the previous tick of this timer (the first tick reports the time
     /// elapsed since the timer was armed, which is normally its interval).
+    /// `event.time` carries the local wall clock (`hour`, `minute`, `second`,
+    /// `year`, `month`, `day`, `weekday`, `utc_offset_seconds`), so a Lua clock
+    /// can format `HH:MM` without the sandboxed `os` library.
     /// Timer handlers do not bubble.
     #[must_use]
     pub fn dispatch_timer(
@@ -507,6 +511,12 @@ impl BehaviorRuntime {
             }
         };
         if let Err(error) = event.set("dt_ms", dt_ms) {
+            outcome.errors.push(error.to_string());
+            return Some(outcome);
+        }
+        if kind == EventKind::Timer
+            && let Err(error) = event_time_table(runtime, &event)
+        {
             outcome.errors.push(error.to_string());
             return Some(outcome);
         }
@@ -988,6 +998,26 @@ impl BehaviorRuntime {
         )?;
         Ok(table)
     }
+}
+
+/// Local wall-clock fields attached to `on_timer` events.
+///
+/// The sandbox hides `os`, so the Rust side reads the system clock once per
+/// timer tick and hands Lua plain data. Formatting policy (24h/12h, date)
+/// stays in the configuration; this function never decides how time is shown.
+fn event_time_table(runtime: &ConfigRuntime, event: &Table) -> Result<(), ConfigError> {
+    let now = chrono::Local::now();
+    let time = runtime.lua().create_table()?;
+    time.set("hour", now.hour())?;
+    time.set("minute", now.minute())?;
+    time.set("second", now.second())?;
+    time.set("year", now.year())?;
+    time.set("month", now.month())?;
+    time.set("day", now.day())?;
+    time.set("weekday", now.weekday().number_from_monday())?;
+    time.set("utc_offset_seconds", now.offset().fix().local_minus_utc())?;
+    event.set("time", time)?;
+    Ok(())
 }
 
 /// Lua snapshot of client windows.

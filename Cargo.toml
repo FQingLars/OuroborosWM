@@ -20,6 +20,7 @@ ouroboroswm-backend-drm = { path = "crates/backend-drm" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 thiserror = "2.0"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 mlua = { version = "0.12", features = ["lua54", "vendored"] }
 ash = { version = "0.38" }
 smithay = { git = "https://github.com/Smithay/smithay.git", default-features = false, features = ["wayland_frontend", "desktop", "backend_session_libseat", "xwayland"] }

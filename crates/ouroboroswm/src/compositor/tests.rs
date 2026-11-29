@@ -313,7 +313,7 @@ fn protocol_is_dirty_until_the_first_frame_and_after_input() {
 }
 
 #[test]
-fn pointer_click_on_lua_menu_mutates_its_style() {
+fn pointer_click_on_lua_menu_toggles_the_launcher() {
     let desktop = DesktopConfig {
         name: "test".to_owned(),
         width: 640.0,
@@ -336,13 +336,23 @@ fn pointer_click_on_lua_menu_mutates_its_style() {
         .into_iter()
         .find(|id| protocol.state.workspace.object_name(*id) == Some("menu"))
         .expect("default UI has a menu button");
-    let before = protocol
+    let launcher = protocol
         .state
         .workspace
-        .shell
-        .inspector()
-        .get_computed(menu, "background")
-        .ok();
+        .tree
+        .preorder()
+        .into_iter()
+        .find(|id| protocol.state.workspace.object_name(*id) == Some("launcher"))
+        .expect("default UI has a launcher object");
+    assert!(
+        !protocol
+            .state
+            .workspace
+            .tree
+            .object(launcher)
+            .unwrap()
+            .visible()
+    );
     let rect = protocol.state.workspace.tree.object(menu).unwrap().rect();
     let x = f64::from(rect.x + rect.width / 2.0);
     let y = f64::from(rect.y + rect.height / 2.0);
@@ -351,14 +361,15 @@ fn pointer_click_on_lua_menu_mutates_its_style() {
     protocol.pointer_button(0x110, true);
     protocol.pointer_button(0x110, false);
 
-    let after = protocol
-        .state
-        .workspace
-        .shell
-        .inspector()
-        .get_computed(menu, "background")
-        .ok();
-    assert_ne!(before, after);
+    assert!(
+        protocol
+            .state
+            .workspace
+            .tree
+            .object(launcher)
+            .unwrap()
+            .visible()
+    );
 }
 
 #[test]

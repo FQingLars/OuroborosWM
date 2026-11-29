@@ -110,13 +110,17 @@ fn rejects_bad_types_and_forward_parents() {
 #[test]
 fn default_config_declares_the_shell_ui() {
     let config = UiConfig::load(include_str!("../../../assets/default.lua")).unwrap();
-    assert_eq!(config.nodes.len(), 5);
+    assert_eq!(config.nodes.len(), 8);
 
     let (mut tree, mut shell, root) = tree_and_shell();
     let applied = config.apply(&mut tree, &mut shell, root).unwrap();
     let panel = applied.by_name["panel"];
     let badge = applied.by_name["badge"];
     assert!(applied.by_name.contains_key("workspaces"));
+    assert!(applied.by_name.contains_key("menu"));
+    assert!(applied.by_name.contains_key("taskbar"));
+    assert!(applied.by_name.contains_key("clock"));
+    assert!(applied.by_name.contains_key("launcher"));
 
     assert_eq!(
         shell.inspector().get(panel, "thickness").unwrap(),
@@ -132,6 +136,49 @@ fn default_config_declares_the_shell_ui() {
         badge_style.get("color").and_then(Value::as_str),
         Some("#11111b")
     );
+}
+
+#[test]
+fn default_clock_formats_time_from_the_timer_event() {
+    let config = UiConfig::load(include_str!("../../../assets/default.lua")).unwrap();
+    let (mut tree, mut shell, root) = tree_and_shell();
+    let applied = config.apply(&mut tree, &mut shell, root).unwrap();
+    let clock = applied.by_name["clock"];
+
+    let outcome = applied
+        .behavior
+        .dispatch_timer(
+            &tree,
+            shell.inspector(),
+            Some(&applied.styles),
+            &names(&applied),
+            clock,
+            1000.0,
+        )
+        .expect("clock declares on_timer");
+    assert!(outcome.errors.is_empty());
+
+    let text = applied
+        .behavior
+        .draw(
+            &tree,
+            shell.inspector(),
+            Some(&applied.styles),
+            &names(&applied),
+            clock,
+            100.0,
+            100.0,
+        )
+        .expect("clock declares draw")
+        .expect("draw returns commands")
+        .into_iter()
+        .find_map(|command| match command {
+            UiDrawCommand::Text { text, .. } => Some(text),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(text.len(), 5, "24h clock should be HH:MM, got {text}");
+    assert_eq!(text.as_bytes()[2], b':', "clock label must contain a colon");
 }
 
 fn names(applied: &ouroboroswm_ui::AppliedUi) -> HashMap<ObjectId, String> {

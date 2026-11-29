@@ -33,10 +33,116 @@ local function rect(object, x, y, width, height)
     return { id = object.id, x = x, y = y, width = width, height = height }
 end
 
+local function place(object, slot)
+    return rect(object, slot.x, slot.y, slot.width, slot.height)
+end
+
+-- Panel geometry is policy: every child gets its slot from `panel_slots`, so
+-- the menu, workspace bar, title, window list and clock never overlap at 1920
+-- or on narrower outputs. A widget that does not fit gets a zero-width slot
+-- and draws nothing instead of covering its neighbour.
+local panel_metrics = {
+    padding = 8,
+    menu_width = 64,
+    workspace_slot = 24,
+    workspace_count = 9,
+    clock_width = 60,
+    title_width = 160,
+    taskbar_min_width = 120,
+    gap = 8,
+}
+
+local function panel_slots(width)
+    local m = panel_metrics
+    local height = config.panel.height
+    local inner = math.max(0, height - 8)
+    local menu = { x = m.padding, y = 4, width = m.menu_width, height = inner }
+
+    local workspace_x = menu.x + menu.width + m.gap
+    local clock_space = m.clock_width + m.padding
+    local workspace_width = math.min(
+        m.workspace_slot * m.workspace_count,
+        math.max(0, width - workspace_x - clock_space - m.padding)
+    )
+    local workspaces = {
+        x = workspace_x,
+        y = 2,
+        width = workspace_width,
+        height = math.max(0, height - 4),
+    }
+
+    local clock_x = math.max(workspace_x + workspace_width + m.gap, width - clock_space)
+    local clock = { x = clock_x, y = 4, width = m.clock_width, height = inner }
+
+    local title_x = workspace_x + workspace_width + m.gap
+    local title_width = math.min(m.title_width, math.max(0, clock_x - m.padding - title_x))
+    local title = { x = title_x, y = 8, width = title_width, height = 20 }
+
+    local taskbar_x = title_x + title_width
+    if title_width > 0 then
+        taskbar_x = taskbar_x + m.gap
+    end
+    local taskbar_width = math.max(0, clock_x - m.padding - taskbar_x)
+    if taskbar_width < m.taskbar_min_width then
+        taskbar_width = 0
+    end
+    local taskbar = { x = taskbar_x, y = 4, width = taskbar_width, height = inner }
+
+    return {
+        menu = menu,
+        workspaces = workspaces,
+        title = title,
+        taskbar = taskbar,
+        clock = clock,
+    }
+end
+
+-- Launcher allowlist. `wm.exec` can only run names declared here with
+-- `wm.command`; there is no shell and no string interpolation. Edit the argv
+-- lists for your system (common alternatives: alacritty/foot, nautilus/
+-- dolphin/pcmanfm, chromium/firefox).
+local launcher_commands = {
+    { label = "Terminal", command = "terminal", argv = { "kitty" } },
+    { label = "Files", command = "files", argv = { "thunar" } },
+    { label = "Browser", command = "browser", argv = { "firefox" } },
+}
+
+-- Launcher dropdown geometry, shared by draw, hit-testing and layout.
+local launcher_metrics = {
+    padding = 6,
+    width = 200,
+    item_height = 30,
+}
+
+local function launcher_rect(width)
+    return {
+        x = panel_metrics.padding,
+        y = config.panel.height + 2,
+        width = math.max(0, math.min(launcher_metrics.width, width - panel_metrics.padding * 2)),
+        height = launcher_metrics.padding * 2
+            + launcher_metrics.item_height * #launcher_commands,
+    }
+end
+
 -- Declarative UI. The Rust core only creates the root; every visible shell
 -- object below is an ordinary tree node on the same API as client windows.
 -- `ui()` is called by the UI loader and never by the layout engine.
 function ui()
+    -- Launcher allowlist: the only programs `wm.exec` may start. Handlers pass
+    -- the declared name, never a string, so no shell or argv injection exists.
+    for _, entry in ipairs(launcher_commands) do
+        wm.command(entry.command, entry.argv)
+    end
+
+    -- Wall-clock label for the panel clock. It lives in a Lua upvalue instead
+    -- of an attribute so the one-second timer never writes user.json.
+    local clock_label = "--:--"
+    -- Item geometry from the last taskbar/launcher draw, reused by hit tests.
+    local taskbar_items = {}
+    local launcher_items = {}
+    local launcher_open = false
+    local launcher_id = nil
+
     -- One-shot startup animation: the badge slides in during the first quarter
     -- second, then `stop = true` lets the compositor go idle again.
     local badge_slide_ms = 0
@@ -189,6 +295,25 @@ function ui()
         return nil
     end
 
+    -- Dismissal is an ordinary visibility action; the launcher is a scene
+    -- object, not a Rust popup, so Lua owns when it is shown.
+    local function close_launcher(windows)
+        windows = windows or {}
+        if launcher_open and launcher_id ~= nil then
+            launcher_open = false
+            windows[#windows + 1] = { id = launcher_id, visible = false }
+        end
+        return windows
+    end
+
+    local function dismiss_launcher(result)
+        if result == nil then
+            return nil
+        end
+        result.windows = close_launcher(result.windows)
+        return result
+    end
+
     local function switch_workspace(event, target)
         if target < 1 or target > workspace_limit then
             return { consume = true }
@@ -214,7 +339,7 @@ function ui()
             -- Focus the root so a hidden client does not keep keyboard focus.
             actions[#actions + 1] = { id = 0, focus = true }
         end
-        return { consume = true, windows = actions }
+        return { consume = true, windows = close_launcher(actions) }
     end
 
     local function cycle_windows(event, step)
@@ -298,6 +423,127 @@ function ui()
         return { consume = true, windows = actions }
     end
 
+    -- Window rules are plain data. Known dialogs/utilities open as small
+    -- centered windows; everything else cascades from the top-left. Add your
+    -- own app_id/name/title fragments here instead of editing Rust.
+    local floating_apps = {
+        "pavucontrol",
+        "nm-connection-editor",
+        "blueman-manager",
+        "lxappearance",
+        "xarchiver",
+        "file-roller",
+    }
+    local floating_titles = {
+        "open file",
+        "save as",
+        "preferences",
+        "properties",
+        "confirm",
+    }
+
+    local function window_label(window)
+        local a = window.attributes or {}
+        if a.title ~= nil and a.title ~= "" then
+            return a.title
+        end
+        if a.app_id ~= nil and a.app_id ~= "" then
+            return a.app_id
+        end
+        if window.name ~= nil and window.name ~= "" then
+            return window.name
+        end
+        return "window"
+    end
+
+    local function window_floats(window)
+        local a = window.attributes or {}
+        local app_id = string.lower(tostring(a.app_id or ""))
+        local title = string.lower(tostring(a.title or ""))
+        local name = string.lower(tostring(window.name or ""))
+        local identity = app_id .. " " .. name
+        for _, pattern in ipairs(floating_apps) do
+            if string.find(identity, pattern, 1, true) then
+                return true
+            end
+        end
+        for _, pattern in ipairs(floating_titles) do
+            if string.find(title, pattern, 1, true) then
+                return true
+            end
+        end
+        return false
+    end
+
+    local function screen_of(event)
+        local screen = event.screen or {}
+        return {
+            width = screen.width or config.desktop.width,
+            height = screen.height or config.desktop.height,
+        }
+    end
+
+    local function place_window(event, window)
+        local screen = screen_of(event)
+        local top = config.panel.height
+        local available_height = math.max(120, screen.height - top)
+        if window_floats(window) then
+            local width = math.min(520, math.max(240, screen.width - 160))
+            local height = math.min(380, math.max(160, available_height - 120))
+            return {
+                x = math.max(0, (screen.width - width) / 2),
+                y = top + math.max(0, (available_height - height) / 2),
+                width = width,
+                height = height,
+            }
+        end
+        -- Classic cascade. `event.windows` includes the new window, so the
+        -- first tile starts at (100, 100) and later ones step by 28 px.
+        local count = math.max(0, #(event.windows or {}) - 1)
+        local offset = (count % 8) * 28
+        local width = math.min(800, math.max(320, screen.width - 80))
+        local height = math.min(600, math.max(200, available_height - 48))
+        return {
+            x = math.min(100 + offset, math.max(0, screen.width - width)),
+            y = math.min(top + 68 + offset, math.max(top, screen.height - height)),
+            width = width,
+            height = height,
+        }
+    end
+
+    local function window_on_screen(rect, event)
+        local screen = screen_of(event)
+        return rect.x + rect.width > 0
+            and rect.x < screen.width
+            and rect.y + rect.height > config.panel.height
+            and rect.y < screen.height
+    end
+
+    -- Byte-safe truncation for panel labels; `utf8` may be absent in a reduced
+    -- sandbox, so fall back to byte length.
+    local function text_length(text)
+        if type(utf8) == "table" then
+            local length = utf8.len(text)
+            if length ~= nil then
+                return length
+            end
+        end
+        return #text
+    end
+
+    local function fit_text(text, width, size)
+        text = tostring(text or "")
+        local limit = math.max(1, math.floor(width / math.max(1, size * 0.6)))
+        if text_length(text) <= limit then
+            return text
+        end
+        local cut = limit + 1
+        if type(utf8) == "table" then
+            cut = utf8.offset(text, limit + 1) or (#text + 1)
+        end
+        return string.sub(text, 1, cut - 1) .. "..."
+    end
+
     -- Workspace switcher is an ordinary Lua UI object inside the panel. Its
     -- draw and click use the same slot math, so there is no Rust-side widget.
     wm.type("workspace-bar", {
@@ -341,6 +587,257 @@ function ui()
             local slot = math.floor(event.local_x / (self.rect.width / count)) + 1
             slot = math.max(1, math.min(count, slot))
             return switch_workspace(event, slot)
+        end,
+    })
+
+    -- Panel clock: the one-second `on_timer` formats `event.time` (local wall
+    -- clock from the compositor) into a label held in a Lua upvalue. `os` is
+    -- not available in the sandbox, so no date library is used here.
+    wm.type("clock", {
+        attributes = {
+            { name = "foreground", kind = "color", default = "#cdd6f4" },
+            { name = "font_size", kind = "float", default = 14 },
+            { name = "hour12", kind = "bool", default = false },
+        },
+        timer_interval = 1000,
+        on_timer = function(self, event)
+            local now = event.time
+            if now == nil then
+                return false
+            end
+            local hour, minute = now.hour, now.minute
+            if self.attributes.hour12 then
+                local suffix = "AM"
+                if hour >= 12 then
+                    suffix = "PM"
+                end
+                hour = hour % 12
+                if hour == 0 then
+                    hour = 12
+                end
+                clock_label = string.format("%d:%02d %s", hour, minute, suffix)
+            else
+                clock_label = string.format("%02d:%02d", hour, minute)
+            end
+            return true
+        end,
+        draw = function(self)
+            local a = self.attributes
+            local size = a.font_size or 14
+            local width = self.rect.width
+            if width < 20 then
+                return {}
+            end
+            local label_width = #clock_label * size * 0.6
+            return {
+                {
+                    text = clock_label,
+                    x = math.max(0, (width - label_width) / 2),
+                    y = math.max(0, (self.rect.height - size) / 2),
+                    size = size,
+                    color = a.foreground or "#cdd6f4",
+                },
+            }
+        end,
+    })
+
+    -- Window list: draw reads `ctx.windows` (already visible-only) and stores
+    -- item rects for the next click. Focused windows get an accent bar.
+    wm.type("taskbar", {
+        attributes = {
+            { name = "item_width", kind = "float", default = 168 },
+            { name = "item_gap", kind = "float", default = 4 },
+            { name = "background", kind = "color", default = "#313244" },
+            { name = "active_background", kind = "color", default = "#45475a" },
+            { name = "foreground", kind = "color", default = "#cdd6f4" },
+            { name = "active_color", kind = "color", default = "#89b4fa" },
+            { name = "font_size", kind = "float", default = 12 },
+        },
+        draw = function(self, ctx)
+            local a = self.attributes
+            local width, height = self.rect.width, self.rect.height
+            taskbar_items = {}
+            if width < 24 then
+                return {}
+            end
+            local windows = {}
+            for _, window in ipairs(ctx.windows or {}) do
+                windows[#windows + 1] = window
+            end
+            if #windows == 0 then
+                return {}
+            end
+            -- Stable order by creation id; focusing does not reshuffle items.
+            table.sort(windows, function(left, right)
+                return left.id < right.id
+            end)
+            local gap = math.max(0, a.item_gap or 4)
+            local item_width = math.min(
+                a.item_width or 168,
+                (width - gap * (#windows - 1)) / #windows
+            )
+            local size = a.font_size or 12
+            local cmds = {}
+            for index, window in ipairs(windows) do
+                local x = (index - 1) * (item_width + gap)
+                if x + 1 > width then
+                    break
+                end
+                local cell = math.min(item_width, width - x)
+                if cell > 4 then
+                    local active = window.focused == true
+                    cmds[#cmds + 1] = {
+                        x = x,
+                        y = 0,
+                        width = cell,
+                        height = height,
+                        color = active and (a.active_background or "#45475a")
+                            or (a.background or "#313244"),
+                        z = 0,
+                    }
+                    if active then
+                        cmds[#cmds + 1] = {
+                            x = x,
+                            y = 0,
+                            width = math.min(3, cell),
+                            height = height,
+                            color = a.active_color or "#89b4fa",
+                            z = 1,
+                        }
+                    end
+                    if cell >= 40 then
+                        cmds[#cmds + 1] = {
+                            text = fit_text(window_label(window), cell - 14, size),
+                            x = x + 8,
+                            y = math.max(0, (height - size) / 2),
+                            size = size,
+                            color = a.foreground or "#cdd6f4",
+                            z = 2,
+                        }
+                    end
+                    taskbar_items[#taskbar_items + 1] = {
+                        id = window.id,
+                        x = x,
+                        width = cell,
+                    }
+                end
+            end
+            return cmds
+        end,
+        on_pointer_down = function(self, event)
+            local x = event.local_x
+            for _, item in ipairs(taskbar_items) do
+                if x >= item.x and x < item.x + item.width then
+                    return {
+                        consume = true,
+                        windows = close_launcher({ {
+                            id = item.id,
+                            visible = true,
+                            focus = true,
+                            raise = true,
+                            set = { minimized = false },
+                        } }),
+                    }
+                end
+            end
+            return { consume = true }
+        end,
+    })
+
+    -- Launcher dropdown: a normal scene object toggled through the same
+    -- `windows` visibility action as client windows. Items only reference
+    -- allowlisted command names, never arbitrary argv.
+    wm.type("launcher", {
+        attributes = {
+            { name = "item_height", kind = "int", default = launcher_metrics.item_height },
+            { name = "padding", kind = "int", default = launcher_metrics.padding },
+            { name = "font_size", kind = "float", default = 13 },
+            { name = "background", kind = "color", default = "#1e1e2e" },
+            { name = "foreground", kind = "color", default = "#cdd6f4" },
+            { name = "hint_color", kind = "color", default = "#6c7086" },
+            { name = "accent", kind = "color", default = "#89b4fa" },
+            { name = "border", kind = "color", default = "#45475a" },
+        },
+        draw = function(self)
+            local a = self.attributes
+            local width, height = self.rect.width, self.rect.height
+            launcher_items = {}
+            if width <= 0 or height <= 0 then
+                return {}
+            end
+            local padding = a.padding or launcher_metrics.padding
+            local item_height = a.item_height or launcher_metrics.item_height
+            local size = a.font_size or 13
+            local cmds = {
+                {
+                    x = 0,
+                    y = 0,
+                    width = width,
+                    height = height,
+                    color = a.background or "#1e1e2e",
+                    z = 0,
+                },
+                {
+                    x = 0,
+                    y = 0,
+                    width = width,
+                    height = math.min(2, height),
+                    color = a.accent or "#89b4fa",
+                    z = 1,
+                },
+                {
+                    x = 0,
+                    y = math.max(0, height - 1),
+                    width = width,
+                    height = 1,
+                    color = a.border or "#45475a",
+                    z = 1,
+                },
+            }
+            for index, entry in ipairs(launcher_commands) do
+                local y = padding + (index - 1) * item_height
+                if y + item_height <= height then
+                    cmds[#cmds + 1] = {
+                        text = entry.label,
+                        x = 12,
+                        y = y + math.max(0, (item_height - size) / 2),
+                        size = size,
+                        color = a.foreground or "#cdd6f4",
+                        z = 2,
+                    }
+                    local hint = fit_text(entry.argv[1] or "", width * 0.4, size - 2)
+                    if width >= 140 then
+                        cmds[#cmds + 1] = {
+                            text = hint,
+                            x = width - 12 - #hint * (size - 2) * 0.6,
+                            y = y + math.max(0, (item_height - size) / 2),
+                            size = size - 2,
+                            color = a.hint_color or "#6c7086",
+                            z = 2,
+                        }
+                    end
+                    launcher_items[#launcher_items + 1] = {
+                        y = y,
+                        height = item_height,
+                        command = entry.command,
+                    }
+                end
+            end
+            return cmds
+        end,
+        on_pointer_down = function(self, event)
+            for _, item in ipairs(launcher_items) do
+                if event.local_y >= item.y and event.local_y < item.y + item.height then
+                    local ok, error = pcall(wm.exec, item.command)
+                    if not ok then
+                        -- Missing binaries are logged; the compositor stays up.
+                        wm.log("launcher: " .. tostring(error))
+                    end
+                    break
+                end
+            end
+            launcher_open = false
+            return { consume = true, windows = { { id = self.id, visible = false } } }
         end,
     })
 
@@ -443,7 +940,7 @@ function ui()
         end,
         on_window_open = function(self, event)
             return {
-                rect = { x = 100, y = 100, width = 800, height = 600 },
+                rect = place_window(event, self),
                 focus = true,
                 raise = true,
                 set = {
@@ -458,6 +955,17 @@ function ui()
         on_window_restore = function(self, event)
             local visible = window_workspace(self) == current_workspace and not window_minimized(self)
             local actions = { { id = self.id, visible = visible } }
+            -- Re-open a floating dialog that ended up completely off-screen
+            -- (resolution change or a stale user.json rect), without moving
+            -- ordinary windows the user positioned. Wayland reports app_id
+            -- after `window_open`, so a dialog still at the generic cascade
+            -- size is recentered when its name becomes known.
+            if window_floats(self) then
+                if not window_on_screen(self.rect, event)
+                    or (self.rect.width >= 700 and self.rect.height >= 500) then
+                    actions[1].rect = place_window(event, self)
+                end
+            end
             if not visible and self.focused then
                 local next_window = nil
                 for _, window in ipairs(sorted_windows(event)) do
@@ -492,11 +1000,14 @@ function ui()
                     and y >= button.y and y < button.y + button.height then
                     window_drag = nil
                     if button.kind == "minimize" then
-                        return minimize_window(event, self)
+                        return dismiss_launcher(minimize_window(event, self))
                     elseif button.kind == "maximize" then
-                        return toggle_maximize(event, self)
+                        return dismiss_launcher(toggle_maximize(event, self))
                     end
-                    return { consume = true, windows = { { id = self.id, close = true } } }
+                    return dismiss_launcher({
+                        consume = true,
+                        windows = { { id = self.id, close = true } },
+                    })
                 end
             end
 
@@ -511,7 +1022,12 @@ function ui()
                     start_y = event.y,
                     rect = r,
                 }
-                return { consume = true, capture = true, focus = true, raise = true }
+                return dismiss_launcher({
+                    consume = true,
+                    capture = true,
+                    focus = true,
+                    raise = true,
+                })
             end
             if title > 0 and y < title then
                 window_drag = {
@@ -521,10 +1037,15 @@ function ui()
                     start_y = event.y,
                     rect = r,
                 }
-                return { consume = true, capture = true, focus = true, raise = true }
+                return dismiss_launcher({
+                    consume = true,
+                    capture = true,
+                    focus = true,
+                    raise = true,
+                })
             end
             -- Client content: focus/raise, but let the press reach the surface.
-            return { focus = true, raise = true }
+            return dismiss_launcher({ focus = true, raise = true })
         end,
         on_pointer_move = function(self, event)
             local d = window_drag
@@ -587,10 +1108,15 @@ function ui()
     -- Alt+F10 toggles maximize, Alt+F9 minimizes, Alt+F4 closes.
     wm.global({
         on_key_down = function(event)
+            local key = event.key
+            -- Escape dismisses the launcher even with no modifier. It is
+            -- consumed only while the dropdown is open.
+            if key == 1 and launcher_open then
+                return { consume = true, windows = close_launcher({}) }
+            end
             if not event.alt then
                 return false
             end
-            local key = event.key
             if key >= 2 and key <= 10 then
                 return switch_workspace(event, key - 1)
             end
@@ -659,13 +1185,23 @@ function ui()
             thickness = config.panel.height,
             edge = "top",
         },
+        -- Clicking empty panel space dismisses the launcher. Child widgets are
+        -- hit first, so this never steals their clicks.
+        on_pointer_down = function(self, event)
+            if launcher_open then
+                return { consume = true, windows = close_launcher({}) }
+            end
+            return false
+        end,
     })
+
+    local slots = panel_slots(config.desktop.width)
 
     wm.spawn("text", panel, {
         name = "panel-title",
         classes = { "panel-title" },
         z = 1001,
-        rect = { x = 8, y = 8, width = 320, height = 20 },
+        rect = slots.title,
         attributes = {
             content = config.name,
             size = 16,
@@ -676,7 +1212,7 @@ function ui()
     wm.spawn("workspace-bar", panel, {
         name = "workspaces",
         z = 1001,
-        rect = { x = 340, y = 2, width = 252, height = config.panel.height - 4 },
+        rect = slots.workspaces,
         attributes = {
             count = workspace_limit,
             active_color = config.focus.border,
@@ -689,25 +1225,59 @@ function ui()
     wm.spawn("button", panel, {
         name = "menu",
         z = 1001,
-        rect = {
-            x = config.desktop.width - 208,
-            y = 4,
-            width = 200,
-            height = 24,
-        },
+        rect = slots.menu,
         attributes = {
             label = "Menu",
             background = "#313244",
             foreground = "#cdd6f4",
         },
-        -- Per-object override: wins over a type-level handler.
+        -- The launcher is a normal scene object; only its visibility changes.
         on_click = function(self, event)
-            local next_color = "#a6e3a1"
-            if self.attributes.background == next_color then
-                next_color = "#313244"
+            launcher_open = not launcher_open
+            if launcher_id == nil then
+                return { consume = true }
             end
-            return { consume = true, set = { background = next_color } }
+            return {
+                consume = true,
+                windows = { { id = launcher_id, visible = launcher_open } },
+            }
         end,
+    })
+
+    wm.spawn("taskbar", panel, {
+        name = "taskbar",
+        z = 1001,
+        rect = slots.taskbar,
+        attributes = {
+            item_width = 168,
+            item_gap = 4,
+            active_color = config.focus.border,
+        },
+    })
+
+    wm.spawn("clock", panel, {
+        name = "clock",
+        z = 1001,
+        rect = slots.clock,
+        attributes = {
+            foreground = config.panel.foreground,
+            font_size = 14,
+            hour12 = false,
+        },
+    })
+
+    launcher_id = wm.spawn("launcher", nil, {
+        name = "launcher",
+        z = 1500,
+        visible = false,
+        rect = launcher_rect(config.desktop.width),
+        attributes = {
+            item_height = launcher_metrics.item_height,
+            padding = launcher_metrics.padding,
+            background = "#1e1e2e",
+            foreground = "#cdd6f4",
+            accent = config.focus.border,
+        },
     })
 
     wm.spawn("badge", nil, {
@@ -812,11 +1382,11 @@ layout_rules.panel = function(object, ctx)
 end
 
 layout_rules.text = function(object, ctx)
-    return rect(object, 8, 8, math.min(320, ctx.width / 2), 20)
+    return place(object, panel_slots(ctx.width).title)
 end
 
 layout_rules.button = function(object, ctx)
-    return rect(object, math.max(0, ctx.width - 208), 4, 200, 24)
+    return place(object, panel_slots(ctx.width).menu)
 end
 
 layout_rules.badge = function(object, ctx)
@@ -824,8 +1394,20 @@ layout_rules.badge = function(object, ctx)
 end
 
 layout_rules["workspace-bar"] = function(object, ctx)
-    local width = math.min(252, math.max(0, ctx.width - 560))
-    return rect(object, 340, 2, width, math.max(0, config.panel.height - 4))
+    return place(object, panel_slots(ctx.width).workspaces)
+end
+
+layout_rules.taskbar = function(object, ctx)
+    return place(object, panel_slots(ctx.width).taskbar)
+end
+
+layout_rules.clock = function(object, ctx)
+    return place(object, panel_slots(ctx.width).clock)
+end
+
+layout_rules.launcher = function(object, ctx)
+    local slot = launcher_rect(ctx.width)
+    return rect(object, slot.x, slot.y, slot.width, slot.height)
 end
 
 layout_rules.window = function(object, ctx)

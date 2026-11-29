@@ -276,6 +276,36 @@ fn timer_nil_continues_while_stop_and_errors_stop_the_object() {
 }
 
 #[test]
+fn timer_events_carry_local_wall_clock_time() {
+    let (tree, shell, applied) = apply_timer_source(
+        "1000",
+        r#"function(self, event)
+            local time = event.time or {}
+            return { set = { phase = (time.hour or -1) + (time.minute or 0) / 100 } }
+        end"#,
+        "",
+    );
+    let ticker = applied.by_name["ticker"];
+    let outcome = applied
+        .behavior
+        .dispatch_timer(
+            &tree,
+            shell.inspector(),
+            Some(&applied.styles),
+            &names(&applied),
+            ticker,
+            1000.0,
+        )
+        .unwrap();
+    assert!(outcome.errors.is_empty());
+    let phase = outcome.mutations[0].2.as_f64().unwrap();
+    assert!(
+        (0.0..24.0).contains(&phase),
+        "local hour/minute out of range: {phase}"
+    );
+}
+
+#[test]
 fn timer_interval_must_be_positive_and_handler_must_be_a_function() {
     for source in [
         r#"function ui() wm.type("x", { timer_interval = 0 }) end"#,

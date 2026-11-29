@@ -1,0 +1,192 @@
+# OuroborosWM
+
+Нативный Wayland-композитор и оконный менеджер на Rust поверх
+[Smithay](https://github.com/Smithay/smithay). Каждый объект рабочего стола —
+окно, панель, кнопка, часы, список окон, инспектор — узел одного дерева с ID,
+атрибутами и событиями. Ядро отвечает за протоколы, поверхности, ввод, дерево,
+геометрию и рендер; поведение окон, панель и раскладка описаны на Lua.
+
+Проект экспериментальный: публичных релизов и гарантий стабильности Lua API
+пока нет. Известные ограничения собраны в [TEMP_ISSUES.md](TEMP_ISSUES.md).
+
+## Что умеет
+
+- Wayland-композитор (xdg-shell, layer-shell, popups, XWayland, clipboard/DnD,
+  screencopy, fractional scale, IDLE/inhibit — см. `AGENTS.md`).
+- Единый Vulkan-рендер: клиентские текстуры, текст, кастомные draw-команды и
+  SPIR-V-материалы.
+- Self-hosting UI: панель, workspace-bar, taskbar, часы, лаунчер и инспектор —
+  обычные объекты сцены на том же API, что и окна.
+- Горячая перезагрузка конфига с last-known-good при ошибке.
+- Встроенный инспектор (F12) и внешний GUI по JSON-lines IPC.
+
+## Зависимости
+
+Нужен Rust stable и Vulkan-драйвер. Первая сборка тянет Smithay с git, поэтому
+требуется сеть.
+
+Arch Linux:
+
+```sh
+sudo pacman -S --needed base-devel rust pkg-config git \
+  vulkan-icd-loader vulkan-tools mesa \
+  libinput libdrm pixman wayland wayland-protocols libxkbcommon \
+  libseat seatd xorg-xwayland xcursor glslc
+```
+
+Ubuntu / Debian:
+
+```sh
+sudo apt install build-essential pkg-config git \
+  libvulkan-dev vulkan-tools mesa-vulkan-drivers \
+  libinput-dev libdrm-dev libpixman-1-dev libwayland-dev wayland-protocols \
+  libxkbcommon-dev libseat-dev seatd xwayland libxcursor-dev libudev-dev glslc
+```
+
+Для DRM-режима нужен активный seat и работающий `seatd` или `logind`
+(`systemctl enable --now seatd`, пользователь в группе `seat`). Для шейдеров
+используется офлайн-`glslc`; GLSL в рантайме не компилируется.
+
+## Сборка и запуск
+
+```sh
+cargo build --release -p ouroboroswm
+
+# вложенное окно winit + Vulkan swapchain, удобно для разработки
+cargo run -p ouroboroswm -- --window
+
+# прямой DRM/KMS-вывод (нужен активный seat/VT)
+cargo run -p ouroboroswm -- --drm
+
+# headless Wayland-сокет: принимает клиентов, печатает WAYLAND_DISPLAY
+cargo run -p ouroboroswm -- --compositor
+
+# только проверить Lua-конфиг
+cargo run -p ouroboroswm -- --check-config path.lua
+
+# снять кадр без output-бэкенда
+cargo run -p ouroboroswm -- --capture frame.ppm      # первый shm-кадр клиента
+cargo run -p ouroboroswm -- --dump-frame frame.ppm   # desktop + panel + окно
+
+# записать встроенный default.lua в пользовательский конфиг
+cargo run -p ouroboroswm -- --init-config
+cargo run -p ouroboroswm -- --init-config --force
+```
+
+Без аргументов бинарь строит демо-граф объектов и печатает его состав.
+`--window`, `--drm` и `--compositor` также поднимают XWayland, если `Xwayland`
+есть в `PATH`, и печатают `DISPLAY`. `--compositor`, `--capture` и
+`--dump-frame` не имеют цикла презентации: таймеры, анимации и часы там не
+тикают, это ожидаемо.
+
+Курсор берётся из XCursor-темы (`XCURSOR_THEME`, `XCURSOR_SIZE`); при
+отсутствии темы остаётся заглушка. Frame stats включаются
+`OUROBOROSWM_FRAME_STATS=1`.
+
+## Конфигурация
+
+Порядок поиска базового конфига:
+
+1. `OUROBOROSWM_CONFIG` — явный путь к файлу;
+2. `$XDG_CONFIG_HOME/ouroboroswm/init.lua`;
+3. `$HOME/.config/ouroboroswm/init.lua`.
+
+Если файла нет, используется встроенный `assets/default.lua`. `--init-config`
+создаёт каталоги и пишет туда встроенную копию; существующий файл не
+перезаписывается без `--force`. Правки инспектора сохраняются отдельно в
+`user.json` рядом с конфигом (атомарно, с debounce); computed-стили не
+сохраняются.
+
+Конфиг перечитывается по изменению mtime без перезапуска. Новое состояние
+собирается и валидируется целиком; при ошибке остаётся последняя рабочая
+версия. Клиентские окна переживают перезагрузку по типу/имени/атрибутам.
+Проверить синтаксис и загрузку можно через `--check-config`.
+
+### Что есть в `default.lua`
+
+- Панель: меню-лаунчер, 9 workspace-слотов, заголовок, список видимых окон
+  (taskbar) и часы `HH:MM` (`on_timer` 1 с, локальное время из `event.time`).
+  По умолчанию 24-часовой формат; атрибут `hour12` объекта `clock` включает
+  12-часовой (`1:05 PM`), его можно поменять в инспекторе.
+- Окна: перетаскивание за заголовок, resize за края, кнопки minimize/maximize/
+  close, floating/tile-раскладка (`config.layout.window_mode`), workspace'ы и
+  minimize/maximize как атрибуты окна.
+- Правила окон: `floating_apps`/`floating_titles` в `ui()` открывают известные
+  диалоги и утилиты по центру; остальные окна каскадом. Списки — обычные данные,
+  их можно дополнять без Rust.
+- Лаунчер: список `launcher_commands` в начале файла (терминал, файлы, браузер).
+  Пункты меню вызывают только объявленные имена; отсутствующий бинарь логируется,
+  композитор продолжает работу.
+- Демо: бейдж с одноразовой анимацией `on_frame`, workspace-bar и кнопки
+  заголовка — тот же Lua API.
+
+Панель считается `panel_slots(width)`: на 1920 всё помещается; при сужении
+taskbar скрывается (ниже ~520 px), заголовок сжимается и исчезает на совсем
+узких выходах, workspace-bar уменьшается, меню и часы остаются. Taskbar требует
+минимум ~120 px.
+
+### Горячие клавиши по умолчанию
+
+| Комбинация | Действие |
+| --- | --- |
+| `Alt+1` … `Alt+9` | переключить workspace |
+| `Alt+Tab` / `Alt+Shift+Tab` | следующее / предыдущее окно в стеке |
+| `Alt+F4` | закрыть активное окно |
+| `Alt+F9` | свернуть активное окно |
+| `Alt+F10` | развернуть / восстановить окно |
+| `Esc` | закрыть меню-лаунчер (если открыто) |
+| `F12` | показать/скрыть встроенный инспектор |
+| `Esc` (инспектор) | скрыть инспектор |
+
+Перетаскивание окна — за заголовок, resize — за левый/правый/нижний край
+(`window.resize_grip`, по умолчанию 16 logical px). Клик по пункту taskbar
+фокусирует и поднимает окно.
+
+## `wm.command` / `wm.exec`: модель безопасности
+
+- `wm.command(name, argv)` объявляет программу один раз при загрузке конфига.
+  `argv` — непустой список непустых строк, без shell-подстановок.
+- `wm.exec(name)` принимает **только имя** из объявленных; произвольную строку
+  или argv из обработчика передать нельзя. Оболочка не запускается.
+- Дубликат имени — ошибка загрузки конфига; неизвестное имя — ошибка вызова
+  внутри обработчика (логируется, композитор не падает).
+- Запуск detached: `stdin = null`, `stdout/stderr` наследуются, отдельный поток
+  ждёт завершения, event loop не блокируется. Ошибка запуска (нет бинаря)
+  логируется, композитор остаётся жив.
+- Песочница Lua не даёт `os`, `io`, `package`, `debug`, `dofile`, `loadfile`,
+  `require`, сети и FFI; инструкции ограничены бюджетом.
+
+## Инспектор
+
+`F12` открывает встроенный overlay справа (это обычный объект сцены). В нём:
+
+- `↑`/`↓` — выбор объекта, `PageUp`/`PageDown` — страница, `←`/`→` — атрибут;
+- `Space` — свернуть/развернуть узел, `c` — source/computed;
+- `-`/`=` — изменить bool/enum, `Enter` — редактировать значение;
+- `Ctrl+Z` / `Ctrl+Y` — undo/redo правок инспектора;
+- `f` — фильтр, `Esc` — закрыть/очистить.
+
+Правки идут в слой `User` и сразу автосохраняются в `user.json`. Внешний
+клиент говорит по Unix-сокету JSON-lines (`OUROBOROSWM_INSPECTOR_SOCKET`,
+по умолчанию `$XDG_RUNTIME_DIR/ouroboroswm-inspector.sock`, `off` отключает):
+
+```sh
+cargo run -p ouroboroswm-inspector -- --socket "$XDG_RUNTIME_DIR/ouroboroswm-inspector.sock"
+```
+
+## Разработка
+
+```sh
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
+```
+
+GPU-тесты `renderer` пропускаются, если нет Vulkan loader/device. Шейдеры
+собираются офлайн (`glslc` + `spirv-val`), исходники и `.spv` лежат в
+`crates/renderer/tests/shaders/`. Архитектура и инварианты описаны в
+`AGENTS.md`, известные ограничения — в `TEMP_ISSUES.md`.
+
+## Лицензия
+
+MIT OR Apache-2.0.

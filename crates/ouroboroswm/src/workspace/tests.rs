@@ -366,6 +366,79 @@ fn lua_shift_tab_cycles_the_stack_backwards() {
 }
 
 #[test]
+fn default_panel_widgets_do_not_overlap() {
+    let mut workspace = super::Workspace::new(&desktop()).unwrap();
+    let names = ["menu", "workspaces", "panel-title", "taskbar", "clock"];
+    for (width, height) in [
+        (1920.0, 1080.0),
+        (1280.0, 720.0),
+        (800.0, 600.0),
+        (400.0, 300.0),
+    ] {
+        workspace.resize(width, height).unwrap();
+        let mut rects = Vec::new();
+        for name in names {
+            let id = workspace
+                .tree
+                .preorder()
+                .into_iter()
+                .find(|id| workspace.object_name(*id) == Some(name))
+                .unwrap();
+            let rect = workspace.tree.object(id).unwrap().rect();
+            assert!(
+                rect.x >= 0.0 && rect.x + rect.width <= width,
+                "{name} escapes the {width}px panel: {rect:?}"
+            );
+            if rect.width > 0.0 {
+                rects.push((name, rect));
+            }
+        }
+        for (index, (name, rect)) in rects.iter().enumerate() {
+            for (other_name, other) in &rects[index + 1..] {
+                assert!(
+                    rect.intersection(*other).is_none(),
+                    "{name} overlaps {other_name} at {width}px: {rect:?} vs {other:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn menu_button_toggles_the_launcher_object() {
+    let mut workspace = super::Workspace::new(&desktop()).unwrap();
+    let menu = workspace
+        .tree
+        .preorder()
+        .into_iter()
+        .find(|id| workspace.object_name(*id) == Some("menu"))
+        .unwrap();
+    let launcher = workspace
+        .tree
+        .preorder()
+        .into_iter()
+        .find(|id| workspace.object_name(*id) == Some("launcher"))
+        .unwrap();
+    assert!(!workspace.tree.object(launcher).unwrap().visible());
+    let rect = workspace.tree.object(menu).unwrap().rect();
+    let point = (
+        f64::from(rect.x + rect.width / 2.0),
+        f64::from(rect.y + rect.height / 2.0),
+    );
+
+    let opened = workspace
+        .dispatch_pointer(EventKind::Click, point.0, point.1, Some(1))
+        .unwrap();
+    assert!(opened.consumed);
+    assert!(workspace.tree.object(launcher).unwrap().visible());
+
+    workspace
+        .dispatch_pointer(EventKind::Click, point.0, point.1, Some(1))
+        .unwrap();
+    assert!(!workspace.tree.object(launcher).unwrap().visible());
+}
+
+#[test]
 fn workspace_bar_click_switches_workspaces() {
     let mut workspace = super::Workspace::new(&desktop()).unwrap();
     let window = opened_window(&mut workspace);

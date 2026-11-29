@@ -10,6 +10,7 @@ ouroboroswm-core.workspace = true
 ouroboroswm-inspect.workspace = true
 ouroboroswm-shell.workspace = true
 ouroboroswm-style.workspace = true
+chrono.workspace = true
 mlua.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

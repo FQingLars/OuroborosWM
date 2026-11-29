@@ -78,7 +78,8 @@ API Lua, каскад, протокол инспектора, раскладка
 - Зафиксированные решения выше не меняй без явного согласования с пользователем.
 - Стек: Smithay git main, `mlua` (Lua 5.4), `ash` 0.38, `ash-window` 0.13,
   `raw-window-handle` 0.6, `winit` 0.30, `shaderc`/`glslc` для офлайн-сборки
-  SPIR-V. Rust stable; MSRV не фиксирован.
+  SPIR-V, `chrono` (только локальное время для `event.time` таймеров).
+  Rust stable; MSRV не фиксирован.
 
 ## Границы workspace
 
@@ -162,7 +163,11 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   `nil`/`false` — обычный no-op (в отличие от `on_frame`), останавливает только
   `stop = true` или ошибка. `event.dt_ms` — реальное время с прошлого тика;
   первый тик после arming отдаёт прошедшее время (обычно интервал).
-  `Workspace::tick_timers(now)` arms новые цели и диспатчит только просроченные,
+  `event.time` — локальное настенное время (`hour`, `minute`, `second`, `year`,
+  `month`, `day`, `weekday`, `utc_offset_seconds`), читается в Rust через
+  `chrono::Local` на каждом тике; `os` в песочнице нет, поэтому формат (`HH:MM`,
+  12h, дата) целиком остаётся в Lua. `Workspace::tick_timers(now)` arms новые
+  цели и диспатчит только просроченные,
   `timers_active(now)` гейтит `Presenter::needs_frame`, поэтому секундный
   таймер не рисует 60 fps: idle-кадров нет. Остановленный таймер не
   перевзводится до hot reload; `timer_interval` на `wm.global` запрещён.
@@ -186,6 +191,19 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   `current_workspace`, клик по слоту вызывает `switch_workspace`; Shift+Tab
   передаётся как `event.shift` и листает стек назад. Maximize пересчитывается
   на resize через `layout_rules.window` по атрибуту `maximized`, без Rust-кода.
+- **Панель в `default.lua` — меню, workspace-bar, title, taskbar, clock.**
+  Слоты считает `panel_slots(width)`, поэтому на 1920 и на узких выходах виджеты
+  не перекрываются (title/taskbar схлопываются в нулевую ширину, остальные
+  остаются). `clock` — `on_timer` 1 с, метка живёт в Lua-upvalue, а не в
+  атрибуте, чтобы не писать `user.json` каждую минуту. `taskbar` строит элементы
+  из `ctx.windows` в `draw` и переиспользует их rect'ы в `on_pointer_down`.
+  `launcher` — обычный scene-объект (`visible=false`), меню-кнопка переключает
+  его через `windows`-действие; пункты вызывают только объявленные имена
+  `wm.exec`, ошибка запуска логируется. `floating_apps`/`floating_titles` и
+  `place_window` — оконные правила: диалоги центрируются, остальные каскадом;
+  Wayland отдаёт `app_id` после `window_open`, поэтому `on_window_restore`
+  центрирует диалог, когда имя стало известно. `--init-config` пишет встроенный
+  `assets/default.lua` в конфиг-путь; README — входная точка для пользователя.
 - **`draw` возвращает локальные команды.** `{ x, y, width, height, color,
   material?, z? }`, `{ text, x, y, size, color, material?, z? }` и
   `{ texture = true, x, y, width, height, tint?, z? }` для собственной
@@ -578,6 +596,7 @@ cargo run -p ouroboroswm -- --drm          # прямой DRM/KMS + Vulkan displ
 cargo run -p ouroboroswm -- --compositor   # headless Wayland-сокет, печатает WAYLAND_DISPLAY
 cargo run -p ouroboroswm -- --capture frame.ppm  # кадр с shm-буфером клиента
 cargo run -p ouroboroswm -- --check-config path.lua
+cargo run -p ouroboroswm -- --init-config [--force]  # bootstrap $XDG_CONFIG_HOME/ouroboroswm/init.lua
 cargo run -p ouroboroswm -- --dump-frame frame.ppm  # offscreen-кадр desktop+panel+window
 ```
 
