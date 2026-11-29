@@ -352,6 +352,14 @@ popup grab имеет приоритет. IME реализован: `zwp_text_in
   При hot reload `State.layers` переживает пересборку, object id
   переставляется из `State.windows`; `layer_destroyed`/`destroyed` чистят
   mapping, grab и keyboard focus.
+- **Output hotplug — пересборка без перезапуска.** `DrmApp::poll_hotplug`
+  раз в секунду сравнивает `select_outputs()` по именам/таймингам. Изменение
+  идёт через `Protocol::replace_outputs`: существующие `wl_output` переиспользуются
+  по имени, исчезнувшие глобалы удаляются, `state.layers` перемапливается по
+  имени, desktop bounds и Lua-layout пересчитываются. Новый `Gpu` (surface +
+  swapchain на выход) строится, пока старый ещё жив; при любой ошибке новый
+  набор освобождается и остаются текущие выходы. При resume список коннекторов
+  обновляется заново. Fractional scaling и per-output damage пока не сделаны.
 - **XWayland — обычные объекты `window`.** `crates/ouroboroswm/src/xwayland.rs`
   владеет `XWayland`, `X11Wm` и calloop-циклом X11-событий; фронтенды
   (`--compositor`, `--window`, `--drm`) вызывают `Protocol::start_xwayland()` и

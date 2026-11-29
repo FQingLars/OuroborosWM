@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 use ouroboroswm_backend_drm::login::LoginSession;
 use ouroboroswm_backend_drm::vulkan;
 use ouroboroswm_backend_drm::{
-    ConnectorCandidate, DrmSession, InputEvent, LibinputPump, ModeCandidate, SessionBackend,
+    ConnectorCandidate, DrmSession, InputEvent, LibinputPump, ModeCandidate, SelectedOutput,
+    SessionBackend,
 };
 use ouroboroswm_core::Rect;
 use ouroboroswm_renderer::{SceneRenderer, Swapchain, VulkanContext};
@@ -31,6 +32,7 @@ use crate::workspace::DesktopConfig;
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
 const RESUME_INTERVAL: Duration = Duration::from_millis(500);
+const HOTPLUG_INTERVAL: Duration = Duration::from_secs(1);
 
 pub fn run(desktop: &DesktopConfig, config: &ConfigInput) -> Result<(), Box<dyn Error>> {
     let seat = std::env::var("XDG_SEAT").unwrap_or_else(|_| "seat0".to_owned());
@@ -99,48 +101,12 @@ pub fn run(desktop: &DesktopConfig, config: &ConfigInput) -> Result<(), Box<dyn 
 
     // One global desktop: outputs are viewports arranged left-to-right in the
     // deterministic selection order. Lua still owns all window placement.
-    let sizes: Vec<(i32, i32)> = targets
-        .iter()
-        .map(|target| (target.mode.width as i32, target.mode.height as i32))
-        .collect();
-    let positions = left_to_right_positions(&sizes);
-    let rects: Vec<Rect> = targets
-        .iter()
-        .zip(&positions)
-        .map(|(target, position)| {
-            Rect::new(
-                position.0 as f32,
-                position.1 as f32,
-                target.mode.width as f32,
-                target.mode.height as f32,
-            )
-        })
-        .collect();
-    let bounds = global_bounds(&rects);
+    let (positions, _, bounds) = layout_outputs(&targets);
     let mut desktop = desktop.clone();
     desktop.width = bounds.width;
     desktop.height = bounds.height;
 
-    let outputs: Vec<OutputInfo> = selected
-        .iter()
-        .zip(&targets)
-        .zip(&positions)
-        .map(|((output, target), position)| OutputInfo {
-            name: output.connector.name.clone(),
-            make: "OuroborosWM".to_owned(),
-            model: output.connector.name.clone(),
-            physical_size: output.connector.size_mm.map_or((0, 0), |(width, height)| {
-                (
-                    i32::try_from(width).unwrap_or(i32::MAX),
-                    i32::try_from(height).unwrap_or(i32::MAX),
-                )
-            }),
-            position: *position,
-            width: target.mode.width as i32,
-            height: target.mode.height as i32,
-            refresh: i32::try_from(target.mode.refresh_mhz).unwrap_or(60_000),
-        })
-        .collect();
+    let outputs = output_infos(&connectors, &requested_modes, &targets, &positions);
     // Output frontends must copy client shm buffers into textures.
     let mut protocol = Protocol::new_configured_multi(
         &desktop,
@@ -212,6 +178,7 @@ pub fn run(desktop: &DesktopConfig, config: &ConfigInput) -> Result<(), Box<dyn 
         displays_acquired: true,
         last_present: Instant::now(),
         last_resume: Instant::now(),
+        last_hotplug: Instant::now(),
     };
     app.run()
 }
@@ -264,6 +231,76 @@ impl Gpu {
     }
 }
 
+/// Left-to-right viewport geometry for every acquired display.
+fn layout_outputs(targets: &[vulkan::DisplayTarget]) -> (Vec<(i32, i32)>, Vec<Rect>, Rect) {
+    let sizes: Vec<(i32, i32)> = targets
+        .iter()
+        .map(|target| (target.mode.width as i32, target.mode.height as i32))
+        .collect();
+    let positions = left_to_right_positions(&sizes);
+    let rects: Vec<Rect> = targets
+        .iter()
+        .zip(&positions)
+        .map(|(target, position)| {
+            Rect::new(
+                position.0 as f32,
+                position.1 as f32,
+                target.mode.width as f32,
+                target.mode.height as f32,
+            )
+        })
+        .collect();
+    let bounds = global_bounds(&rects);
+    (positions, rects, bounds)
+}
+
+fn output_infos(
+    connectors: &[ConnectorCandidate],
+    modes: &[ModeCandidate],
+    targets: &[vulkan::DisplayTarget],
+    positions: &[(i32, i32)],
+) -> Vec<OutputInfo> {
+    connectors
+        .iter()
+        .zip(modes)
+        .zip(targets)
+        .zip(positions)
+        .map(|(((connector, _), target), position)| OutputInfo {
+            name: connector.name.clone(),
+            make: "OuroborosWM".to_owned(),
+            model: connector.name.clone(),
+            physical_size: connector.size_mm.map_or((0, 0), |(width, height)| {
+                (
+                    i32::try_from(width).unwrap_or(i32::MAX),
+                    i32::try_from(height).unwrap_or(i32::MAX),
+                )
+            }),
+            position: *position,
+            width: target.mode.width as i32,
+            height: target.mode.height as i32,
+            refresh: i32::try_from(target.mode.refresh_mhz).unwrap_or(60_000),
+        })
+        .collect()
+}
+
+/// True when connector names or selected timings differ from the active set.
+fn outputs_changed(
+    connectors: &[ConnectorCandidate],
+    modes: &[ModeCandidate],
+    selected: &[SelectedOutput],
+) -> bool {
+    connectors.len() != selected.len()
+        || modes.len() != selected.len()
+        || connectors.iter().zip(selected).any(|(connector, output)| {
+            connector.connector_id != output.connector.connector_id
+                || connector.name != output.connector.name
+        })
+        || modes
+            .iter()
+            .zip(selected)
+            .any(|(mode, output)| !mode.same_timing(&output.mode))
+}
+
 struct DrmApp {
     desktop: DesktopConfig,
     protocol: Protocol,
@@ -280,6 +317,7 @@ struct DrmApp {
     displays_acquired: bool,
     last_present: Instant,
     last_resume: Instant,
+    last_hotplug: Instant,
     /// Declared before `session_loop` so device fds close while the libseat
     /// notifier (which owns the seat) is still alive.
     session: DrmSession,
@@ -315,6 +353,8 @@ impl DrmApp {
                 continue;
             }
 
+            self.poll_hotplug();
+
             let width = self.desktop.width.max(1.0) as u32;
             let height = self.desktop.height.max(1.0) as u32;
             for event in self.input.dispatch(width, height)? {
@@ -332,6 +372,101 @@ impl DrmApp {
         }
 
         self.shutdown();
+        Ok(())
+    }
+
+    /// Re-enumerates connectors about once a second and applies changes without
+    /// restarting the compositor. The old GPU stays alive until the new outputs
+    /// have been acquired and presented at least once.
+    fn poll_hotplug(&mut self) {
+        if self.paused || self.last_hotplug.elapsed() < HOTPLUG_INTERVAL {
+            return;
+        }
+        self.last_hotplug = Instant::now();
+        let selected = match self.session.select_outputs() {
+            Ok(selected) => selected,
+            Err(error) => {
+                eprintln!("cannot enumerate DRM outputs: {error}");
+                return;
+            }
+        };
+        if !outputs_changed(&self.connectors, &self.requested_modes, &selected) {
+            return;
+        }
+        println!(
+            "OuroborosWM DRM — output change detected ({} connected)",
+            selected.len()
+        );
+        if let Err(error) = self.reconfigure_outputs(selected) {
+            eprintln!("cannot apply DRM output change, keeping current outputs: {error}");
+        }
+    }
+
+    fn reconfigure_outputs(&mut self, selected: Vec<SelectedOutput>) -> Result<(), Box<dyn Error>> {
+        if selected.is_empty() {
+            return Err(io::Error::other("no connected DRM output remains").into());
+        }
+        let connectors: Vec<ConnectorCandidate> = selected
+            .iter()
+            .map(|output| output.connector.clone())
+            .collect();
+        let requested_modes: Vec<ModeCandidate> =
+            selected.iter().map(|output| output.mode).collect();
+        let requests: Vec<vulkan::AcquireRequest<'_>> = connectors
+            .iter()
+            .zip(&requested_modes)
+            .map(|(connector, mode)| vulkan::AcquireRequest { connector, mode })
+            .collect();
+        let targets = vulkan::acquire_displays(
+            self.context.entry(),
+            self.context.instance(),
+            self.session.card(),
+            &requests,
+        )?;
+        if !vulkan::same_physical_device(&targets) {
+            self.release_targets(&targets);
+            return Err(io::Error::other(
+                "DRM outputs map to different Vulkan physical devices; multi-GPU output is not \
+                 supported",
+            )
+            .into());
+        }
+        let gpu = match Gpu::new(self.context, &targets) {
+            Ok(gpu) => gpu,
+            Err(error) => {
+                self.release_targets(&targets);
+                return Err(error);
+            }
+        };
+        let (positions, _, bounds) = layout_outputs(&targets);
+        let outputs = output_infos(&connectors, &requested_modes, &targets, &positions);
+        if let Err(error) = self.protocol.replace_outputs(outputs) {
+            drop(gpu);
+            self.release_targets(&targets);
+            return Err(error);
+        }
+
+        let old_gpu = self.gpu.take();
+        let old_targets = std::mem::replace(&mut self.targets, targets);
+        self.gpu = Some(gpu);
+        self.connectors = connectors;
+        self.requested_modes = requested_modes;
+        self.desktop.width = bounds.width;
+        self.desktop.height = bounds.height;
+        self.presenter.invalidate_full();
+        self.last_present = Instant::now() - FRAME_INTERVAL;
+        drop(old_gpu);
+        self.release_targets(&old_targets);
+        let summary = self
+            .connectors
+            .iter()
+            .map(|connector| connector.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        println!(
+            "OuroborosWM DRM — outputs now {} ({}x{} global)",
+            summary, self.desktop.width, self.desktop.height
+        );
         Ok(())
     }
 
@@ -458,6 +593,17 @@ impl DrmApp {
             return;
         }
         self.last_resume = Instant::now();
+        // A monitor may have been plugged while the VT was inactive; refresh
+        // the connector list before acquiring displays again.
+        if let Ok(selected) = self.session.select_outputs()
+            && outputs_changed(&self.connectors, &self.requested_modes, &selected)
+        {
+            self.connectors = selected
+                .iter()
+                .map(|output| output.connector.clone())
+                .collect();
+            self.requested_modes = selected.iter().map(|output| output.mode).collect();
+        }
         match self.resume() {
             Ok(()) => {
                 self.last_present = Instant::now();
@@ -520,6 +666,20 @@ impl DrmApp {
         self.gpu = Some(gpu);
         self.displays_acquired = true;
         self.paused = false;
+        let (positions, _, bounds) = layout_outputs(&self.targets);
+        let outputs = output_infos(
+            &self.connectors,
+            &self.requested_modes,
+            &self.targets,
+            &positions,
+        );
+        if let Err(error) = self.protocol.replace_outputs(outputs) {
+            eprintln!("cannot refresh outputs after resume: {error}");
+        } else {
+            self.desktop.width = bounds.width;
+            self.desktop.height = bounds.height;
+            self.presenter.invalidate_full();
+        }
         Ok(())
     }
 
@@ -556,5 +716,58 @@ impl Drop for DrmApp {
     fn drop(&mut self) {
         // Covers early `?` returns from `run`; all steps are idempotent.
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::outputs_changed;
+    use ouroboroswm_backend_drm::{ConnectorCandidate, ModeCandidate, SelectedOutput};
+
+    fn connector(id: u32, name: &str) -> ConnectorCandidate {
+        ConnectorCandidate {
+            connector_id: id,
+            name: name.to_owned(),
+            internal: false,
+            modes: Vec::new(),
+            current_mode: None,
+            size_mm: None,
+        }
+    }
+
+    fn mode(width: u16, height: u16, refresh: u32) -> ModeCandidate {
+        ModeCandidate {
+            width,
+            height,
+            refresh,
+            preferred: false,
+        }
+    }
+
+    fn selected(id: u32, name: &str, timing: ModeCandidate) -> SelectedOutput {
+        SelectedOutput {
+            connector: connector(id, name),
+            mode: timing,
+        }
+    }
+
+    #[test]
+    fn hotplug_detection_compares_connectors_and_timings() {
+        let connections = vec![connector(1, "eDP-1")];
+        let timings = vec![mode(1920, 1080, 60)];
+        let same = vec![selected(1, "eDP-1", mode(1920, 1080, 60))];
+        assert!(!outputs_changed(&connections, &timings, &same));
+
+        let added = vec![
+            selected(1, "eDP-1", mode(1920, 1080, 60)),
+            selected(2, "DP-1", mode(2560, 1440, 60)),
+        ];
+        assert!(outputs_changed(&connections, &timings, &added));
+
+        let retimed = vec![selected(1, "eDP-1", mode(1920, 1080, 50))];
+        assert!(outputs_changed(&connections, &timings, &retimed));
+
+        let renamed = vec![selected(1, "eDP-2", mode(1920, 1080, 60))];
+        assert!(outputs_changed(&connections, &timings, &renamed));
     }
 }

@@ -711,6 +711,7 @@ mod tests {
             },
             rect: Rect::new(800.0, 0.0, 1024.0, 768.0),
             output,
+            global: None,
         };
         assert_eq!(
             capture_bounds(

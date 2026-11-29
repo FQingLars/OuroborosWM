@@ -105,28 +105,7 @@ impl Protocol {
         };
         let mut output_entries = Vec::with_capacity(layouts.len());
         for info in layouts {
-            let output = Output::new(
-                info.name.clone(),
-                PhysicalProperties {
-                    size: Size::<i32, Raw>::new(info.physical_size.0, info.physical_size.1),
-                    subpixel: Subpixel::Unknown,
-                    make: info.make.clone(),
-                    model: info.model.clone(),
-                    serial_number: "0".into(),
-                },
-            );
-            output.change_current_state(
-                Some(Mode {
-                    size: Size::<i32, Physical>::new(info.width, info.height),
-                    refresh: info.refresh.max(1),
-                }),
-                Some(Transform::Normal),
-                None,
-                None,
-            );
-            output.create_global::<State>(&dh);
-            let rect = info.rect();
-            output_entries.push(OutputEntry { info, rect, output });
+            output_entries.push(create_output_entry(&dh, info));
         }
         let shm_state = ShmState::new::<State>(
             &dh,

@@ -45,11 +45,61 @@ impl OutputInfo {
     }
 }
 
+/// Creates the `wl_output` global for one hardware output.
+pub(crate) fn create_output_entry(
+    dh: &smithay::reexports::wayland_server::DisplayHandle,
+    info: OutputInfo,
+) -> OutputEntry {
+    let output = Output::new(
+        info.name.clone(),
+        PhysicalProperties {
+            size: Size::<i32, Raw>::new(info.physical_size.0, info.physical_size.1),
+            subpixel: Subpixel::Unknown,
+            make: info.make.clone(),
+            model: info.model.clone(),
+            serial_number: "0".into(),
+        },
+    );
+    output.change_current_state(
+        Some(Mode {
+            size: Size::<i32, Physical>::new(info.width, info.height),
+            refresh: info.refresh.max(1),
+        }),
+        Some(Transform::Normal),
+        None,
+        Some(Point::from(info.position)),
+    );
+    let global = output.create_global::<State>(dh);
+    let rect = info.rect();
+    OutputEntry {
+        info,
+        rect,
+        output,
+        global: Some(global),
+    }
+}
+
+/// Applies a changed mode/position to an existing `wl_output` global.
+pub(crate) fn update_output_entry(entry: &mut OutputEntry, info: OutputInfo) {
+    entry.info = info.clone();
+    entry.rect = info.rect();
+    entry.output.change_current_state(
+        Some(Mode {
+            size: Size::<i32, Physical>::new(info.width, info.height),
+            refresh: info.refresh.max(1),
+        }),
+        Some(Transform::Normal),
+        None,
+        Some(Point::from(info.position)),
+    );
+}
+
 /// One physical output as a viewport into the shared global desktop.
 pub(crate) struct OutputEntry {
     pub info: OutputInfo,
     pub rect: Rect,
     pub output: Output,
+    pub global: Option<smithay::reexports::wayland_server::backend::GlobalId>,
 }
 
 /// Places output sizes left-to-right in selection order, starting at `x = 0`.
@@ -99,5 +149,67 @@ pub(crate) fn headless_output(desktop: &DesktopConfig) -> OutputInfo {
         width: desktop.width as i32,
         height: desktop.height as i32,
         refresh: 60_000,
+    }
+}
+
+impl Protocol {
+    /// Replaces the advertised output set after a hotplug event.
+    ///
+    /// Existing `wl_output` globals are reused by name so clients keep their
+    /// output bindings; removed outputs destroy their global, new outputs get a
+    /// fresh global. Layer surfaces pinned to a removed output fall back to the
+    /// first remaining output. The desktop bounds follow the new viewports and
+    /// Lua layout runs again.
+    pub(crate) fn replace_outputs(
+        &mut self,
+        outputs: Vec<OutputInfo>,
+    ) -> Result<(), Box<dyn Error>> {
+        if outputs.is_empty() {
+            return Err("cannot replace outputs with an empty set".into());
+        }
+        let dh = self.display.handle();
+        let old_names: Vec<String> = self
+            .state
+            .outputs
+            .iter()
+            .map(|entry| entry.info.name.clone())
+            .collect();
+        let mut old_entries = std::mem::take(&mut self.state.outputs);
+        let mut entries = Vec::with_capacity(outputs.len());
+        for info in outputs {
+            if let Some(position) = old_entries
+                .iter()
+                .position(|entry| entry.info.name == info.name)
+            {
+                let mut entry = old_entries.remove(position);
+                update_output_entry(&mut entry, info);
+                entries.push(entry);
+            } else {
+                entries.push(create_output_entry(&dh, info));
+            }
+        }
+        for entry in old_entries {
+            if let Some(global) = entry.global {
+                dh.remove_global::<State>(global);
+            }
+        }
+        let new_names: Vec<String> = entries
+            .iter()
+            .map(|entry| entry.info.name.clone())
+            .collect();
+        for record in self.state.layers.values_mut() {
+            let name = old_names.get(record.output);
+            record.output = name
+                .and_then(|name| new_names.iter().position(|candidate| candidate == name))
+                .unwrap_or(0);
+        }
+        let rects: Vec<Rect> = entries.iter().map(|entry| entry.rect).collect();
+        let bounds = global_bounds(&rects);
+        self.state.outputs = entries;
+        self.desktop.width = bounds.width;
+        self.desktop.height = bounds.height;
+        self.state.workspace.resize(bounds.width, bounds.height)?;
+        self.mark_dirty();
+        Ok(())
     }
 }

@@ -199,6 +199,51 @@ fn multi_output_protocol_registers_every_output_as_a_viewport() {
 }
 
 #[test]
+fn replace_outputs_reuses_names_and_recomputes_the_global_desktop() {
+    let desktop = DesktopConfig {
+        name: "test".to_owned(),
+        width: 640.0,
+        height: 480.0,
+        panel_height: 32.0,
+        background: "#000000".to_owned(),
+        panel_background: "#111111".to_owned(),
+        panel_foreground: "#ffffff".to_owned(),
+        focus_border: "#89b4fa".to_owned(),
+        focus_width: 2.0,
+    };
+    let outputs = [
+        output("eDP-1", (0, 0), 800, 600),
+        output("DP-1", (800, 0), 1024, 768),
+    ];
+    let mut protocol = Protocol::new_multi_output(&desktop, false, &outputs).unwrap();
+    let edp = protocol.outputs()[0].output.clone();
+
+    protocol
+        .replace_outputs(vec![
+            output("eDP-1", (0, 0), 1920, 1080),
+            output("HDMI-A-1", (1920, 0), 1280, 720),
+        ])
+        .unwrap();
+
+    assert_eq!(protocol.outputs().len(), 2);
+    assert_eq!(protocol.outputs()[0].info.name, "eDP-1");
+    assert_eq!(protocol.outputs()[0].info.width, 1920);
+    // The surviving connector keeps its Output (and therefore its wl_output).
+    assert_eq!(protocol.outputs()[0].output, edp);
+    assert_eq!(protocol.outputs()[1].info.name, "HDMI-A-1");
+    assert_eq!(
+        protocol.outputs()[1].rect,
+        Rect::new(1920.0, 0.0, 1280.0, 720.0)
+    );
+    assert_eq!(protocol.desktop.width, 3200.0);
+    assert_eq!(protocol.desktop.height, 1080.0);
+
+    // An empty connector list is rejected and leaves the last good set intact.
+    assert!(protocol.replace_outputs(Vec::new()).is_err());
+    assert_eq!(protocol.outputs().len(), 2);
+}
+
+#[test]
 fn protocol_is_dirty_until_the_first_frame_and_after_input() {
     let desktop = DesktopConfig {
         name: "test".to_owned(),
