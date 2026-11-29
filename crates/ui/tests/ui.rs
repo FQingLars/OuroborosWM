@@ -732,6 +732,137 @@ fn images_are_decoded_and_read_through_the_asset_whitelist() {
 }
 
 #[test]
+fn draw_image_commands_validate_rect_tint_and_name() {
+    let source = r##"
+        function ui()
+            wm.type("badge", {
+                draw = function(self)
+                    return {
+                        { image = "icon-terminal", x = 2, y = 3, width = 16, height = 16, z = 4 },
+                        { image = "icon-files", x = 30, y = 3, width = 12, height = 12, tint = "#ff0000" },
+                    }
+                end,
+            })
+            wm.spawn("badge", nil, { rect = { x = 0, y = 0, width = 40, height = 20 } })
+        end
+    "##;
+    let config = UiConfig::load(source).unwrap();
+    let (mut tree, mut shell, root) = tree_and_shell();
+    let applied = config.apply(&mut tree, &mut shell, root).unwrap();
+    let badge = applied.nodes[0];
+    let commands = applied
+        .behavior
+        .draw(
+            &tree,
+            shell.inspector(),
+            Some(&applied.styles),
+            &HashMap::new(),
+            badge,
+            40.0,
+            20.0,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        commands[0],
+        UiDrawCommand::Image {
+            name: "icon-terminal".to_owned(),
+            rect: Rect::new(2.0, 3.0, 16.0, 16.0),
+            tint: "#ffffff".to_owned(),
+            z: 4,
+        }
+    );
+    assert!(matches!(
+        &commands[1],
+        UiDrawCommand::Image { name, tint, z, .. }
+            if name == "icon-files" && tint == "#ff0000" && *z == 0
+    ));
+
+    for command in [
+        "{ image = \"x\", x = 0, y = 0, width = 0, height = 10 }",
+        "{ image = \"x\", x = 0, y = 0, width = -1, height = 10 }",
+        "{ image = \"x\", x = 0, y = 0, width = 10, height = 10, tint = \"not-a-color\" }",
+        "{ image = \"\", x = 0, y = 0, width = 10, height = 10 }",
+        "{ image = \"x\", x = 0, y = 0, width = 10 }",
+    ] {
+        let source = format!(
+            r##"
+            function ui()
+                wm.type("badge", {{
+                    draw = function(self) return {{ {command} }} end,
+                }})
+                wm.spawn("badge", nil, {{ rect = {{ x = 0, y = 0, width = 10, height = 10 }} }})
+            end
+        "##
+        );
+        let config = UiConfig::load(&source).unwrap();
+        let (mut tree, mut shell, root) = tree_and_shell();
+        let applied = config.apply(&mut tree, &mut shell, root).unwrap();
+        let badge = applied.nodes[0];
+        assert!(
+            applied
+                .behavior
+                .draw(
+                    &tree,
+                    shell.inspector(),
+                    Some(&applied.styles),
+                    &HashMap::new(),
+                    badge,
+                    10.0,
+                    10.0,
+                )
+                .unwrap()
+                .is_err(),
+            "`{command}` must be rejected"
+        );
+    }
+}
+
+#[test]
+fn builtin_icons_are_embedded_and_decodable() {
+    for name in ["icon-terminal", "icon-files", "icon-browser"] {
+        let bytes = ouroboroswm_ui::builtin_image_bytes(name)
+            .unwrap_or_else(|| panic!("builtin {name} is missing"));
+        assert!(bytes.starts_with(b"\x89PNG"));
+    }
+    assert!(ouroboroswm_ui::builtin_image_bytes("icon-nope").is_none());
+
+    let source = r#"
+        function ui()
+            wm.image("icon-terminal", "builtin:icon-terminal")
+            wm.image("icon-files", "builtin:icon-files")
+            wm.image("icon-browser", "builtin:icon-browser")
+        end
+    "#;
+    let config = UiConfig::load(source).unwrap();
+    assert_eq!(config.images().len(), 3);
+    for image in config.images() {
+        assert_eq!((image.width, image.height), (24, 24), "{}", image.name);
+        assert_eq!(image.pixels.len(), 24 * 24 * 4);
+        assert!(
+            image
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel[3] > 0),
+            "{} must not be fully transparent",
+            image.name
+        );
+        assert!(
+            image
+                .pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|pixel| pixel[3] == 0),
+            "{} should keep a transparent background",
+            image.name
+        );
+    }
+}
+
+#[test]
 fn builtin_images_are_embedded_and_addressable() {
     assert!(ouroboroswm_ui::builtin_image_bytes("wallpaper").is_some());
     assert!(ouroboroswm_ui::builtin_image_bytes("nope").is_none());

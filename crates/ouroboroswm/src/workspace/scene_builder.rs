@@ -1,5 +1,7 @@
 use super::*;
 
+use ouroboroswm_renderer::Vertex;
+
 /// Assets resolved once per scene build and shared by every object.
 pub(super) struct SceneAssets<'a> {
     /// Built-in material, used when no custom one applies.
@@ -149,8 +151,7 @@ impl Workspace {
                     node.rect(),
                     node.z(),
                     &commands,
-                    &self.material_ids,
-                    material,
+                    &assets,
                     texture,
                 ),
                 Some(Err(error)) => {
@@ -222,8 +223,7 @@ fn push_ui_commands(
     origin: Rect,
     z: i32,
     commands: &[UiDrawCommand],
-    material_ids: &HashMap<String, Option<MaterialId>>,
-    basic: MaterialId,
+    assets: &SceneAssets<'_>,
     texture: Option<TextureId>,
 ) {
     let base = 10 + z.saturating_mul(4);
@@ -235,7 +235,8 @@ fn push_ui_commands(
                 material,
                 z,
             } => {
-                let Some(material) = resolve_material(material.as_deref(), material_ids, basic)
+                let Some(material) =
+                    resolve_material(material.as_deref(), assets.materials, assets.basic)
                 else {
                     continue;
                 };
@@ -275,7 +276,7 @@ fn push_ui_commands(
                     text: text.clone(),
                     size: *size,
                     color,
-                    material: basic,
+                    material: assets.basic,
                     z: base.saturating_add(*z),
                 });
             }
@@ -285,6 +286,33 @@ fn push_ui_commands(
                 };
                 let Ok(tint) = Color::from_hex(tint) else {
                     eprintln!("lua draw: invalid surface tint '{tint}'");
+                    continue;
+                };
+                scene.push(DrawCommand::Texture {
+                    rect: Rect::new(
+                        origin.x + rect.x,
+                        origin.y + rect.y,
+                        rect.width,
+                        rect.height,
+                    ),
+                    texture,
+                    tint,
+                    z: base.saturating_add(*z),
+                });
+            }
+            UiDrawCommand::Image {
+                name,
+                rect,
+                tint,
+                z,
+            } => {
+                // Unknown or failed assets were already logged once by the
+                // shared image map; the command is skipped, not the object.
+                let Some(texture) = assets.image(name) else {
+                    continue;
+                };
+                let Ok(tint) = Color::from_hex(tint) else {
+                    eprintln!("lua draw: invalid image tint '{tint}'");
                     continue;
                 };
                 scene.push(DrawCommand::Texture {
@@ -338,11 +366,42 @@ fn push_object(
 
     let base = 10 + z.saturating_mul(4);
     let material = assets.material(style_text(style, &["material"]));
+    let opacity = style_opacity(style);
 
-    if let Some(color) = style_color(style, "background")?
+    // A simple hard-edged drop shadow behind the object. It is drawn one z
+    // below the background so the opaque fill hides the overlap; there is no
+    // blur by design (a blur pass would need a new shader).
+    if let Some(shadow) = style_color(style, "shadow")?
+        && shadow.a > 0.0
+    {
+        let (dx, dy) = style_offset(style, "shadow_offset").unwrap_or((0.0, 4.0));
+        let shadow_rect = Rect::new(rect.x + dx, rect.y + dy, rect.width, rect.height);
+        if !shadow_rect.is_empty() && shadow_rect.is_finite() {
+            scene.push(quad(shadow_rect, shadow, material, base.saturating_sub(1)));
+        }
+    }
+
+    if opacity > 0.0
+        && let Some(color) = style_color(style, "background")?
         && color.a > 0.0
     {
-        scene.push(quad(rect, color, material, base));
+        scene.push(quad(rect, with_opacity(color, opacity), material, base));
+    }
+
+    // `background_gradient` paints over the flat background and below the
+    // image/border/text. It is plain indexed geometry with the basic material,
+    // so gradient support needs no new shader.
+    if opacity > 0.0
+        && let Some((from, to)) = style_gradient(assets, style)
+    {
+        push_vertical_gradient(
+            scene,
+            rect,
+            with_opacity(from, opacity),
+            with_opacity(to, opacity),
+            assets.basic,
+            base,
+        );
     }
 
     // `background_image` draws over the background colour and below the
@@ -385,10 +444,12 @@ fn push_object(
         });
     }
 
-    if let Some(width) = style_number(style, "border_width")
+    if opacity > 0.0
+        && let Some(width) = style_number(style, "border_width")
         && width > 0.0
         && let Some(color) = style_color(style, "border_color")?
     {
+        let color = with_opacity(color, opacity);
         for border in borders(rect, width) {
             scene.push(quad(border, color, material, base + 1));
         }
@@ -412,6 +473,108 @@ fn push_object(
     }
 
     Ok(())
+}
+
+/// Multiplies a colour's alpha by the object's `opacity` style.
+fn with_opacity(color: Color, opacity: f32) -> Color {
+    Color::new(color.r, color.g, color.b, color.a * opacity)
+}
+
+/// Object opacity in `0..=1`; missing or invalid values mean fully opaque.
+fn style_opacity(style: &ComputedStyle) -> f32 {
+    style
+        .get("opacity")
+        .and_then(serde_json::Value::as_f64)
+        .filter(|value| value.is_finite())
+        .map_or(1.0, |value| value.clamp(0.0, 1.0) as f32)
+}
+
+/// Reads `shadow_offset` as either `{ x, y }` or `{ x, y }`-style list.
+fn style_offset(style: &ComputedStyle, name: &str) -> Option<(f32, f32)> {
+    let value = style.get(name)?;
+    let pair = match value {
+        serde_json::Value::Array(items) => (items.first()?.as_f64()?, items.get(1)?.as_f64()?),
+        serde_json::Value::Object(map) => (map.get("x")?.as_f64()?, map.get("y")?.as_f64()?),
+        _ => return None,
+    };
+    (pair.0.is_finite() && pair.1.is_finite()).then_some((pair.0 as f32, pair.1 as f32))
+}
+
+/// Parses `background_gradient` as a two-colour vertical ramp.
+///
+/// Accepted shapes are a list `{ "#top", "#bottom" }` and a map
+/// `{ from = ..., to = ... }` (the `start`/`end` aliases are tolerated). A
+/// malformed value is reported once and ignored, leaving the flat background.
+fn style_gradient(assets: &SceneAssets<'_>, style: &ComputedStyle) -> Option<(Color, Color)> {
+    let value = style.get("background_gradient")?;
+    if value.is_null() {
+        return None;
+    }
+    let parse =
+        |value: &serde_json::Value| value.as_str().and_then(|hex| Color::from_hex(hex).ok());
+    let (from, to) = match value {
+        serde_json::Value::Array(items) => {
+            (items.first().and_then(parse), items.get(1).and_then(parse))
+        }
+        serde_json::Value::Object(map) => (
+            map.get("from").or_else(|| map.get("start")).and_then(parse),
+            map.get("to").or_else(|| map.get("end")).and_then(parse),
+        ),
+        _ => (None, None),
+    };
+    match (from, to) {
+        (Some(from), Some(to)) => Some((from, to)),
+        _ => {
+            assets.warn_once(
+                "gradient:invalid",
+                "background_gradient must be two colours; using the flat background",
+            );
+            None
+        }
+    }
+}
+
+/// Pushes a vertical gradient inside `rect` as four vertices.
+///
+/// The top edge uses `from`, the bottom edge `to`; no new shader or material is
+/// involved, the shared basic material interpolates the vertex colours.
+fn push_vertical_gradient(
+    scene: &mut Scene,
+    rect: Rect,
+    from: Color,
+    to: Color,
+    material: MaterialId,
+    z: i32,
+) {
+    let rgba = |color: Color| [color.r, color.g, color.b, color.a];
+    let vertices = vec![
+        Vertex {
+            position: [rect.x, rect.y],
+            uv: [0.0, 0.0],
+            color: rgba(from),
+        },
+        Vertex {
+            position: [rect.right(), rect.y],
+            uv: [1.0, 0.0],
+            color: rgba(from),
+        },
+        Vertex {
+            position: [rect.right(), rect.bottom()],
+            uv: [1.0, 1.0],
+            color: rgba(to),
+        },
+        Vertex {
+            position: [rect.x, rect.bottom()],
+            uv: [0.0, 1.0],
+            color: rgba(to),
+        },
+    ];
+    scene.push(DrawCommand::Custom {
+        vertices,
+        indices: vec![0, 1, 2, 0, 2, 3],
+        material,
+        z,
+    });
 }
 
 /// Default size of an `icon`/`source` glyph in logical pixels.

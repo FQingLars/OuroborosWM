@@ -2353,7 +2353,7 @@ fn wallpaper_config_is_parsed_and_drawn_under_every_object() {
         .load(include_str!("../../../../assets/default.lua"))
         .unwrap();
     let plain = DesktopConfig::from_runtime(config.current()).unwrap();
-    assert_eq!(plain.wallpaper, None);
+    assert_eq!(plain.wallpaper.as_deref(), Some("wallpaper"));
 
     let source = format!(
         "{}\nconfig.desktop.wallpaper = \"wallpaper\"",
@@ -2397,6 +2397,245 @@ fn wallpaper_config_is_parsed_and_drawn_under_every_object() {
     let workspace = Workspace::with_layout(&desktop, source).unwrap();
     let scene = scene_of(&workspace, &desktop);
     assert!(textures(&scene).is_empty());
+}
+
+#[test]
+fn background_gradient_draws_indexed_vertices_in_the_object_rect() {
+    use ouroboroswm_renderer::{DrawCommand, MaterialId, Vertex};
+
+    let source = r##"
+        function ui()
+            wm.type("card", { attributes = {} })
+            wm.spawn("card", nil, {
+                name = "card",
+                rect = { x = 10, y = 20, width = 200, height = 100 },
+            })
+            wm.style("user", "card", {
+                background = "#000000",
+                background_gradient = { "#1e1e2e", "#11111b" },
+            })
+        end
+        function layout(ctx) return {} end
+    "##;
+    let workspace = Workspace::with_layout(&desktop(), source).unwrap();
+    let scene = scene_of(&workspace, &desktop());
+    let gradient = scene
+        .commands()
+        .iter()
+        .find_map(|command| match command {
+            DrawCommand::Custom {
+                vertices, indices, ..
+            } if vertices.len() == 4 && indices.len() == 6 => Some(vertices.clone()),
+            _ => None,
+        })
+        .expect("gradient custom command");
+
+    let expected: Vec<Vertex> = vec![
+        Vertex {
+            position: [10.0, 20.0],
+            uv: [0.0, 0.0],
+            color: [30.0 / 255.0, 30.0 / 255.0, 46.0 / 255.0, 1.0],
+        },
+        Vertex {
+            position: [210.0, 20.0],
+            uv: [1.0, 0.0],
+            color: [30.0 / 255.0, 30.0 / 255.0, 46.0 / 255.0, 1.0],
+        },
+        Vertex {
+            position: [210.0, 120.0],
+            uv: [1.0, 1.0],
+            color: [17.0 / 255.0, 17.0 / 255.0, 27.0 / 255.0, 1.0],
+        },
+        Vertex {
+            position: [10.0, 120.0],
+            uv: [0.0, 1.0],
+            color: [17.0 / 255.0, 17.0 / 255.0, 27.0 / 255.0, 1.0],
+        },
+    ];
+    assert_eq!(gradient, expected);
+
+    // The gradient uses the shared basic material: no extra shader.
+    assert!(scene.commands().iter().any(|command| matches!(
+        command,
+        DrawCommand::Custom { material, .. } if *material == MaterialId::from_raw(0)
+    )));
+}
+
+#[test]
+fn background_gradient_accepts_a_from_to_map_and_rejects_bad_shapes() {
+    use ouroboroswm_renderer::DrawCommand;
+
+    let source = r##"
+        function ui()
+            wm.type("card", { attributes = {} })
+            wm.spawn("card", nil, {
+                name = "card",
+                rect = { x = 0, y = 0, width = 40, height = 20 },
+            })
+            wm.style("user", "card", {
+                background_gradient = { from = "#ff0000", to = "#0000ff" },
+            })
+        end
+        function layout(ctx) return {} end
+    "##;
+    let workspace = Workspace::with_layout(&desktop(), source).unwrap();
+    let scene = scene_of(&workspace, &desktop());
+    assert!(scene.commands().iter().any(|command| matches!(
+        command,
+        DrawCommand::Custom { vertices, .. } if vertices.len() == 4
+    )));
+
+    let bad = r##"
+        function ui()
+            wm.type("card", { attributes = {} })
+            wm.spawn("card", nil, {
+                name = "card",
+                rect = { x = 0, y = 0, width = 40, height = 20 },
+            })
+            wm.style("user", "card", {
+                background = "#123456",
+                background_gradient = { "#not-a-colour", "#11111b" },
+            })
+        end
+        function layout(ctx) return {} end
+    "##;
+    let workspace = Workspace::with_layout(&desktop(), bad).unwrap();
+    let scene = scene_of(&workspace, &desktop());
+    assert!(
+        !scene
+            .commands()
+            .iter()
+            .any(|command| matches!(command, DrawCommand::Custom { .. }))
+    );
+    // The flat background is still drawn as a fallback.
+    assert!(scene.commands().iter().any(|command| matches!(
+        command,
+        DrawCommand::Quad { rect, .. } if *rect == Rect::new(0.0, 0.0, 40.0, 20.0)
+    )));
+}
+
+#[test]
+fn shadow_is_a_plain_offset_quad_behind_the_object() {
+    use ouroboroswm_renderer::DrawCommand;
+
+    let source = r##"
+        function ui()
+            wm.type("card", { attributes = {} })
+            wm.spawn("card", nil, {
+                name = "card",
+                rect = { x = 10, y = 20, width = 100, height = 50 },
+            })
+            wm.style("user", "card", {
+                background = "#313244",
+                shadow = "#00000080",
+                shadow_offset = { 6, 9 },
+            })
+        end
+        function layout(ctx) return {} end
+    "##;
+    let workspace = Workspace::with_layout(&desktop(), source).unwrap();
+    let scene = scene_of(&workspace, &desktop());
+    let shadow = scene
+        .commands()
+        .iter()
+        .find_map(|command| match command {
+            DrawCommand::Quad { rect, color, z, .. }
+                if *rect == Rect::new(16.0, 29.0, 100.0, 50.0) =>
+            {
+                Some((*color, *z))
+            }
+            _ => None,
+        })
+        .expect("shadow quad");
+    assert_eq!(shadow.0.a, 128.0 / 255.0);
+    // Object z defaults to 0, so the base is 10 and the shadow sits at 9.
+    assert_eq!(shadow.1, 9);
+}
+
+#[test]
+fn opacity_scales_background_and_border_alpha() {
+    use ouroboroswm_renderer::DrawCommand;
+
+    let source = r##"
+        function ui()
+            wm.type("card", { attributes = {} })
+            wm.spawn("card", nil, {
+                name = "card",
+                rect = { x = 0, y = 0, width = 40, height = 20 },
+            })
+            wm.style("user", "card", {
+                background = "#ff0000",
+                border_color = "#00ff00",
+                border_width = 2,
+                opacity = 0.5,
+            })
+        end
+        function layout(ctx) return {} end
+    "##;
+    let workspace = Workspace::with_layout(&desktop(), source).unwrap();
+    let scene = scene_of(&workspace, &desktop());
+
+    let background = scene
+        .commands()
+        .iter()
+        .find_map(|command| match command {
+            DrawCommand::Quad {
+                rect, color, z: 10, ..
+            } if *rect == Rect::new(0.0, 0.0, 40.0, 20.0) => Some(*color),
+            _ => None,
+        })
+        .expect("background quad");
+    assert_eq!(
+        background,
+        ouroboroswm_renderer::Color::new(1.0, 0.0, 0.0, 0.5)
+    );
+
+    let border = scene
+        .commands()
+        .iter()
+        .find_map(|command| match command {
+            DrawCommand::Quad { rect, color, .. } if *rect == Rect::new(0.0, 0.0, 40.0, 2.0) => {
+                Some(*color)
+            }
+            _ => None,
+        })
+        .expect("border quad");
+    assert_eq!(border, ouroboroswm_renderer::Color::new(0.0, 1.0, 0.0, 0.5));
+}
+
+#[test]
+fn draw_image_commands_resolve_and_skip_unknown_names() {
+    use ouroboroswm_renderer::TextureId;
+
+    let source = r##"
+        function ui()
+            wm.image("icon-terminal", "builtin:icon-terminal")
+            wm.type("card", {
+                draw = function(self)
+                    return {
+                        { image = "icon-terminal", x = 2, y = 3, width = 16, height = 16, z = 0 },
+                        { image = "missing", x = 30, y = 3, width = 16, height = 16, z = 0 },
+                    }
+                end,
+            })
+            wm.spawn("card", nil, {
+                name = "card",
+                rect = { x = 10, y = 20, width = 100, height = 100 },
+            })
+        end
+        function layout(ctx) return {} end
+    "##;
+    let mut workspace = Workspace::with_layout(&desktop(), source).unwrap();
+    assert!(workspace.has_image("icon-terminal"));
+    workspace
+        .image_ids
+        .insert("icon-terminal".to_owned(), Some(TextureId::from_raw(7)));
+
+    let scene = scene_of(&workspace, &desktop());
+    assert_eq!(
+        textures(&scene),
+        vec![(Rect::new(12.0, 23.0, 16.0, 16.0), 10)]
+    );
 }
 
 #[test]

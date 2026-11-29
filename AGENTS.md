@@ -205,10 +205,13 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   центрирует диалог, когда имя стало известно. `--init-config` пишет встроенный
   `assets/default.lua` в конфиг-путь; README — входная точка для пользователя.
 - **`draw` возвращает локальные команды.** `{ x, y, width, height, color,
-  material?, z? }`, `{ text, x, y, size, color, material?, z? }` и
+  material?, z? }`, `{ text, x, y, size, color, material?, z? }`,
   `{ texture = true, x, y, width, height, tint?, z? }` для собственной
-  поверхности клиента; координаты отсчитываются от rect объекта. Ошибка или
-  неизвестный материал изолируются до объекта (fallback на обычный
+  поверхности клиента и `{ image = name, x, y, width, height, tint?, z? }` для
+  ассета `wm.image`; координаты отсчитываются от rect объекта. У `image` rect
+  обязан быть конечным и положительным, имя резолвится через карту
+  `Workspace` (неизвестное/битое — один лог и пропуск команды, объект жив).
+  Ошибка или неизвестный материал изолируются до объекта (fallback на обычный
   `push_object`); кастомный материал на тексте не поддерживается.
 - **`wm.material` — только `.spv`.** Байты читаются через asset-whitelist
   (корень — каталог конфига), GLSL в рантайме не компилируется. Регистрация идёт
@@ -216,6 +219,7 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
 - **`wm.image` — PNG через тот же asset-whitelist.** `wm.image(name, path)`
   объявляется в `ui()`; `path` читается через whitelist, а `builtin:<name>`
   берёт встроенный ассет (`builtin:wallpaper` из `assets/wallpaper.png`,
+  `builtin:icon-terminal|files|browser` из `assets/icons/*.png`,
   `include_bytes!`). Пустое/дублирующееся имя — ошибка загрузки; PNG
   декодируется в RGBA8 один раз, битый/пустой файл тоже ошибка загрузки.
   `UiConfig`/`AppliedUi` отдают `Vec<UiImage>`; `Workspace::ensure_images`
@@ -234,6 +238,17 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   логом. `config.desktop.wallpaper` — имя `wm.image`, которое рисуется
   full-screen над непрозрачным `config.desktop.background` и под всеми
   объектами (`DESKTOP_BACKGROUND_Z + 1`).
+- **Градиент, тень и прозрачность generic-объекта.** `background_gradient` —
+  вертикальный переход из двух цветов: список `{ "#top", "#bottom" }` или map
+  `{ from = ..., to = ... }`; рисуется `DrawCommand::Custom` на basic-материале
+  внутри rect, поверх `background` и под image/рамкой/текстом, без нового
+  шейдера. Кривая форма логируется один раз и оставляет плоский фон.
+  `shadow` (цвет, пропускается при `a == 0`) и `shadow_offset` (список `{x,y}`
+  или map, по умолчанию `{0,4}`) дают простую тень без blur одним quad'ом на
+  `z - 1`. `opacity` (0..1) умножает alpha `background`/градиента/рамки; текст
+  и `background_image` не масштабируются. Всё это только generic-renderer:
+  объект с собственным `draw` рисует градиент/тень сам (в `default.lua` — полосы
+  для taskbar/launcher и offset-quad для окон).
 - **Computed пишется только в схему.** `StyleRuntime::compute` кладёт в
   `Inspector::set_computed` лишь свойства, объявленные в схеме типа; style-only
   свойства остаются в `StyleRuntime::effective` для рендера. `set_computed`

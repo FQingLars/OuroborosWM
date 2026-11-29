@@ -136,6 +136,17 @@ pub enum UiDrawCommand {
     },
     /// The object's own client surface (window/popup texture).
     Surface { rect: Rect, tint: String, z: i32 },
+    /// A `wm.image` asset drawn inside the object, tinted by `tint`.
+    ///
+    /// The name is resolved by the scene builder against the workspace image
+    /// map, so an undeclared or failed image is skipped with one log line
+    /// instead of failing the whole object's draw.
+    Image {
+        name: String,
+        rect: Rect,
+        tint: String,
+        z: i32,
+    },
 }
 
 /// Functions attached to a type or overridden by one object.
@@ -1246,6 +1257,9 @@ fn parse_draw_commands(
         || table
             .contains_key("texture")
             .map_err(|error| error.to_string())?
+        || table
+            .contains_key("image")
+            .map_err(|error| error.to_string())?
     {
         commands.push(parse_draw_command(materials, &table)?);
         return Ok(commands);
@@ -1305,6 +1319,43 @@ fn parse_draw_command(materials: &[UiMaterial], table: &Table) -> Result<UiDrawC
         return Ok(UiDrawCommand::Surface {
             rect,
             tint: color,
+            z,
+        });
+    }
+
+    if let Some(name) = table
+        .get::<Option<String>>("image")
+        .map_err(|error| error.to_string())?
+    {
+        if name.trim().is_empty() {
+            return Err("draw image name must not be empty".to_owned());
+        }
+        let rect = match table
+            .get::<Option<Table>>("rect")
+            .map_err(|error| error.to_string())?
+        {
+            Some(rect) => rect_from_table(&rect)?,
+            None => Rect::new(
+                number_or(table, "x", 0.0)? as f32,
+                number_or(table, "y", 0.0)? as f32,
+                number_or(table, "width", 0.0)? as f32,
+                number_or(table, "height", 0.0)? as f32,
+            ),
+        };
+        if !rect.is_finite() || rect.width <= 0.0 || rect.height <= 0.0 {
+            return Err("draw image rect must be finite and positive".to_owned());
+        }
+        let tint = table
+            .get::<Option<String>>("tint")
+            .map_err(|error| error.to_string())?
+            .unwrap_or(color);
+        AttributeKind::Color
+            .validate(&JsonValue::String(tint.clone()))
+            .map_err(|error| error.to_string())?;
+        return Ok(UiDrawCommand::Image {
+            name,
+            rect,
+            tint,
             z,
         });
     }

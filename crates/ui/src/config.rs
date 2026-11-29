@@ -75,8 +75,21 @@ pub(crate) struct UiImageSpec {
 /// The wallpaper keeps the shipped `assets/default.lua` self-contained: it can
 /// opt in with `wm.image("wallpaper", "builtin:wallpaper")` without shipping
 /// an external file next to the config.
-const BUILTIN_IMAGES: &[(&str, &[u8])] =
-    &[("wallpaper", include_bytes!("../../../assets/wallpaper.png"))];
+const BUILTIN_IMAGES: &[(&str, &[u8])] = &[
+    ("wallpaper", include_bytes!("../../../assets/wallpaper.png")),
+    (
+        "icon-terminal",
+        include_bytes!("../../../assets/icons/terminal.png"),
+    ),
+    (
+        "icon-files",
+        include_bytes!("../../../assets/icons/files.png"),
+    ),
+    (
+        "icon-browser",
+        include_bytes!("../../../assets/icons/browser.png"),
+    ),
+];
 
 /// Bytes of a built-in image, if `name` is known.
 #[must_use]

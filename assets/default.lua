@@ -11,6 +11,10 @@ config = {
         width = 1920,
         height = 1080,
         background = "#11111b",
+        -- `wm.image` name drawn full-screen under every object. The image is
+        -- declared as `builtin:wallpaper` in `ui()` below, so the shipped
+        -- config needs no external files.
+        wallpaper = "wallpaper",
     },
     panel = {
         height = 32,
@@ -102,9 +106,9 @@ end
 -- lists for your system (common alternatives: alacritty/foot, nautilus/
 -- dolphin/pcmanfm, chromium/firefox).
 local launcher_commands = {
-    { label = "Terminal", command = "terminal", argv = { "kitty" } },
-    { label = "Files", command = "files", argv = { "thunar" } },
-    { label = "Browser", command = "browser", argv = { "firefox" } },
+    { label = "Terminal", command = "terminal", argv = { "kitty" }, icon = "icon-terminal" },
+    { label = "Files", command = "files", argv = { "thunar" }, icon = "icon-files" },
+    { label = "Browser", command = "browser", argv = { "firefox" }, icon = "icon-browser" },
 }
 
 -- Launcher dropdown geometry, shared by draw, hit-testing and layout.
@@ -149,6 +153,59 @@ function ui()
     local badge_start_x = -88
     local badge_target_x = 8
     local badge_duration_ms = 240
+
+    -- Built-in PNG icons and the wallpaper are embedded in the binary as
+    -- `builtin:<name>` images, so the shipped config stays self-contained.
+    wm.image("wallpaper", "builtin:wallpaper")
+    wm.image("icon-terminal", "builtin:icon-terminal")
+    wm.image("icon-files", "builtin:icon-files")
+    wm.image("icon-browser", "builtin:icon-browser")
+
+    -- The generic renderer supports `background_gradient`, but taskbar and
+    -- launcher draw their own commands. These helpers emit a handful of flat
+    -- strips that read as a vertical ramp without a new shader or per-cell
+    -- vertex buffers.
+    local function color_channels(hex)
+        hex = tostring(hex or "#000000"):gsub("#", "")
+        return tonumber(hex:sub(1, 2), 16) or 0,
+            tonumber(hex:sub(3, 4), 16) or 0,
+            tonumber(hex:sub(5, 6), 16) or 0
+    end
+
+    local function mix_color(top, bottom, t)
+        local tr, tg, tb = color_channels(top)
+        local br, bg, bb = color_channels(bottom)
+        local function channel(a, b)
+            return math.floor(a + (b - a) * t + 0.5)
+        end
+        return string.format(
+            "#%02x%02x%02x",
+            channel(tr, br),
+            channel(tg, bg),
+            channel(tb, bb)
+        )
+    end
+
+    local function gradient_rects(x, y, width, height, top, bottom, z, steps)
+        steps = math.max(1, steps or 10)
+        local cmds = {}
+        if width <= 0 or height <= 0 then
+            return cmds
+        end
+        local band = height / steps
+        for index = 0, steps - 1 do
+            cmds[#cmds + 1] = {
+                x = x,
+                y = y + band * index,
+                -- Half-pixel overlap hides seams between strips.
+                width = width,
+                height = band + 0.5,
+                color = mix_color(top, bottom, index / math.max(1, steps - 1)),
+                z = z,
+            }
+        end
+        return cmds
+    end
 
     wm.type("badge", {
         attributes = {
@@ -686,14 +743,28 @@ function ui()
                 local cell = math.min(item_width, width - x)
                 if cell > 4 then
                     local active = window.focused == true
+                    local top = active and (a.active_background or "#45475a")
+                        or (a.background or "#313244")
+                    local bottom = mix_color(top, "#181825", 0.35)
+                    for _, strip in ipairs(gradient_rects(
+                        x,
+                        0,
+                        cell,
+                        height,
+                        top,
+                        bottom,
+                        0,
+                        4
+                    )) do
+                        cmds[#cmds + 1] = strip
+                    end
                     cmds[#cmds + 1] = {
                         x = x,
                         y = 0,
                         width = cell,
-                        height = height,
-                        color = active and (a.active_background or "#45475a")
-                            or (a.background or "#313244"),
-                        z = 0,
+                        height = 1,
+                        color = active and (a.active_color or "#89b4fa") or "#45475a",
+                        z = 1,
                     }
                     if active then
                         cmds[#cmds + 1] = {
@@ -768,38 +839,51 @@ function ui()
             local padding = a.padding or launcher_metrics.padding
             local item_height = a.item_height or launcher_metrics.item_height
             local size = a.font_size or 13
-            local cmds = {
-                {
-                    x = 0,
-                    y = 0,
-                    width = width,
-                    height = height,
-                    color = a.background or "#1e1e2e",
-                    z = 0,
-                },
-                {
-                    x = 0,
-                    y = 0,
-                    width = width,
-                    height = math.min(2, height),
-                    color = a.accent or "#89b4fa",
-                    z = 1,
-                },
-                {
-                    x = 0,
-                    y = math.max(0, height - 1),
-                    width = width,
-                    height = 1,
-                    color = a.border or "#45475a",
-                    z = 1,
-                },
+            local cmds = gradient_rects(
+                0,
+                0,
+                width,
+                height,
+                a.background or "#1e1e2e",
+                mix_color(a.background or "#1e1e2e", "#000000", 0.35),
+                0,
+                16
+            )
+            cmds[#cmds + 1] = {
+                x = 0,
+                y = 0,
+                width = width,
+                height = math.min(2, height),
+                color = a.accent or "#89b4fa",
+                z = 1,
+            }
+            cmds[#cmds + 1] = {
+                x = 0,
+                y = math.max(0, height - 1),
+                width = width,
+                height = 1,
+                color = a.border or "#45475a",
+                z = 1,
             }
             for index, entry in ipairs(launcher_commands) do
                 local y = padding + (index - 1) * item_height
                 if y + item_height <= height then
+                    local icon_size = math.min(16, math.max(10, item_height - 10))
+                    local text_x = 12
+                    if entry.icon ~= nil then
+                        cmds[#cmds + 1] = {
+                            image = entry.icon,
+                            x = 12,
+                            y = y + math.max(0, (item_height - icon_size) / 2),
+                            width = icon_size,
+                            height = icon_size,
+                            z = 2,
+                        }
+                        text_x = 12 + icon_size + 8
+                    end
                     cmds[#cmds + 1] = {
                         text = entry.label,
-                        x = 12,
+                        x = text_x,
                         y = y + math.max(0, (item_height - size) / 2),
                         size = size,
                         color = a.foreground or "#cdd6f4",
@@ -847,6 +931,18 @@ function ui()
             local w, h = self.rect.width, self.rect.height
             local th = math.max(0, math.min(a.title_height or 24, h))
             local cmds = {}
+            -- Hard-edged drop shadow, drawn one layer below the window fill
+            -- and texture. No blur; the primitive is a plain offset quad.
+            if w > 0 and h > 0 then
+                cmds[#cmds + 1] = {
+                    x = 6,
+                    y = 8,
+                    width = w,
+                    height = h,
+                    color = "#00000055",
+                    z = -1,
+                }
+            end
             local bg = a.background
             if bg and bg ~= "#00000000" then
                 cmds[#cmds + 1] = {
@@ -1142,6 +1238,12 @@ function ui()
 
     wm.style("theme", "panel", {
         background = config.panel.background,
+        -- Vertical ramp from the generic object renderer; the flat
+        -- `background` above remains the fallback if the gradient is edited
+        -- into an invalid shape.
+        background_gradient = { "#24243a", "#181825" },
+        shadow = "#00000066",
+        shadow_offset = { 0, 3 },
         foreground = config.panel.foreground,
         thickness = config.panel.height,
     })
