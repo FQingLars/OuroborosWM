@@ -15,6 +15,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::error::Error;
+use std::os::fd::OwnedFd;
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -37,6 +38,7 @@ use smithay::reexports::wayland_server::backend::{DisconnectReason, ObjectId as 
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 use smithay::utils::{IsAlive, Logical, Point, Rectangle, Serial, Size};
 use smithay::wayland::seat::WaylandFocus;
+use smithay::wayland::selection::SelectionTarget;
 use smithay::wayland::selection::data_device::WlOfferData;
 use smithay::wayland::xwayland_shell::{XWaylandShellHandler, XWaylandShellState};
 use smithay::xwayland::xwm::{Reorder, WmWindowProperty, X11Window, XwmId, XwmOfferData};
@@ -45,6 +47,12 @@ use smithay::xwayland::{X11Surface, X11Wm, XWayland, XWaylandEvent, XwmHandler};
 use ouroboroswm_core::{ObjectId, Rect};
 
 use crate::compositor::State;
+
+mod selection;
+
+pub(crate) use self::selection::pick_source_mime;
+
+use self::selection::SelectionBridge;
 
 /// Keyboard/pointer/touch focus that can address either a Wayland surface or
 /// an X11 window.
@@ -453,6 +461,7 @@ pub(crate) struct XWaylandState {
     surfaces: HashMap<X11Window, X11Surface>,
     objects: HashMap<X11Window, ObjectId>,
     by_wl: HashMap<WlSurface, X11Window>,
+    selection: SelectionBridge,
     failed: bool,
 }
 
@@ -463,6 +472,15 @@ impl XWaylandState {
 
     pub(crate) fn wm_mut(&mut self) -> Option<&mut X11Wm> {
         self.wm.as_mut()
+    }
+
+    /// Clipboard/primary-selection ownership shared by Wayland and X11.
+    pub(crate) fn selection(&self) -> &SelectionBridge {
+        &self.selection
+    }
+
+    pub(crate) fn selection_mut(&mut self) -> &mut SelectionBridge {
+        &mut self.selection
     }
 
     pub(crate) fn object_for_window(&self, window: X11Window) -> Option<ObjectId> {
@@ -589,6 +607,9 @@ impl XWaylandHost {
                 } => match X11Wm::start_wm(handle.clone(), &display, x11_socket, client.clone()) {
                     Ok(wm) => {
                         state.xwayland.wm = Some(wm);
+                        // A Wayland client may have copied before XWayland was
+                        // ready; make the X11 selection owner reflect it now.
+                        state.sync_selection_to_xwm();
                         println!("OuroborosWM XWayland — DISPLAY=:{display_number}");
                         state.mark_dirty();
                     }
@@ -782,10 +803,33 @@ impl XwmHandler for State {
         self.mark_dirty();
     }
 
+    fn allow_selection_access(&mut self, _xwm: XwmId, selection: SelectionTarget) -> bool {
+        self.can_serve_wayland_selection(selection)
+    }
+
+    fn send_selection(
+        &mut self,
+        _xwm: XwmId,
+        selection: SelectionTarget,
+        mime_type: String,
+        fd: OwnedFd,
+    ) {
+        self.serve_wayland_selection(selection, mime_type, fd);
+    }
+
+    fn new_selection(&mut self, _xwm: XwmId, selection: SelectionTarget, mime_types: Vec<String>) {
+        self.x11_selection_changed(selection, mime_types);
+    }
+
+    fn cleared_selection(&mut self, _xwm: XwmId, selection: SelectionTarget) {
+        self.x11_selection_cleared(selection);
+    }
+
     fn disconnected(&mut self, _xwm: XwmId) {
         let focused = self
             .current_focus_target()
             .is_some_and(|target| matches!(target, FocusTarget::X11(_)));
+        self.clear_x11_selections();
         let objects = self.xwayland.clear_windows();
         self.xwayland.mark_failed();
         let removed: std::collections::HashSet<ObjectId> = objects.iter().copied().collect();

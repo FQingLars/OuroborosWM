@@ -6,8 +6,10 @@
 ## Clipboard / DnD
 
 - Touch-DnD отменяется: touch-ввода в композиторе нет.
-- Нет моста clipboard между Wayland и X11 (XWayland). DnD в X11 проксируется,
-  clipboard — нет.
+- X11↔Wayland clipboard-мост поддерживает только текст; смерть Wayland-источника
+  обнаруживается при следующем X11-чтении, а не сразу. X11-selection, уже
+  существовавшая до старта XWM, не запрашивается (Smithay не даёт getter);
+  `STRING`/`TEXT` не перекодируются из Latin-1.
 - DnD не покрыт автоматическим end-to-end тестом: нужен реальный drag;
   clipboard-путь проверен `examples/clipboard_client.rs`.
 

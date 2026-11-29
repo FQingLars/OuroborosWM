@@ -2223,6 +2223,7 @@ dependencies = [
  "serde_json",
  "signal-hook",
  "smithay",
+ "udev",
  "wayland-client",
  "wayland-protocols",
  "winit",

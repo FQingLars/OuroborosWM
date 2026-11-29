@@ -329,7 +329,12 @@ popup grab имеет приоритет. IME реализован: `zwp_text_in
   `DnDGrab` для `GrabType::Pointer`; `FocusTarget::DndFocus` делегирует в
   `WlSurface`/`X11Surface` через `SceneOfferData`. Touch-DnD отменяется.
   Иконка drag'а рисуется из shm-кадра (`State.dnd_icon`/`dnd_icon_frame`);
-  зарегистрированы `wlr_data_control` и `ext_data_control`.
+  зарегистрированы `wlr_data_control` и `ext_data_control`. X11↔Wayland
+  clipboard/primary-мост живёт в `xwayland/selection.rs` +
+  `compositor/selection.rs`: XWM `new_selection`/`send_selection` и Wayland
+  `new_selection`/`send_selection` зеркалят владельца и переносят только
+  текстовые MIME (`UTF8_STRING`, `TEXT`, `STRING`, `text/plain*`), включая X11
+  INCR; не-текстовые selection'ы не рекламируются.
 - **Layer-shell — такие же объекты сцены, без привилегированного слоя.**
   `zwlr_layer_shell_v1` регистрируется через `WlrLayerShellState` в `State`.
   `new_layer_surface` выбирает output (явный `wl_output`, иначе output под
