@@ -548,3 +548,138 @@ fn materials_are_read_through_the_asset_whitelist() {
     .is_err());
     let _ = std::fs::remove_dir_all(dir);
 }
+
+fn frame_source(handler: &str) -> String {
+    format!(
+        r##"
+        function ui()
+            wm.type("ticker", {{
+                attributes = {{
+                    {{ name = "phase", kind = "float", default = 0 }},
+                }},
+                on_frame = {handler},
+            }})
+            wm.spawn("ticker", nil, {{
+                name = "ticker",
+                rect = {{ x = 0, y = 0, width = 10, height = 10 }},
+            }})
+        end
+        function layout(ctx) return {{}} end
+    "##
+    )
+}
+
+fn apply_frame_source(handler: &str) -> (ObjectTree, Shell, ouroboroswm_ui::AppliedUi) {
+    let config = UiConfig::load(&frame_source(handler)).unwrap();
+    let (mut tree, mut shell, root) = tree_and_shell();
+    let applied = config.apply(&mut tree, &mut shell, root).unwrap();
+    (tree, shell, applied)
+}
+
+#[test]
+fn on_frame_is_registered_for_types_and_nodes_and_receives_dt() {
+    let (tree, shell, applied) = apply_frame_source(
+        r##"function(self, event)
+            return { set = { phase = (self.attributes.phase or 0) + event.dt_ms } }
+        end"##,
+    );
+    let ticker = applied.by_name["ticker"];
+    assert!(applied.behavior.has_frame_handlers());
+    assert!(applied.behavior.is_frame_target(shell.inspector(), ticker));
+
+    let outcome = applied
+        .behavior
+        .dispatch_frame(
+            &tree,
+            shell.inspector(),
+            Some(&applied.styles),
+            &names(&applied),
+            ticker,
+            16.5,
+        )
+        .expect("ticker declares on_frame");
+    assert!(!outcome.stop);
+    assert!(outcome.errors.is_empty());
+    assert_eq!(
+        outcome.mutations,
+        vec![(ticker, "phase".to_owned(), json!(16.5))]
+    );
+}
+
+#[test]
+fn on_frame_false_stop_and_errors_are_isolated() {
+    let (tree, shell, applied) = apply_frame_source(r#"function(self, event) return false end"#);
+    let ticker = applied.by_name["ticker"];
+    let outcome = applied
+        .behavior
+        .dispatch_frame(
+            &tree,
+            shell.inspector(),
+            Some(&applied.styles),
+            &names(&applied),
+            ticker,
+            10.0,
+        )
+        .unwrap();
+    assert!(outcome.stop);
+
+    let (tree, shell, applied) =
+        apply_frame_source(r#"function(self, event) error("frame boom") end"#);
+    let ticker = applied.by_name["ticker"];
+    let outcome = applied
+        .behavior
+        .dispatch_frame(
+            &tree,
+            shell.inspector(),
+            Some(&applied.styles),
+            &names(&applied),
+            ticker,
+            10.0,
+        )
+        .unwrap();
+    assert!(outcome.stop);
+    assert!(!outcome.errors.is_empty());
+}
+
+#[test]
+fn on_frame_table_reuses_outcome_fields_and_stop_flag() {
+    let (tree, shell, applied) = apply_frame_source(
+        r##"function(self, event)
+            return {
+                stop = true,
+                consume = true,
+                rect = { x = 3, y = 4, width = 10, height = 10 },
+                set = { phase = 7 },
+            }
+        end"##,
+    );
+    let ticker = applied.by_name["ticker"];
+    let outcome = applied
+        .behavior
+        .dispatch_frame(
+            &tree,
+            shell.inspector(),
+            Some(&applied.styles),
+            &names(&applied),
+            ticker,
+            10.0,
+        )
+        .unwrap();
+    assert!(outcome.stop);
+    assert!(outcome.consumed);
+    assert_eq!(outcome.rect, Some(Rect::new(3.0, 4.0, 10.0, 10.0)));
+    assert_eq!(
+        outcome.mutations,
+        vec![(ticker, "phase".to_owned(), json!(7))]
+    );
+}
+
+#[test]
+fn global_on_frame_is_rejected_in_favor_of_object_handlers() {
+    let source = r#"
+        function ui()
+            wm.global({ on_frame = function(self, event) return false end })
+        end
+    "#;
+    assert!(UiConfig::load(source).is_err());
+}

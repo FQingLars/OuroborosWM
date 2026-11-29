@@ -133,7 +133,10 @@ impl Presenter {
     /// True when a frame would change anything. Also records cursor damage.
     pub(crate) fn needs_frame(&mut self, protocol: &Protocol) -> bool {
         self.note_cursor(protocol.state.cursor);
-        self.force || protocol.dirty() || !self.damage.is_empty()
+        self.force
+            || protocol.dirty()
+            || !self.damage.is_empty()
+            || protocol.state.workspace.animations_active()
     }
 
     fn note_cursor(&mut self, cursor: (f64, f64)) {
@@ -173,8 +176,18 @@ impl Presenter {
         protocol: &mut Protocol,
         desktop: &DesktopConfig,
     ) -> Result<Option<PreparedFrame>, Box<dyn Error>> {
+        // Run Lua animations before the dirty check so their style/rect edits
+        // are part of this frame. `tick_frame` is a no-op when nothing is
+        // animating, preserving idle-frame skipping.
+        if protocol.state.workspace.tick_frame(Instant::now()) {
+            protocol.state.mark_dirty();
+        }
         self.note_cursor(protocol.state.cursor);
-        if !self.force && !protocol.dirty() && self.damage.is_empty() {
+        if !self.force
+            && !protocol.dirty()
+            && self.damage.is_empty()
+            && !protocol.state.workspace.animations_active()
+        {
             return Ok(None);
         }
         let started = Instant::now();

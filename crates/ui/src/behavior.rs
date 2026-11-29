@@ -29,6 +29,7 @@ pub enum EventKind {
     WindowRestore,
     WindowCloseRequest,
     Focus,
+    Frame,
 }
 
 impl EventKind {
@@ -45,6 +46,7 @@ impl EventKind {
             Self::WindowRestore => "window_restore",
             Self::WindowCloseRequest => "window_close_request",
             Self::Focus => "focus",
+            Self::Frame => "frame",
         }
     }
 
@@ -61,6 +63,7 @@ impl EventKind {
             Self::WindowRestore => "on_window_restore",
             Self::WindowCloseRequest => "on_window_close_request",
             Self::Focus => "on_focus",
+            Self::Frame => "on_frame",
         }
     }
 }
@@ -166,6 +169,8 @@ pub struct BehaviorOutcome {
     pub rect: Option<Rect>,
     /// Multiple window actions for workspace/minimize/focus-stack policy.
     pub windows: Vec<WindowAction>,
+    /// Stop running this object's `on_frame` handler after this result.
+    pub stop: bool,
 }
 
 /// Per-object behavior metadata.
@@ -274,6 +279,132 @@ impl BehaviorRuntime {
             current = tree.parent(id).ok().flatten();
         }
         false
+    }
+
+    /// Whether any type or object declares an `on_frame` handler.
+    ///
+    /// The compositor uses this to avoid scanning the tree for animation
+    /// targets (and requesting frames) when the configuration has no
+    /// animations at all.
+    #[must_use]
+    pub fn has_frame_handlers(&self) -> bool {
+        self.type_defs
+            .values()
+            .any(|definition| definition.handlers.contains_key(&EventKind::Frame))
+            || self
+                .nodes
+                .values()
+                .any(|node| node.overrides.handlers.contains_key(&EventKind::Frame))
+    }
+
+    /// Whether `id` resolves an `on_frame` handler from its object override or
+    /// its type. The handler itself is resolved lazily on dispatch.
+    #[must_use]
+    pub fn is_frame_target(&self, inspector: &Inspector, id: ObjectId) -> bool {
+        let mut type_name = None;
+        if let Some(node) = self.nodes.get(&id) {
+            if node.overrides.handlers.contains_key(&EventKind::Frame) {
+                return true;
+            }
+            type_name = Some(node.type_name.as_str());
+        }
+        let type_name = type_name.or_else(|| {
+            inspector
+                .bound_type(id)
+                .ok()
+                .and_then(|type_id| inspector.registry().name(type_id).ok())
+        });
+        type_name.is_some_and(|name| {
+            self.type_defs
+                .get(name)
+                .is_some_and(|definition| definition.handlers.contains_key(&EventKind::Frame))
+        })
+    }
+
+    /// Dispatches one `dt_ms` animation tick to the object's `on_frame`
+    /// handler.
+    ///
+    /// Unlike pointer/key events, frame handlers do not bubble: an animation
+    /// belongs to the object that declared it. Returns `None` when the object
+    /// has no handler. `nil` or `false` asks the caller to stop animating this
+    /// object; a table reuses the normal handler outcome (`set`, `rect`,
+    /// `windows`, ...) and may add `stop = true`.
+    #[must_use]
+    pub fn dispatch_frame(
+        &self,
+        tree: &ObjectTree,
+        inspector: &Inspector,
+        styles: Option<&StyleRuntime>,
+        names: &HashMap<ObjectId, String>,
+        target: ObjectId,
+        dt_ms: f64,
+    ) -> Option<BehaviorOutcome> {
+        let runtime = self.runtime.as_ref()?;
+        let function = self.handler_for(inspector, target, EventKind::Frame)?;
+        let mut outcome = BehaviorOutcome::default();
+        let self_table = match self.self_table(runtime, tree, inspector, styles, names, target) {
+            Ok(table) => table,
+            Err(error) => {
+                outcome.errors.push(error.to_string());
+                return Some(outcome);
+            }
+        };
+        let event = match self.event_table(
+            runtime,
+            tree,
+            inspector,
+            names,
+            EventKind::Frame,
+            target,
+            target,
+            0.0,
+            0.0,
+            None,
+            None,
+            KeyMods::default(),
+        ) {
+            Ok(table) => table,
+            Err(error) => {
+                outcome.errors.push(error.to_string());
+                return Some(outcome);
+            }
+        };
+        if let Err(error) = event.set("dt_ms", dt_ms) {
+            outcome.errors.push(error.to_string());
+            return Some(outcome);
+        }
+
+        let value = match runtime.invoke(&function, (self_table, event)) {
+            Ok(value) => value,
+            Err(error) => {
+                outcome.errors.push(error.to_string());
+                outcome.stop = true;
+                return Some(outcome);
+            }
+        };
+        // `nil`/`false` is the cheap cancellation signal: no further frames are
+        // requested for this object until the config is rebuilt.
+        let stop = matches!(value, Value::Nil | Value::Boolean(false));
+        match parse_handler_result(target, value) {
+            Ok(result) => {
+                outcome.consumed |= result.consumed;
+                outcome.mutations.extend(result.mutations);
+                outcome.focus |= result.focus;
+                outcome.raise |= result.raise;
+                outcome.close |= result.close;
+                outcome.capture |= result.capture;
+                outcome.windows.extend(result.windows);
+                outcome.stop = stop || result.stop;
+                if let Some(rect) = result.rect {
+                    outcome.rect = Some(rect);
+                }
+            }
+            Err(error) => {
+                outcome.errors.push(error.to_string());
+                outcome.stop = true;
+            }
+        }
+        Some(outcome)
     }
 
     /// Dispatches an event to the target object and its ancestors.
@@ -708,6 +839,7 @@ struct HandlerResult {
     capture: bool,
     rect: Option<Rect>,
     windows: Vec<WindowAction>,
+    stop: bool,
 }
 
 fn parse_handler_result(object: ObjectId, value: Value) -> Result<HandlerResult, ConfigError> {
@@ -724,6 +856,7 @@ fn parse_handler_result(object: ObjectId, value: Value) -> Result<HandlerResult,
                 raise: table.get::<Option<bool>>("raise")?.unwrap_or(false),
                 close: table.get::<Option<bool>>("close")?.unwrap_or(false),
                 capture: table.get::<Option<bool>>("capture")?.unwrap_or(false),
+                stop: table.get::<Option<bool>>("stop")?.unwrap_or(false),
                 ..HandlerResult::default()
             };
             if let Some(set) = table.get::<Option<Table>>("set")? {
@@ -970,6 +1103,7 @@ pub(crate) fn parse_behavior(lua: &mlua::Lua, table: &Table) -> mlua::Result<Beh
         EventKind::WindowRestore,
         EventKind::WindowCloseRequest,
         EventKind::Focus,
+        EventKind::Frame,
     ] {
         if let Some(function) = table.get::<Option<Function>>(kind.declaration_key())? {
             behavior

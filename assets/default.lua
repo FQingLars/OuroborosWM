@@ -37,6 +37,13 @@ end
 -- object below is an ordinary tree node on the same API as client windows.
 -- `ui()` is called by the UI loader and never by the layout engine.
 function ui()
+    -- One-shot startup animation: the badge slides in during the first quarter
+    -- second, then `stop = true` lets the compositor go idle again.
+    local badge_slide_ms = 0
+    local badge_start_x = -88
+    local badge_target_x = 8
+    local badge_duration_ms = 240
+
     wm.type("badge", {
         attributes = {
             { name = "label", kind = "string", default = "badge" },
@@ -66,6 +73,25 @@ function ui()
         -- Type-level handler, inherited by every badge instance.
         on_click = function(self, event)
             return { consume = true, set = { background = "#f38ba8" } }
+        end,
+        -- Per-object animation, driven by real elapsed milliseconds. Returning
+        -- `nil`/`false` (or `stop = true`) stops further frame requests for
+        -- this object; `rect` is applied through the same outcome path as any
+        -- other handler.
+        on_frame = function(self, event)
+            badge_slide_ms = badge_slide_ms + event.dt_ms
+            local t = math.min(1, badge_slide_ms / badge_duration_ms)
+            local x = badge_start_x + (badge_target_x - badge_start_x) * t
+            local rect = {
+                x = x,
+                y = self.rect.y,
+                width = self.rect.width,
+                height = self.rect.height,
+            }
+            if t >= 1 then
+                return { stop = true, rect = rect }
+            end
+            return { rect = rect }
         end,
     })
 

@@ -137,6 +137,17 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   В событии есть `x`/`y`, `local_x`/`local_y`, `screen {width,height}`,
   `button`, `key`, `alt`, `shift`, `windows`; не используй `event.local` —
   `local` зарезервирован в Lua.
+- **`on_frame` — единственный путь анимаций.** Тип/объект объявляет
+  `on_frame = function(self, event) ... end`; обработчик не всплывает и получает
+  `event.dt_ms` — реальное время с предыдущего анимационного кадра, первый кадр
+  после простоя получает `0`, значения клампятся до 100 мс. Результат идёт через
+  обычный outcome (`set`, `rect`, `windows`, `focus`, `raise`, `close`,
+  `consume`) плюс `stop = true`; `nil`/`false` тоже останавливают объект.
+  `Workspace::tick_frame` вызывается из `Presenter::prepare` до damage-гейта, а
+  `needs_frame`/`prepare` учитывают `animations_active()`: кадры запрашиваются,
+  только пока есть незавершённые `on_frame`, плюс один финальный кадр. Ошибка
+  или кривой результат снимает только этот объект с анимации. Глобальный
+  `wm.global` не принимает `on_frame` — анимация принадлежит объекту.
 - **`wm.global` — оконные хоткеи вне фокуса.** Глобальный `on_key_down` получает
   тот же `event` (включая `event.windows` — снапшот клиентских окон с
   `id`/`visible`/`z`/`focused`/`rect`/`attributes`) и возвращает `windows = {

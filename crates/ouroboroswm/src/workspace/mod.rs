@@ -155,7 +155,28 @@ pub struct Workspace {
     resized_windows: Vec<ObjectId>,
     history: Vec<InspectorChange>,
     redo: Vec<InspectorChange>,
+    frames: FrameClock,
 }
+
+/// Per-object animation bookkeeping.
+///
+/// `active` only contains objects that declared `on_frame` and have not asked
+/// to stop. `scanned` remembers the last tree size so an object spawned later
+/// (a client window, a new UI node) is discovered on the next tick without
+/// scanning the whole tree every idle frame.
+#[derive(Debug, Default)]
+struct FrameClock {
+    last: Option<Instant>,
+    active: HashSet<ObjectId>,
+    /// Objects whose `on_frame` returned `false`/`stop`; they are not re-armed
+    /// until the configuration is rebuilt.
+    finished: HashSet<ObjectId>,
+    scanned: usize,
+}
+
+/// Longest delta handed to Lua after a pause, sleep or debugger stop. It keeps
+/// a one-shot animation from jumping to its end after the compositor resumes.
+const MAX_FRAME_DT_MS: f64 = 100.0;
 
 /// Result of a Lua pointer dispatch: whether the handler consumed the event and
 /// whether it asked to keep receiving the pointer gesture until release.
@@ -286,6 +307,7 @@ impl Workspace {
             resized_windows: Vec::new(),
             history: Vec::new(),
             redo: Vec::new(),
+            frames: FrameClock::default(),
         };
         workspace.apply_persisted_overrides()?;
         workspace.refresh_styles()?;
@@ -385,6 +407,91 @@ impl Workspace {
     #[must_use]
     pub fn wants_pointer(&self, object: ObjectId) -> bool {
         self.behavior.wants_pointer(&self.tree, object)
+    }
+
+    /// Whether at least one `on_frame` handler is still running or an object
+    /// appeared since the last scan.
+    ///
+    /// The frontends use this together with [`Workspace::tick_frame`] to
+    /// request frames only while an animation needs them. When every handler
+    /// returned `false`/`stop` the next idle frame is preserved.
+    #[must_use]
+    pub fn animations_active(&self) -> bool {
+        self.behavior.has_frame_handlers()
+            && (!self.frames.active.is_empty() || self.frames.scanned != self.tree.len())
+    }
+
+    /// Runs every active `on_frame` handler with the real time since the
+    /// previous animation frame.
+    ///
+    /// Returns `true` when at least one handler ran, so the caller can mark the
+    /// output dirty. Handler errors and malformed results are logged and the
+    /// object is removed from the animation set (per-object isolation).
+    pub fn tick_frame(&mut self, now: Instant) -> bool {
+        if !self.behavior.has_frame_handlers() {
+            self.frames = FrameClock::default();
+            return false;
+        }
+
+        if self.frames.scanned != self.tree.len() {
+            self.frames.scanned = self.tree.len();
+            self.frames
+                .finished
+                .retain(|object| self.tree.contains(*object));
+            let ids = self.tree.preorder();
+            for id in ids {
+                if !self.frames.finished.contains(&id)
+                    && !self.frames.active.contains(&id)
+                    && self.behavior.is_frame_target(self.shell.inspector(), id)
+                {
+                    self.frames.active.insert(id);
+                }
+            }
+        }
+
+        if self.frames.active.is_empty() {
+            self.frames.last = None;
+            return false;
+        }
+
+        // The first frame after idle uses `dt = 0`: there is no meaningful
+        // elapsed time and a large jump would finish one-shot animations
+        // instantly.
+        let dt_ms = self.frames.last.map_or(0.0, |last| {
+            now.saturating_duration_since(last).as_secs_f64() * 1000.0
+        });
+        let dt_ms = dt_ms.clamp(0.0, MAX_FRAME_DT_MS);
+        self.frames.last = Some(now);
+
+        let targets: Vec<ObjectId> = self.frames.active.iter().copied().collect();
+        let mut ran = false;
+        for id in targets {
+            if !self.tree.contains(id) {
+                self.frames.active.remove(&id);
+                self.frames.finished.insert(id);
+                continue;
+            }
+            let Some(outcome) = self.behavior.dispatch_frame(
+                &self.tree,
+                self.shell.inspector(),
+                Some(&self.styles),
+                &self.names,
+                id,
+                dt_ms,
+            ) else {
+                self.frames.active.remove(&id);
+                self.frames.finished.insert(id);
+                continue;
+            };
+            ran = true;
+            let stop = outcome.stop || !outcome.errors.is_empty();
+            let failed = self.apply_outcome(id, outcome).is_err();
+            if stop || failed {
+                self.frames.active.remove(&id);
+                self.frames.finished.insert(id);
+            }
+        }
+        ran
     }
 
     /// Logs the laid-out tree to stderr for pointer-debug sessions.

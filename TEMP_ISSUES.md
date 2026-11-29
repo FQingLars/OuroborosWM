@@ -57,9 +57,15 @@
 
 ## Window management / Lua
 
-- Нет анимаций (workspace switch, maximize/minimize, open/close).
-- Свёрнутые окна скрыты на уровне сцены, но не unmapped на уровне протокола;
-  клиент продолжает жить и не получает frame callbacks.
+- Анимации есть только как механизм `on_frame` на объекте/типе; готовых
+  переходов для workspace switch/maximize/minimize/open-close в конфиге нет, их
+  нужно описывать в Lua. Анимации идут только в `--window`/`--drm` (в
+  `--compositor`/`--capture`/`--dump-frame` нет presentation loop).
+- Свёрнутые xdg-окна скрыты на уровне сцены и не получают frame callbacks —
+  это корректное поведение: compositor не может приказать xdg_toplevel
+  размапиться. `XDG_TOPLEVEL_STATE_SUSPENDED` (v6) — только advisory, не unmap.
+  X11-окна можно скрывать через `X11Surface::set_hidden`, это пока не подключено
+  к Lua-minimize.
 - Политика фокуса не формализована в AGENTS: текущее поведение задаёт
   `assets/default.lua`.
 - `wm.api_version = 1` есть, но внешних пользователей и гарантий стабильности

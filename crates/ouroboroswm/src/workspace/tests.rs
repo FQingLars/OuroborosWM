@@ -1726,3 +1726,127 @@ fn inspector_undo_limit_is_configurable_and_bounded() {
     assert_eq!(undo_limit_from(Some("32")), 32);
     assert_eq!(undo_limit_from(Some("999999")), 10_000);
 }
+
+fn ticker_source(handler: &str) -> String {
+    format!(
+        r##"
+        function ui()
+            wm.type("ticker", {{
+                attributes = {{
+                    {{ name = "phase", kind = "float", default = 0 }},
+                }},
+                on_frame = {handler},
+            }})
+            wm.spawn("ticker", nil, {{
+                name = "ticker",
+                rect = {{ x = 0, y = 0, width = 10, height = 10 }},
+            }})
+        end
+        function layout(ctx) return {{}} end
+    "##
+    )
+}
+
+fn ticker_phase(workspace: &Workspace, name: &str) -> f64 {
+    let object = workspace
+        .tree
+        .preorder()
+        .into_iter()
+        .find(|id| workspace.object_name(*id) == Some(name))
+        .unwrap();
+    workspace
+        .styles
+        .effective(object)
+        .unwrap()
+        .get("phase")
+        .and_then(serde_json::Value::as_f64)
+        .unwrap_or(-1.0)
+}
+
+#[test]
+fn on_frame_uses_real_elapsed_time_and_stops_when_idle() {
+    use std::time::{Duration, Instant};
+
+    let source = ticker_source(
+        r##"function(self, event)
+            local phase = (self.attributes.phase or 0) + event.dt_ms
+            if phase >= 60 then
+                return { stop = true, set = { phase = phase } }
+            end
+            return { set = { phase = phase } }
+        end"##,
+    );
+    let mut workspace = Workspace::with_layout(&desktop(), &source).unwrap();
+    assert!(workspace.animations_active());
+
+    let start = Instant::now();
+    assert!(workspace.tick_frame(start));
+    assert_eq!(ticker_phase(&workspace, "ticker"), 0.0);
+    assert!(workspace.tick_frame(start + Duration::from_millis(20)));
+    assert_eq!(ticker_phase(&workspace, "ticker"), 20.0);
+    assert!(workspace.tick_frame(start + Duration::from_millis(50)));
+    assert_eq!(ticker_phase(&workspace, "ticker"), 50.0);
+    assert!(workspace.tick_frame(start + Duration::from_millis(80)));
+    assert_eq!(ticker_phase(&workspace, "ticker"), 80.0);
+    assert!(!workspace.animations_active());
+    assert!(!workspace.tick_frame(start + Duration::from_millis(200)));
+    assert_eq!(ticker_phase(&workspace, "ticker"), 80.0);
+}
+
+#[test]
+fn on_frame_false_runs_once_and_does_not_rearm() {
+    use std::time::{Duration, Instant};
+
+    let source = ticker_source(
+        r##"function(self, event)
+            return { stop = true, set = { phase = (self.attributes.phase or 0) + 1 } }
+        end"##,
+    );
+    let mut workspace = Workspace::with_layout(&desktop(), &source).unwrap();
+    let start = Instant::now();
+
+    assert!(workspace.tick_frame(start));
+    assert_eq!(ticker_phase(&workspace, "ticker"), 1.0);
+    assert!(!workspace.animations_active());
+    assert!(!workspace.tick_frame(start + Duration::from_millis(16)));
+    assert_eq!(ticker_phase(&workspace, "ticker"), 1.0);
+}
+
+#[test]
+fn on_frame_errors_isolate_to_the_failing_object() {
+    use std::time::{Duration, Instant};
+
+    let source = r##"
+        function ui()
+            wm.type("ticker", {
+                attributes = {
+                    { name = "phase", kind = "float", default = 0 },
+                },
+            })
+            wm.spawn("ticker", nil, {
+                name = "bad",
+                rect = { x = 0, y = 0, width = 10, height = 10 },
+                on_frame = function(self, event) error("frame boom") end,
+            })
+            wm.spawn("ticker", nil, {
+                name = "good",
+                rect = { x = 0, y = 12, width = 10, height = 10 },
+                on_frame = function(self, event)
+                    return { set = { phase = (self.attributes.phase or 0) + event.dt_ms } }
+                end,
+            })
+        end
+        function layout(ctx) return {} end
+    "##;
+    let mut workspace = Workspace::with_layout(&desktop(), source).unwrap();
+    let start = Instant::now();
+
+    assert!(workspace.tick_frame(start));
+    assert_eq!(ticker_phase(&workspace, "bad"), 0.0);
+    assert_eq!(ticker_phase(&workspace, "good"), 0.0);
+    assert!(workspace.animations_active());
+
+    assert!(workspace.tick_frame(start + Duration::from_millis(16)));
+    assert_eq!(ticker_phase(&workspace, "bad"), 0.0);
+    assert_eq!(ticker_phase(&workspace, "good"), 16.0);
+}

@@ -14,8 +14,8 @@ use ouroboroswm_style::{Layer, Selector};
 use serde_json::Value as JsonValue;
 
 use crate::behavior::{
-    BehaviorMap, BehaviorNode, BehaviorOverride, UiMaterial, UiMaterialSpec, has_functions,
-    parse_behavior,
+    BehaviorMap, BehaviorNode, BehaviorOverride, EventKind, UiMaterial, UiMaterialSpec,
+    has_functions, parse_behavior,
 };
 use crate::{BehaviorRuntime, StyleMeta, StyleRuntime, UiError};
 
@@ -195,6 +195,11 @@ impl UiBuilder {
                 if !has_functions(&behavior) {
                     return Err(lua_error(
                         "global behavior declares no draw or event handlers",
+                    ));
+                }
+                if behavior.handlers.contains_key(&EventKind::Frame) {
+                    return Err(lua_error(
+                        "global behavior cannot declare on_frame; use wm.type/wm.spawn",
                     ));
                 }
                 merge_behavior(&mut self.global, behavior);
