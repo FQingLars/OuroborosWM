@@ -4,6 +4,7 @@ use std::os::fd::OwnedFd;
 
 use smithay::input::dnd::{DnDGrab, GrabType, Source};
 use smithay::input::pointer::{Focus, GrabStartData};
+use smithay::input::touch::GrabStartData as TouchGrabStartData;
 use smithay::reexports::wayland_server::Resource;
 use smithay::wayland::selection::data_device::{
     DataDeviceHandler, DataDeviceState, SelectionRequestError as DataSelectionRequestError,
@@ -85,25 +86,46 @@ impl WaylandDndGrabHandler for State {
         serial: Serial,
         type_: GrabType,
     ) {
-        if type_ != GrabType::Pointer {
-            // Touch input is not wired into the compositor yet. Cancel instead
-            // of starting a pointer grab for a touch drag.
-            source.cancel();
-            return;
+        match type_ {
+            GrabType::Pointer => {
+                let Some(pointer) = seat.get_pointer() else {
+                    source.cancel();
+                    return;
+                };
+                let location = pointer.current_location();
+                let focus = pointer.current_focus().map(|focus| (focus, location));
+                let start_data = GrabStartData {
+                    focus,
+                    button: 0x110,
+                    location,
+                };
+                let grab =
+                    DnDGrab::new_pointer(&self.display_handle, start_data, source, seat.clone());
+                pointer.set_grab(self, grab, serial, Focus::Keep);
+            }
+            GrabType::Touch => {
+                // A touch drag starts from the touch point that is still down.
+                // Smithay exposes the grab's start data (first contact of the
+                // gesture) rather than every point's latest down; for a
+                // one-finger drag that is the same point.
+                let Some(touch) = seat.get_touch() else {
+                    source.cancel();
+                    return;
+                };
+                let Some(start) = touch.grab_start_data() else {
+                    source.cancel();
+                    return;
+                };
+                let start_data = TouchGrabStartData {
+                    focus: start.focus,
+                    slot: start.slot,
+                    location: start.location,
+                };
+                let grab =
+                    DnDGrab::new_touch(&self.display_handle, start_data, source, seat.clone());
+                touch.set_grab(self, grab, serial);
+            }
         }
-        let Some(pointer) = seat.get_pointer() else {
-            source.cancel();
-            return;
-        };
-        let location = pointer.current_location();
-        let focus = pointer.current_focus().map(|focus| (focus, location));
-        let start_data = GrabStartData {
-            focus,
-            button: 0x110,
-            location,
-        };
-        let grab = DnDGrab::new_pointer(&self.display_handle, start_data, source, seat.clone());
-        pointer.set_grab(self, grab, serial, Focus::Keep);
         self.dnd_icon = icon;
         self.dnd_icon_frame = None;
         self.mark_dirty();

@@ -326,8 +326,11 @@ popup grab имеет приоритет. IME реализован: `zwp_text_in
   keyboard focus проходит через `sync_selection_focus`: клиент получает
   clipboard/primary focus, X11-таргет его очищает. Smithay сам отклоняет
   `set_selection` от нефокусированного клиента. Wayland-DnD стартует
-  `DnDGrab` для `GrabType::Pointer`; `FocusTarget::DndFocus` делегирует в
-  `WlSurface`/`X11Surface` через `SceneOfferData`. Touch-DnD отменяется.
+  `DnDGrab` для `GrabType::Pointer`; touch-DnD использует `DnDGrab::new_touch`
+  с `TouchGrabStartData`; `FocusTarget::DndFocus` делегирует в
+  `WlSurface`/`X11Surface` через `SceneOfferData`. Touch-события libinput идут
+  через `TouchHandle<State>` (`touch_down/motion/up/cancel/frame`), координаты
+  уже logical; DnD-иконка пока привязана к `state.cursor`, а не к пальцу.
   Иконка drag'а рисуется из shm-кадра (`State.dnd_icon`/`dnd_icon_frame`);
   зарегистрированы `wlr_data_control` и `ext_data_control`. X11↔Wayland
   clipboard/primary-мост живёт в `xwayland/selection.rs` +

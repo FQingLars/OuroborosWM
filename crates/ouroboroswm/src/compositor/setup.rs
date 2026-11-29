@@ -141,6 +141,7 @@ impl Protocol {
         let mut seat = seat_state.new_wl_seat(&dh, "seat0");
         let keyboard = seat.add_keyboard(XkbConfig::default(), 200, 25)?;
         let pointer = seat.add_pointer();
+        let touch = seat.add_touch();
 
         let state = State {
             compositor_state,
@@ -152,6 +153,7 @@ impl Protocol {
             seat,
             keyboard,
             pointer,
+            touch,
             workspace,
             outputs: output_entries,
             windows: HashMap::new(),

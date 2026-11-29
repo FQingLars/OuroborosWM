@@ -1,4 +1,4 @@
-use super::geometry::topmost_object;
+use super::geometry::{surface_origin, topmost_object};
 use super::{
     ActiveConstraint, ConstraintKind, FocusState, OutputInfo, PointerMotion, Protocol,
     apply_layer_attributes, confine_local, constraint_motion, copy_shm, global_bounds,
@@ -524,6 +524,16 @@ fn hit_test_prefers_the_topmost_window() {
         (2, Rect::new(0.0, 0.0, 100.0, 100.0), 0),
     ];
     assert_eq!(topmost_object(raised.into_iter(), 25.0, 25.0), Some(1));
+}
+
+#[test]
+fn touch_focus_origin_is_the_surface_top_left() {
+    let point = Point::<f64, Logical>::from((120.0, 80.0));
+    let local = Point::<f64, Logical>::from((20.0, 30.0));
+    assert_eq!(
+        surface_origin(point, local),
+        Point::<f64, Logical>::from((100.0, 50.0))
+    );
 }
 
 #[test]

@@ -5,7 +5,10 @@
 
 ## Clipboard / DnD
 
-- Touch-DnD отменяется: touch-ввода в композиторе нет.
+- Touch-DnD работает, но иконка drag'а рисуется у `state.cursor`, а не у пальца;
+  `TouchHandle::grab_start_data()` отдаёт первый контакт жеста, поэтому
+  multi-finger drag следует за первым слотом. Touch не синтезирует Lua
+  `pointer_down`/`click`: панель, workspace-bar и инспектор остаются pointer-only.
 - X11↔Wayland clipboard-мост поддерживает только текст; смерть Wayland-источника
   обнаруживается при следующем X11-чтении, а не сразу. X11-selection, уже
   существовавшая до старта XWM, не запрашивается (Smithay не даёт getter);
@@ -61,7 +64,7 @@
   `assets/default.lua`.
 - `wm.api_version = 1` есть, но внешних пользователей и гарантий стабильности
   Lua API пока нет.
-- Нет touch/tablet/stylus-ввода.
+- Нет tablet/stylus-ввода (`zwp_tablet_manager_v2` и tablet-pad не подключены).
 
 ## Config / Persistence
 

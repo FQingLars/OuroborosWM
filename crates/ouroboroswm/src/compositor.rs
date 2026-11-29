@@ -14,11 +14,15 @@ use std::time::{Duration, Instant, SystemTime};
 use ash::vk;
 use serde_json::json;
 
-use smithay::backend::input::{Axis, AxisSource, ButtonState, InputTime, KeyState};
+use smithay::backend::input::{Axis, AxisSource, ButtonState, InputTime, KeyState, TouchSlot};
 use smithay::backend::renderer::utils::on_commit_buffer_handler;
 use smithay::input::keyboard::{FilterResult, KeyboardHandle, KeyboardSource, Keycode, XkbConfig};
 use smithay::input::pointer::{
     AxisFrame, ButtonEvent, CursorImageStatus, MotionEvent, PointerHandle,
+};
+use smithay::input::touch::{
+    DownEvent as TouchDownEvent, MotionEvent as TouchMotionEvent, TouchHandle,
+    UpEvent as TouchUpEvent,
 };
 use smithay::input::{Seat, SeatHandler, SeatState};
 use smithay::output::{Mode, Output, PhysicalProperties, Scale, Subpixel};
@@ -489,6 +493,7 @@ pub(crate) struct State {
     seat: Seat<State>,
     keyboard: KeyboardHandle<State>,
     pointer: PointerHandle<State>,
+    touch: TouchHandle<State>,
     pub(crate) workspace: Workspace,
     /// Physical outputs as viewports into the shared global desktop.
     pub(crate) outputs: Vec<OutputEntry>,

@@ -9,6 +9,7 @@ use std::path::Path;
 
 use input::event::keyboard::{KeyState, KeyboardEvent, KeyboardEventTrait};
 use input::event::pointer::{Axis, ButtonState, PointerEvent, PointerScrollEvent};
+use input::event::touch::{TouchEvent, TouchEventPosition, TouchEventSlot};
 use input::{Libinput, LibinputInterface};
 use rustix::fs::OFlags;
 
@@ -29,6 +30,17 @@ pub enum InputEvent {
     Button { code: u32, pressed: bool },
     /// Scroll values as reported by libinput.
     Axis { horizontal: f64, vertical: f64 },
+    /// Touch contact placed at desktop logical coordinates. `slot` is the
+    /// libinput slot id, or `-1` for single-touch devices.
+    TouchDown { slot: i32, x: f64, y: f64 },
+    /// Existing touch contact moved to desktop logical coordinates.
+    TouchMotion { slot: i32, x: f64, y: f64 },
+    /// Touch contact lifted. `slot` is the libinput slot id, or `-1`.
+    TouchUp { slot: i32 },
+    /// libinput cancelled the active touch stream (e.g. palm rejection).
+    TouchCancel,
+    /// End of one libinput touch event batch.
+    TouchFrame,
 }
 
 /// A libinput context backed by udev and direct `open(2)` calls.
@@ -98,6 +110,24 @@ impl LibinputPump {
                     }
                     _ => {}
                 },
+                input::Event::Touch(touch) => match touch {
+                    TouchEvent::Down(down) => events.push(InputEvent::TouchDown {
+                        slot: touch_slot_id(down.slot()),
+                        x: down.x_transformed(width),
+                        y: down.y_transformed(height),
+                    }),
+                    TouchEvent::Motion(motion) => events.push(InputEvent::TouchMotion {
+                        slot: touch_slot_id(motion.slot()),
+                        x: motion.x_transformed(width),
+                        y: motion.y_transformed(height),
+                    }),
+                    TouchEvent::Up(up) => events.push(InputEvent::TouchUp {
+                        slot: touch_slot_id(up.slot()),
+                    }),
+                    TouchEvent::Cancel(_) => events.push(InputEvent::TouchCancel),
+                    TouchEvent::Frame(_) => events.push(InputEvent::TouchFrame),
+                    _ => {}
+                },
                 _ => {}
             }
         }
@@ -113,6 +143,12 @@ impl LibinputPump {
     pub fn resume(&mut self) -> Result<(), Error> {
         self.context.resume().map_err(|()| Error::InputResume)
     }
+}
+
+/// libinput reports `None` for devices without kernel touch slots; the
+/// compositor uses `-1` as the single-touch sentinel.
+fn touch_slot_id(slot: Option<u32>) -> i32 {
+    slot.and_then(|slot| i32::try_from(slot).ok()).unwrap_or(-1)
 }
 
 fn scroll_event(event: &impl PointerScrollEvent) -> InputEvent {
@@ -136,5 +172,17 @@ impl LibinputInterface for SessionInterface {
 
     fn close_restricted(&mut self, fd: OwnedFd) {
         self.session.close(fd);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::touch_slot_id;
+
+    #[test]
+    fn touch_slots_keep_libinput_ids_and_use_minus_one_for_none() {
+        assert_eq!(touch_slot_id(None), -1);
+        assert_eq!(touch_slot_id(Some(0)), 0);
+        assert_eq!(touch_slot_id(Some(7)), 7);
     }
 }

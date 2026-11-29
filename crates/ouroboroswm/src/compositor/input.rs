@@ -500,6 +500,78 @@ impl Protocol {
         pointer.frame(&mut self.state);
     }
 
+    /// Places a touch point on the topmost client surface under `(x, y)`.
+    ///
+    /// Focus is derived exactly like the pointer path, but keyboard focus only
+    /// follows an object Lua already focused: touch does not move window policy
+    /// into Rust. A touch down outside every client surface still reaches the
+    /// touch handle, so an active drag-and-drop grab keeps tracking it.
+    pub(crate) fn touch_down(&mut self, slot: i32, x: f64, y: f64) {
+        self.mark_dirty();
+        let hit = self.state.touch_target_at(x, y);
+        let serial = self.next_serial();
+        if let Some((object, target, _)) = &hit
+            && touch_should_set_keyboard_focus(&self.state, *object)
+        {
+            self.state.set_keyboard_focus(Some(target.clone()), serial);
+        }
+        let event = TouchDownEvent {
+            slot: touch_slot(slot),
+            location: Point::<f64, Logical>::from((x, y)),
+            serial,
+            time: InputTime::now(),
+        };
+        let focus = hit.map(|(_, target, origin)| (target, origin));
+        let touch = self.state.touch.clone();
+        touch.down(&mut self.state, focus, &event);
+    }
+
+    /// Moves an active touch point.
+    ///
+    /// Smithay only updates the point's focused surface on `down`; the focus
+    /// passed here is what a drag-and-drop grab uses to find drop targets, so it
+    /// is forwarded even when no client surface is under the point.
+    pub(crate) fn touch_motion(&mut self, slot: i32, x: f64, y: f64) {
+        self.mark_dirty();
+        let focus = self
+            .state
+            .touch_target_at(x, y)
+            .map(|(_, target, origin)| (target, origin));
+        let event = TouchMotionEvent {
+            slot: touch_slot(slot),
+            location: Point::<f64, Logical>::from((x, y)),
+            time: InputTime::now(),
+        };
+        let touch = self.state.touch.clone();
+        touch.motion(&mut self.state, focus, &event);
+    }
+
+    /// Lifts a touch point.
+    pub(crate) fn touch_up(&mut self, slot: i32) {
+        self.mark_dirty();
+        let event = TouchUpEvent {
+            slot: touch_slot(slot),
+            serial: self.next_serial(),
+            time: InputTime::now(),
+        };
+        let touch = self.state.touch.clone();
+        touch.up(&mut self.state, &event);
+    }
+
+    /// Cancels every active touch point.
+    pub(crate) fn touch_cancel(&mut self) {
+        self.mark_dirty();
+        let touch = self.state.touch.clone();
+        touch.cancel(&mut self.state);
+    }
+
+    /// Ends one libinput touch event batch.
+    pub(crate) fn touch_frame(&mut self) {
+        self.mark_dirty();
+        let touch = self.state.touch.clone();
+        touch.frame(&mut self.state);
+    }
+
     /// Sends a wheel axis frame to the focused client.
     pub(crate) fn pointer_axis(&mut self, horizontal: f64, vertical: f64) {
         self.mark_dirty();
@@ -518,5 +590,76 @@ impl Protocol {
         let pointer = self.state.pointer.clone();
         pointer.axis(&mut self.state, frame);
         pointer.frame(&mut self.state);
+    }
+}
+
+/// Whether a touch down on `object` may move keyboard focus.
+///
+/// Client windows follow only an existing tree focus (Lua owns focus/raise);
+/// layer surfaces keep their existing click-focus policy.
+pub(super) fn touch_should_set_keyboard_focus(state: &State, object: ObjectId) -> bool {
+    if state.workspace.is_window_object(object) {
+        state.workspace.tree.focused() == Some(object)
+    } else {
+        state.accepts_click_focus(object)
+    }
+}
+
+/// Converts the backend's `-1` single-touch sentinel into Smithay's slot.
+fn touch_slot(slot: i32) -> TouchSlot {
+    TouchSlot::from(u32::try_from(slot).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{touch_should_set_keyboard_focus, touch_slot};
+    use crate::compositor::{Protocol, State};
+    use ouroboroswm_core::Rect;
+    use smithay::backend::input::TouchSlot;
+
+    fn test_protocol() -> Protocol {
+        let desktop = crate::workspace::DesktopConfig {
+            name: "test".to_owned(),
+            width: 320.0,
+            height: 240.0,
+            panel_height: 24.0,
+            background: "#000000".to_owned(),
+            panel_background: "#111111".to_owned(),
+            panel_foreground: "#ffffff".to_owned(),
+            focus_border: "#89b4fa".to_owned(),
+            focus_width: 2.0,
+            scale: 1.0,
+            output_scales: std::collections::BTreeMap::new(),
+        };
+        Protocol::new(&desktop, false).unwrap()
+    }
+
+    #[test]
+    fn touch_slots_map_minus_one_to_smithays_untracked_slot() {
+        assert_eq!(touch_slot(3), TouchSlot::from(Some(3)));
+        assert_eq!(touch_slot(0), TouchSlot::from(Some(0)));
+        assert_eq!(touch_slot(-1), TouchSlot::from(None));
+    }
+
+    #[test]
+    fn touch_keyboard_focus_follows_the_existing_tree_focus() {
+        let mut protocol = test_protocol();
+        let state: &mut State = &mut protocol.state;
+        let window = state
+            .workspace
+            .shell
+            .spawn_window(
+                &mut state.workspace.tree,
+                Some(state.workspace.root),
+                Rect::new(16.0, 16.0, 120.0, 80.0),
+            )
+            .unwrap();
+        assert!(state.workspace.is_window_object(window));
+
+        state.workspace.tree.set_focus(None).unwrap();
+        assert!(!touch_should_set_keyboard_focus(state, window));
+
+        state.workspace.tree.set_focus(Some(window)).unwrap();
+        assert!(touch_should_set_keyboard_focus(state, window));
     }
 }

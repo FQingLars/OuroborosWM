@@ -596,6 +596,17 @@ impl DrmApp {
                 horizontal,
                 vertical,
             } => self.protocol.pointer_axis(horizontal, vertical),
+            InputEvent::TouchDown { slot, x, y } => {
+                let (x, y) = self.clamp_cursor(x, y);
+                self.protocol.touch_down(slot, x, y);
+            }
+            InputEvent::TouchMotion { slot, x, y } => {
+                let (x, y) = self.clamp_cursor(x, y);
+                self.protocol.touch_motion(slot, x, y);
+            }
+            InputEvent::TouchUp { slot } => self.protocol.touch_up(slot),
+            InputEvent::TouchCancel => self.protocol.touch_cancel(),
+            InputEvent::TouchFrame => self.protocol.touch_frame(),
         }
     }
 
