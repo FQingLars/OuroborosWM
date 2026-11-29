@@ -167,6 +167,7 @@ impl Protocol {
             workspace,
             outputs: output_entries,
             windows: HashMap::new(),
+            subsurfaces: HashMap::new(),
             configured_windows: HashMap::new(),
             layers: HashMap::new(),
             toplevels: HashMap::new(),

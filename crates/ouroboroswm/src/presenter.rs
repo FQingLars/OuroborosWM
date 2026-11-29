@@ -8,16 +8,17 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::time::{Duration, Instant};
 
-use ouroboroswm_core::{ObjectId, Rect};
+use ouroboroswm_core::Rect;
 use ouroboroswm_renderer::{
     Color, DamageTracker, DrawCommand, Scene, SceneRenderer, Swapchain, TextureId, VulkanContext,
     VulkanError,
 };
+use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 
 use crate::compositor::Protocol;
 use crate::cursor;
 use crate::screencopy::{capture_bounds, deliver_frame, render_capture};
-use crate::workspace::{DesktopConfig, WindowDraw, quad};
+use crate::workspace::{ChildDraw, DesktopConfig, WindowDraw, quad};
 
 /// Scene plus the outputs that need a new frame.
 pub(crate) struct PreparedFrame {
@@ -73,7 +74,9 @@ struct CursorMeta {
 }
 
 pub(crate) struct Presenter {
-    textures: HashMap<ObjectId, TextureId>,
+    /// Uploaded client buffers keyed by the surface that committed them: the
+    /// toplevel itself and every subsurface of its tree.
+    textures: HashMap<WlSurface, TextureId>,
     dnd_texture: Option<TextureId>,
     cursor_texture: Option<TextureId>,
     cursor_meta: Option<CursorMeta>,
@@ -260,13 +263,16 @@ impl Presenter {
     }
 
     /// Drains `State::pending` into GPU textures, replacing the previous frame
-    /// of the same object.
+    /// of the same surface (toplevel or subsurface).
     pub(crate) fn upload_pending(
         &mut self,
         renderer: &mut SceneRenderer<'_>,
         protocol: &mut Protocol,
     ) {
         for frame in protocol.state.pending.drain(..) {
+            let Some(surface) = frame.surface.clone() else {
+                continue;
+            };
             match renderer.textures_mut().upload(
                 frame.width,
                 frame.height,
@@ -274,11 +280,32 @@ impl Presenter {
                 &frame.pixels,
             ) {
                 Ok(texture) => {
-                    if let Some(old) = self.textures.insert(frame.object, texture) {
+                    if let Some(old) = self.textures.insert(surface, texture) {
                         renderer.textures_mut().remove(old);
                     }
                 }
                 Err(error) => eprintln!("cannot upload client frame: {error}"),
+            }
+        }
+    }
+
+    /// Removes textures for surfaces that no longer belong to a window tree:
+    /// destroyed toplevels/popups/layers and destroyed subsurfaces. Hot reload
+    /// keeps the protocol surfaces, so their textures stay valid; frontends
+    /// clear all handles only when the renderer itself is recreated.
+    fn prune_textures(&mut self, renderer: &mut SceneRenderer<'_>, protocol: &Protocol) {
+        let state = &protocol.state;
+        let dead: Vec<WlSurface> = self
+            .textures
+            .keys()
+            .filter(|surface| {
+                !state.windows.contains_key(*surface) && !state.subsurfaces.contains_key(*surface)
+            })
+            .cloned()
+            .collect();
+        for surface in dead {
+            if let Some(texture) = self.textures.remove(&surface) {
+                renderer.textures_mut().remove(texture);
             }
         }
     }
@@ -321,6 +348,7 @@ impl Presenter {
         };
         let scale = desktop.scale.max(f64::EPSILON) as f32;
         scene.push(DrawCommand::Texture {
+            source: None,
             rect: Rect::new(
                 protocol.state.cursor.0 as f32,
                 protocol.state.cursor.1 as f32,
@@ -339,17 +367,50 @@ impl Presenter {
     /// `overlay_cursor = 0` never contains the cursor even though the presented
     /// scene does.
     fn build_scene(
-        &self,
+        &mut self,
         renderer: &mut SceneRenderer<'_>,
         protocol: &mut Protocol,
         desktop: &DesktopConfig,
     ) -> Result<Scene, Box<dyn Error>> {
-        let windows: Vec<WindowDraw> = protocol
-            .state
-            .windows
-            .values()
-            .map(|object| WindowDraw::new(*object, self.textures.get(object).copied()))
-            .collect();
+        // `build_scene` is also used by screencopy without a preceding
+        // `prepare`, so drop orphaned textures here rather than only in the
+        // regular frame path.
+        self.prune_textures(renderer, protocol);
+        let windows: Vec<WindowDraw> = {
+            let state = &protocol.state;
+            let textures = renderer.textures();
+            state
+                .windows
+                .iter()
+                .map(|(surface, object)| {
+                    let texture = self.textures.get(surface).copied();
+                    let buffer_size = texture.and_then(|texture| textures.texture_size(texture));
+                    let geometry = state.window_geometry(surface);
+                    let scale = state.surface_buffer_scale(surface);
+                    let children = state
+                        .child_surfaces(surface)
+                        .into_iter()
+                        .filter_map(|child| {
+                            let texture = self.textures.get(&child.surface).copied()?;
+                            let buffer_size = textures.texture_size(texture)?;
+                            Some(ChildDraw {
+                                texture,
+                                buffer_size,
+                                offset: child.offset,
+                            })
+                        })
+                        .collect();
+                    WindowDraw {
+                        object: *object,
+                        texture,
+                        buffer_size,
+                        geometry,
+                        scale,
+                        children,
+                    }
+                })
+                .collect()
+        };
         protocol.state.workspace.ensure_materials(renderer)?;
         protocol.state.workspace.ensure_images(renderer)?;
         protocol
@@ -426,6 +487,7 @@ impl Presenter {
         if let (Some(texture), Some(meta)) = (self.cursor_texture, self.cursor_meta) {
             let scale = desktop.scale.max(f64::EPSILON) as f32;
             scene.push(DrawCommand::Texture {
+                source: None,
                 rect: Rect::new(
                     x as f32 - meta.hotspot_x / scale,
                     y as f32 - meta.hotspot_y / scale,

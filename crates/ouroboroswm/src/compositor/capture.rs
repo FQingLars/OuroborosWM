@@ -30,6 +30,7 @@ pub(super) fn capture_buffer(state: &mut State, surface: &WlSurface, object: Obj
     };
     state.pending.push(ShmFrame {
         object,
+        surface: Some(surface.clone()),
         width: copied.width,
         height: copied.height,
         format: copied.format,
@@ -71,6 +72,10 @@ pub(super) fn take_shm_frame(surface: &WlSurface) -> Option<CopiedShm> {
 
 pub(crate) struct ShmFrame {
     pub(crate) object: ObjectId,
+    /// Surface that committed the buffer. Root windows are keyed by the same
+    /// surface stored in `State::windows`; child surfaces are keyed by their
+    /// own `WlSurface`. `None` is only used by synthetic capture frames.
+    pub(crate) surface: Option<WlSurface>,
     pub(crate) width: u32,
     pub(crate) height: u32,
     pub(crate) format: vk::Format,

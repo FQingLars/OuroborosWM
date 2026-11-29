@@ -516,6 +516,7 @@ fn render_capture_places_the_shm_texture_inside_the_window() {
     workspace.refresh_styles().unwrap();
     let frame = super::ShmFrame {
         object: window,
+        surface: None,
         width: 2,
         height: 2,
         format: vk::Format::B8G8R8A8_UNORM,

@@ -128,7 +128,23 @@ pub fn run(
         protocol.poll_xwayland();
 
         if let Some(path) = capture {
-            if let Some(frame) = protocol.state.pending.pop() {
+            // Prefer a root-window commit: a child-only frame carries the
+            // subsurface buffer and would be stretched into the window rect by
+            // the single-surface debug path. Fall back to whatever is queued.
+            let root_index = {
+                let state = &protocol.state;
+                let windows = &state.windows;
+                state.pending.iter().rposition(|frame| {
+                    frame
+                        .surface
+                        .as_ref()
+                        .is_some_and(|surface| windows.contains_key(surface))
+                })
+            };
+            let frame = root_index
+                .map(|index| protocol.state.pending.remove(index))
+                .or_else(|| protocol.state.pending.pop());
+            if let Some(frame) = frame {
                 captured = Some(frame);
                 capture_deadline.get_or_insert_with(|| Instant::now() + Duration::from_millis(400));
             }
@@ -393,7 +409,7 @@ impl Protocol {
         let mut seen = HashSet::new();
         let mut kept = Vec::with_capacity(self.state.pending.len());
         for frame in self.state.pending.drain(..).rev() {
-            if seen.insert(frame.object) {
+            if seen.insert((frame.object, frame.surface.clone())) {
                 kept.push(frame);
             }
         }
@@ -530,6 +546,7 @@ mod reload;
 mod scale;
 mod selection;
 mod setup;
+mod subsurface;
 mod tablet;
 
 use self::capture::*;
@@ -539,6 +556,7 @@ use self::layers::*;
 use self::popup::*;
 use self::scale::*;
 use self::selection::{capture_dnd_icon, sync_selection_focus};
+use self::subsurface::*;
 
 pub(crate) struct State {
     compositor_state: CompositorState,
@@ -563,6 +581,8 @@ pub(crate) struct State {
     /// Physical outputs as viewports into the shared global desktop.
     pub(crate) outputs: Vec<OutputEntry>,
     pub(crate) windows: HashMap<WlSurface, ObjectId>,
+    /// `wl_subsurface` children that are not scene objects.
+    pub(crate) subsurfaces: HashMap<WlSurface, SubsurfaceRecord>,
     /// Last configure sent to each client window. `Activated`/`Suspended`
     /// differences are included so a same-size show/hide still sends one.
     pub(crate) configured_windows: HashMap<ObjectId, configure::WindowConfigure>,

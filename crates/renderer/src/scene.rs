@@ -219,13 +219,15 @@ impl<'a> SceneRenderer<'a> {
                 }
                 DrawCommand::Texture {
                     rect,
+                    source,
                     texture,
                     tint,
                     ..
                 } => {
                     let descriptor_set = self.textures.descriptor_set(texture)?;
+                    let uv = texture_uv(source, self.textures.texture_size(texture));
                     let mut vertices = Vec::new();
-                    push_quad(&mut vertices, rect, tint, width, height);
+                    push_textured_quad(&mut vertices, rect, uv, tint, width, height);
                     if vertices.is_empty() {
                         continue;
                     }
@@ -382,6 +384,32 @@ fn push_quad(vertices: &mut Vec<Vertex>, rect: Rect, color: Color, width: u32, h
     push_textured_quad(vertices, rect, [0.0, 0.0, 1.0, 1.0], color, width, height);
 }
 
+/// Normalizes a texture-pixel source rectangle into the `[u0, v0, u1, v1]`
+/// range. A missing, empty, non-finite or out-of-range source falls back to the
+/// whole texture, and a known texture size clamps the rectangle to its bounds.
+fn texture_uv(source: Option<Rect>, size: Option<(u32, u32)>) -> [f32; 4] {
+    let full = [0.0, 0.0, 1.0, 1.0];
+    let Some(source) = source else {
+        return full;
+    };
+    let Some((width, height)) = size else {
+        return full;
+    };
+    if width == 0 || height == 0 || !source.is_finite() || source.is_empty() {
+        return full;
+    }
+    let width = width as f32;
+    let height = height as f32;
+    let left = source.x.clamp(0.0, width);
+    let top = source.y.clamp(0.0, height);
+    let right = (source.x + source.width).clamp(0.0, width);
+    let bottom = (source.y + source.height).clamp(0.0, height);
+    if right <= left || bottom <= top {
+        return full;
+    }
+    [left / width, top / height, right / width, bottom / height]
+}
+
 fn push_textured_quad(
     vertices: &mut Vec<Vertex>,
     rect: Rect,
@@ -422,7 +450,7 @@ fn push_textured_quad(
 
 #[cfg(test)]
 mod tests {
-    use super::SceneRenderer;
+    use super::{SceneRenderer, texture_uv};
     use crate::{
         Color, DrawCommand, MaterialId, OffscreenTarget, Scene, TextureId, Vertex, VulkanContext,
         VulkanError,
@@ -709,6 +737,7 @@ mod tests {
 
         let mut scene = Scene::new();
         scene.push(DrawCommand::Texture {
+            source: None,
             rect: Rect::new(0.0, 0.0, 16.0, 16.0),
             texture,
             tint: Color::WHITE,
@@ -1229,6 +1258,7 @@ mod tests {
         let texture = checker_texture(&mut renderer);
         let mut scene = Scene::new();
         scene.push(DrawCommand::Texture {
+            source: None,
             rect: Rect::new(0.0, 0.0, 4.0, 4.0),
             texture,
             tint: Color::WHITE,
@@ -1239,6 +1269,62 @@ mod tests {
         assert_rgba(frame.pixel_rgba(2, 1).unwrap(), [0, 255, 0, 255], 1);
         assert_rgba(frame.pixel_rgba(1, 2).unwrap(), [0, 0, 255, 255], 1);
         assert_rgba(frame.pixel_rgba(2, 2).unwrap(), [255, 255, 255, 255], 1);
+    }
+
+    #[test]
+    fn texture_source_rect_crops_instead_of_stretching() {
+        let Some(context) = context() else {
+            return;
+        };
+        let target = OffscreenTarget::new(&context, 8, 8, FORMAT).unwrap();
+        let mut renderer = SceneRenderer::new(&context, FORMAT).unwrap();
+        let texture = checker_texture(&mut renderer);
+        let mut scene = Scene::new();
+        // Only the right column (green top, white bottom) is sampled, and it
+        // fills the whole 4x4 destination: the left column must not appear.
+        scene.push(DrawCommand::Texture {
+            rect: Rect::new(0.0, 0.0, 4.0, 4.0),
+            source: Some(Rect::new(1.0, 0.0, 1.0, 2.0)),
+            texture,
+            tint: Color::WHITE,
+            z: 0,
+        });
+        let frame = renderer.render(&target, &scene, Color::BLACK).unwrap();
+        assert_rgba(frame.pixel_rgba(0, 0).unwrap(), [0, 255, 0, 255], 1);
+        assert_rgba(frame.pixel_rgba(3, 0).unwrap(), [0, 255, 0, 255], 1);
+        assert_rgba(frame.pixel_rgba(0, 3).unwrap(), [255, 255, 255, 255], 1);
+        assert_rgba(frame.pixel_rgba(3, 3).unwrap(), [255, 255, 255, 255], 1);
+    }
+
+    #[test]
+    fn texture_source_normalization_clamps_and_falls_back() {
+        assert_eq!(texture_uv(None, Some((10, 20))), [0.0, 0.0, 1.0, 1.0]);
+        assert_eq!(
+            texture_uv(Some(Rect::new(0.0, 0.0, 10.0, 20.0)), Some((10, 20))),
+            [0.0, 0.0, 1.0, 1.0]
+        );
+        // Out-of-bounds parts are clamped, an entirely outside rect falls back.
+        assert_eq!(
+            texture_uv(Some(Rect::new(-5.0, 10.0, 10.0, 20.0)), Some((10, 20))),
+            [0.0, 0.5, 0.5, 1.0]
+        );
+        assert_eq!(
+            texture_uv(Some(Rect::new(50.0, 0.0, 10.0, 10.0)), Some((10, 20))),
+            [0.0, 0.0, 1.0, 1.0]
+        );
+        // Unknown texture size, empty and non-finite rects use the full texture.
+        assert_eq!(
+            texture_uv(Some(Rect::new(1.0, 1.0, 2.0, 2.0)), None),
+            [0.0, 0.0, 1.0, 1.0]
+        );
+        assert_eq!(
+            texture_uv(Some(Rect::new(1.0, 1.0, 0.0, 2.0)), Some((10, 20))),
+            [0.0, 0.0, 1.0, 1.0]
+        );
+        assert_eq!(
+            texture_uv(Some(Rect::new(f32::NAN, 0.0, 2.0, 2.0)), Some((10, 20))),
+            [0.0, 0.0, 1.0, 1.0]
+        );
     }
 
     #[test]
@@ -1257,6 +1343,7 @@ mod tests {
             0,
         ));
         scene.push(DrawCommand::Texture {
+            source: None,
             rect: Rect::new(0.0, 0.0, 4.0, 4.0),
             texture,
             tint: Color::WHITE,
@@ -1268,6 +1355,7 @@ mod tests {
 
         let mut scene = Scene::new();
         scene.push(DrawCommand::Texture {
+            source: None,
             rect: Rect::new(0.0, 0.0, 8.0, 8.0),
             texture,
             tint: Color::WHITE,
@@ -1292,6 +1380,7 @@ mod tests {
         let texture = checker_texture(&mut renderer);
         let mut scene = Scene::new();
         scene.push(DrawCommand::Texture {
+            source: None,
             rect: Rect::new(0.0, 0.0, 8.0, 8.0),
             texture,
             tint: Color::from_rgba8(128, 128, 128, 255),
@@ -1310,6 +1399,7 @@ mod tests {
         let renderer = SceneRenderer::new(&context, FORMAT).unwrap();
         let mut scene = Scene::new();
         scene.push(DrawCommand::Texture {
+            source: None,
             rect: Rect::new(0.0, 0.0, 8.0, 8.0),
             texture: TextureId::from_raw(999),
             tint: Color::WHITE,

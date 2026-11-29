@@ -41,6 +41,7 @@ const DEFAULT_LAYOUT: &str = include_str!("../../../../assets/default.lua");
 
 mod inspector;
 mod scene_builder;
+mod surface;
 #[cfg(test)]
 mod tests;
 
@@ -55,7 +56,8 @@ pub(crate) use self::inspector::{parse_edit_value, undo_limit_from};
 pub(crate) use self::scene_builder::borders;
 #[cfg(test)]
 pub(crate) use self::scene_builder::window_title_rect;
-pub use self::scene_builder::{Demo, WindowDraw, quad};
+pub use self::scene_builder::{ChildDraw, Demo, WindowDraw, quad};
+pub(crate) use self::surface::accumulate_offset;
 
 #[derive(Clone, Debug)]
 pub struct DesktopConfig {

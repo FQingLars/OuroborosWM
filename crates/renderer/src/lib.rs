@@ -550,8 +550,15 @@ pub enum DrawCommand {
         z: i32,
     },
     /// A rectangle sampled from an uploaded texture, tinted by `tint`.
+    ///
+    /// `source` optionally selects a sub-rectangle of the texture, in texture
+    /// pixels (top-left origin), which is stretched into `rect`. It is used to
+    /// crop client CSD shadow margins down to the surface's window geometry
+    /// instead of scaling the whole buffer into the window. `None` samples the
+    /// whole texture.
     Texture {
         rect: Rect,
+        source: Option<Rect>,
         texture: TextureId,
         tint: Color,
         z: i32,
@@ -648,11 +655,13 @@ impl Scene {
                 },
                 DrawCommand::Texture {
                     rect: source,
+                    source: uv,
                     texture,
                     tint,
                     z,
                 } => DrawCommand::Texture {
                     rect: rect(*source),
+                    source: *uv,
                     texture: *texture,
                     tint: *tint,
                     z: *z,
@@ -730,11 +739,13 @@ impl Scene {
                 },
                 DrawCommand::Texture {
                     rect: source,
+                    source: uv,
                     texture,
                     tint,
                     z,
                 } => DrawCommand::Texture {
                     rect: rect(*source),
+                    source: *uv,
                     texture: *texture,
                     tint: *tint,
                     z: *z,
@@ -1127,6 +1138,7 @@ mod tests {
             z: 2,
         });
         scene.push(DrawCommand::Texture {
+            source: None,
             rect: Rect::new(5.0, 6.0, 7.0, 8.0),
             texture,
             tint: Color::BLACK,
@@ -1165,6 +1177,7 @@ mod tests {
         assert_eq!(
             shifted.commands()[1],
             DrawCommand::Texture {
+                source: None,
                 rect: Rect::new(-95.0, 26.0, 7.0, 8.0),
                 texture,
                 tint: Color::BLACK,
@@ -1221,6 +1234,7 @@ mod tests {
             z: 2,
         });
         scene.push(DrawCommand::Texture {
+            source: None,
             rect: Rect::new(5.0, 6.0, 7.0, 8.0),
             texture,
             tint: Color::BLACK,
@@ -1249,6 +1263,7 @@ mod tests {
         assert_eq!(
             scaled.commands()[1],
             DrawCommand::Texture {
+                source: None,
                 rect: Rect::new(7.5, 9.0, 10.5, 12.0),
                 texture,
                 tint: Color::BLACK,

@@ -18,9 +18,21 @@ impl CompositorHandler for State {
             .compositor_state
     }
 
+    fn new_subsurface(&mut self, surface: &WlSurface, parent: &WlSurface) {
+        self.mark_dirty();
+        self.track_subsurface(surface, parent);
+    }
+
     fn commit(&mut self, surface: &WlSurface) {
         self.mark_dirty();
-        let object = self.windows.get(surface).copied();
+        // A committed child surface is not a scene object; resolve the owning
+        // toplevel/popup/layer through the parent chain so its buffer joins the
+        // same window draw list.
+        let root = self
+            .windows
+            .get(surface)
+            .copied()
+            .or_else(|| self.root_object_for_surface(surface));
         // `on_commit_buffer_handler` and `capture_buffer` consume the committed
         // buffer, so read the layer mapping transition first.
         let layer_buffer = self
@@ -29,13 +41,18 @@ impl CompositorHandler for State {
             .then(|| buffer_commit(surface));
         // `on_commit_buffer_handler` consumes `SurfaceAttributes::buffer`, so
         // the shm copy must happen first.
-        if let (true, Some(object)) = (self.copy_shm, object) {
+        if let (true, Some(object)) = (self.copy_shm, root) {
             capture_buffer(self, surface, object);
         }
         capture_dnd_icon(self, surface);
         on_commit_buffer_handler::<Self>(surface);
+        // Smithay invokes this handler only after the surface's cached state
+        // was applied: immediately for a desync subsurface, together with the
+        // parent commit for a sync one. Recording here therefore selects the
+        // protocol-visible position/state for both modes.
+        self.apply_subsurface_state(surface);
 
-        let Some(object) = object else {
+        let Some(object) = self.windows.get(surface).copied() else {
             return;
         };
         if let Some(layer_buffer) = layer_buffer {
@@ -95,6 +112,9 @@ impl CompositorHandler for State {
         // Smithay drops constraint data with the surface; drop our parallel
         // bookkeeping (including the frozen lock position) with it.
         self.constraints.remove(surface);
+        // Subsurface records are keyed by the child surface and must not
+        // survive it; descendants of a destroyed parent are dropped too.
+        self.forget_subsurface(surface);
         // Layer surfaces normally clean up in `layer_destroyed`; a client that
         // destroys the `wl_surface` first must not leave a stale mapping/object.
         if let Some(record) = self.layers.remove(surface) {
@@ -262,6 +282,7 @@ impl XdgShellHandler for State {
     fn toplevel_destroyed(&mut self, surface: ToplevelSurface) {
         self.mark_dirty();
         self.toplevels.remove(surface.wl_surface());
+        self.forget_subsurface(surface.wl_surface());
         if self
             .keyboard
             .current_focus()
@@ -278,6 +299,7 @@ impl XdgShellHandler for State {
 
     fn popup_destroyed(&mut self, surface: PopupSurface) {
         self.mark_dirty();
+        self.forget_subsurface(surface.wl_surface());
         if self
             .popup_grab
             .as_ref()
@@ -413,6 +435,7 @@ impl WlrLayerShellHandler for State {
     fn layer_destroyed(&mut self, surface: LayerSurface) {
         self.mark_dirty();
         let wl_surface = surface.wl_surface().clone();
+        self.forget_subsurface(&wl_surface);
         if self
             .popup_grab
             .as_ref()

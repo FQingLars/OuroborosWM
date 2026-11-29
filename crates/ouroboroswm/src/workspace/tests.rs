@@ -1298,6 +1298,119 @@ fn window_chrome_comes_from_lua_draw_not_a_special_scene_branch() {
 }
 
 #[test]
+fn a_csd_shadow_window_draws_its_cropped_geometry_and_child_content() {
+    use ouroboroswm_renderer::{DrawCommand, MaterialId, TextureId};
+
+    let mut workspace = super::Workspace::new(&desktop()).unwrap();
+    let window = workspace
+        .shell
+        .spawn_window(
+            &mut workspace.tree,
+            Some(workspace.root),
+            Rect::new(100.0, 100.0, 800.0, 600.0),
+        )
+        .unwrap();
+    workspace.refresh_styles().unwrap();
+
+    // Firefox/GTK: an 890x690 toplevel buffer whose visible content is the
+    // (45,45,800,600) window geometry; the real UI is a child at the same
+    // surface offset.
+    let toplevel = TextureId::from_raw(1);
+    let child = TextureId::from_raw(2);
+    let draw = WindowDraw {
+        object: window,
+        texture: Some(toplevel),
+        buffer_size: Some((890, 690)),
+        geometry: Some(Rect::new(45.0, 45.0, 800.0, 600.0)),
+        scale: 1.0,
+        children: vec![super::ChildDraw {
+            texture: child,
+            buffer_size: (800, 600),
+            offset: (45.0, 45.0),
+        }],
+    };
+    let scene = workspace
+        .scene(&desktop(), &[draw], MaterialId::from_raw(0))
+        .unwrap();
+
+    let textures: Vec<(TextureId, Rect, Option<Rect>, i32)> = scene
+        .commands()
+        .iter()
+        .filter_map(|command| match command {
+            DrawCommand::Texture {
+                texture,
+                rect,
+                source,
+                z,
+                ..
+            } => Some((*texture, *rect, *source, *z)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        textures[0].0, toplevel,
+        "the toplevel buffer is drawn first"
+    );
+    assert_eq!(textures[0].1, Rect::new(100.0, 100.0, 800.0, 600.0));
+    assert_eq!(
+        textures[0].2,
+        Some(Rect::new(45.0, 45.0, 800.0, 600.0)),
+        "the shadow margin is cropped, not stretched"
+    );
+    assert_eq!(textures[1].0, child, "then the subsurface content");
+    assert_eq!(textures[1].1, Rect::new(100.0, 100.0, 800.0, 600.0));
+    assert_eq!(textures[1].2, Some(Rect::new(0.0, 0.0, 800.0, 600.0)));
+    assert_eq!(
+        textures[0].3, textures[1].3,
+        "child content shares the surface z so it stays under the titlebar"
+    );
+}
+
+#[test]
+fn a_child_outside_the_window_geometry_is_clipped_to_the_visible_rect() {
+    use ouroboroswm_renderer::{DrawCommand, MaterialId, TextureId};
+
+    let mut workspace = super::Workspace::new(&desktop()).unwrap();
+    let window = workspace
+        .shell
+        .spawn_window(
+            &mut workspace.tree,
+            Some(workspace.root),
+            Rect::new(100.0, 100.0, 800.0, 600.0),
+        )
+        .unwrap();
+    workspace.refresh_styles().unwrap();
+
+    // The child starts 100px left of the visible window. The command must be
+    // narrowed to the window and sample only the right part of its buffer.
+    let draw = WindowDraw {
+        object: window,
+        texture: None,
+        buffer_size: Some((800, 600)),
+        geometry: Some(Rect::new(0.0, 0.0, 800.0, 600.0)),
+        scale: 1.0,
+        children: vec![super::ChildDraw {
+            texture: TextureId::from_raw(3),
+            buffer_size: (200, 100),
+            offset: (-100.0, 20.0),
+        }],
+    };
+    let scene = workspace
+        .scene(&desktop(), &[draw], MaterialId::from_raw(0))
+        .unwrap();
+    let child = scene
+        .commands()
+        .iter()
+        .find_map(|command| match command {
+            DrawCommand::Texture { rect, source, .. } => Some((*rect, *source)),
+            _ => None,
+        })
+        .expect("child texture command");
+    assert_eq!(child.0, Rect::new(100.0, 120.0, 100.0, 100.0));
+    assert_eq!(child.1, Some(Rect::new(100.0, 0.0, 100.0, 100.0)));
+}
+
+#[test]
 fn persisted_overrides_outrank_the_base_styles() {
     let mut config = ouroboroswm_config::ReloadableConfig::new().unwrap();
     config.load(DEFAULT_LAYOUT).unwrap();
@@ -2812,6 +2925,103 @@ fn ensure_images_upload_once_and_reupload_after_reset() {
     assert_eq!(workspace.image_texture("wallpaper"), None);
     workspace.ensure_images(&mut renderer).unwrap();
     assert!(workspace.image_texture("wallpaper").is_some());
+}
+
+#[test]
+fn a_shadowed_toplevel_renders_its_child_content_and_crops_the_shadow() {
+    use ouroboroswm_renderer::{
+        Color, DEFAULT_FORMAT, DrawCommand, MaterialId, OffscreenTarget, SceneRenderer, TextureId,
+        VulkanContext,
+    };
+
+    if VulkanContext::new().is_err() {
+        eprintln!("skipping shadow/child render test: no Vulkan device");
+        return;
+    }
+    let context = VulkanContext::new().unwrap();
+    let mut renderer = SceneRenderer::new(&context, DEFAULT_FORMAT).unwrap();
+    let target = OffscreenTarget::new(&context, 240, 240, DEFAULT_FORMAT).unwrap();
+
+    let mut workspace = super::Workspace::new(&desktop()).unwrap();
+    let window = workspace
+        .shell
+        .spawn_window(
+            &mut workspace.tree,
+            Some(workspace.root),
+            Rect::new(8.0, 8.0, 200.0, 200.0),
+        )
+        .unwrap();
+    workspace.refresh_styles().unwrap();
+
+    // 80x80 shadow buffer: the (20,20)-(60,60) window geometry is blue, the
+    // margin that must be cropped away is red.
+    let mut shadow = Vec::new();
+    for y in 0..80 {
+        for x in 0..80 {
+            let center = (20..60).contains(&x) && (20..60).contains(&y);
+            if center {
+                shadow.extend_from_slice(&[0, 0, 255, 255]);
+            } else {
+                shadow.extend_from_slice(&[255, 0, 0, 255]);
+            }
+        }
+    }
+    let shadow = renderer
+        .textures_mut()
+        .upload(80, 80, ash::vk::Format::R8G8B8A8_UNORM, &shadow)
+        .unwrap();
+    // 20x20 child buffer in solid green, placed at the geometry origin.
+    let child = renderer
+        .textures_mut()
+        .upload(
+            20,
+            20,
+            ash::vk::Format::R8G8B8A8_UNORM,
+            &[0, 255, 0, 255].repeat(400),
+        )
+        .unwrap();
+    assert_ne!(shadow, TextureId::from_raw(0));
+    assert_ne!(child, shadow);
+
+    let draw = WindowDraw {
+        object: window,
+        texture: Some(shadow),
+        buffer_size: Some((80, 80)),
+        geometry: Some(Rect::new(20.0, 20.0, 40.0, 40.0)),
+        scale: 1.0,
+        children: vec![super::ChildDraw {
+            texture: child,
+            buffer_size: (20, 20),
+            offset: (20.0, 20.0),
+        }],
+    };
+    let scene = workspace
+        .scene(&desktop(), &[draw], MaterialId::from_raw(0))
+        .unwrap();
+    let rendered = renderer.render(&target, &scene, Color::BLACK).unwrap();
+
+    // The child is drawn after the parent at the same z.
+    assert!(scene.commands().iter().any(|command| matches!(
+        command,
+        DrawCommand::Texture { texture, .. } if *texture == child
+    )));
+    // The child covers the top-left 100x100 of the 200x200 window (20 logical
+    // px at the 40-px geometry scale, scaled 5x). Sample below the 30 px title
+    // bar, which is drawn on top by Lua.
+    assert_eq!(rendered.pixel_rgba(58, 58), Some([0, 255, 0, 255]));
+    // The rest of the window shows the cropped blue center of the shadow
+    // buffer, and the red margin must never appear.
+    assert_eq!(rendered.pixel_rgba(158, 158), Some([0, 0, 255, 255]));
+    let mut red = 0;
+    for y in 40..208 {
+        for x in 8..208 {
+            let [r, _, b, _] = rendered.pixel_rgba(x, y).unwrap();
+            if r > 200 && b < 32 {
+                red += 1;
+            }
+        }
+    }
+    assert_eq!(red, 0, "the CSD shadow margin was not cropped");
 }
 
 fn swipe(phase: GesturePhase, fingers: u32, dx: f64, dy: f64) -> GestureInput {

@@ -1,5 +1,6 @@
 use super::*;
 
+use self::surface::{child_rect, clip_texture, content_source, visible_geometry};
 use ouroboroswm_renderer::Vertex;
 
 /// Assets resolved once per scene build and shared by every object.
@@ -100,6 +101,7 @@ impl Workspace {
                 );
             } else if let Some(texture) = self.image_texture(name) {
                 scene.push(DrawCommand::Texture {
+                    source: None,
                     rect: bounds,
                     texture,
                     tint: Color::WHITE,
@@ -118,9 +120,9 @@ impl Workspace {
             warned: &self.warned,
         };
 
-        let textures: HashMap<ObjectId, TextureId> = windows
+        let surfaces: HashMap<ObjectId, &WindowDraw> = windows
             .iter()
-            .filter_map(|window| window.texture.map(|texture| (window.object, texture)))
+            .map(|window| (window.object, window))
             .collect();
 
         for id in self.tree.preorder() {
@@ -135,7 +137,7 @@ impl Workspace {
                 continue;
             };
             let type_name = self.object_type_name(id);
-            let texture = textures.get(&id).copied();
+            let window = surfaces.get(&id).copied();
             let drawn = self.behavior.draw(
                 &self.tree,
                 self.shell.inspector(),
@@ -152,7 +154,7 @@ impl Workspace {
                     node.z(),
                     &commands,
                     &assets,
-                    texture,
+                    window,
                 ),
                 Some(Err(error)) => {
                     eprintln!("lua draw for #{}: {error}", id.get());
@@ -164,7 +166,7 @@ impl Workspace {
                         style,
                         &assets,
                     )?;
-                    push_surface(&mut scene, node.rect(), node.z(), texture);
+                    push_surface(&mut scene, node.rect(), node.z(), window);
                 }
                 None => {
                     push_object(
@@ -175,7 +177,7 @@ impl Workspace {
                         style,
                         &assets,
                     )?;
-                    push_surface(&mut scene, node.rect(), node.z(), texture);
+                    push_surface(&mut scene, node.rect(), node.z(), window);
                 }
             }
         }
@@ -205,17 +207,78 @@ pub(super) fn first_panel(
     Ok(None)
 }
 
-fn push_surface(scene: &mut Scene, rect: Rect, z: i32, texture: Option<TextureId>) {
-    let Some(texture) = texture else {
+fn push_surface(scene: &mut Scene, rect: Rect, z: i32, window: Option<&WindowDraw>) {
+    let Some(window) = window else {
         return;
     };
     let base = 10 + z.saturating_mul(4);
+    push_window_surface(scene, rect, base + 1, window, Color::WHITE);
+}
+
+/// Draws a client surface and its subsurface tree.
+///
+/// The toplevel buffer is drawn with its `xdg_surface` window geometry as the
+/// texture source, so a CSD shadow margin is cropped instead of stretched into
+/// the window. Child surfaces use the same surface origin and are clipped to the
+/// visible window rectangle; the renderer has no scissor state, so clipping is
+/// done by shrinking the quad and its source region together.
+fn push_window_surface(scene: &mut Scene, visible: Rect, z: i32, window: &WindowDraw, tint: Color) {
+    let scale = unit_scale(window.scale);
+    let buffer = window.buffer_size.unwrap_or_else(|| {
+        (
+            (visible.width / scale).round().max(1.0) as u32,
+            (visible.height / scale).round().max(1.0) as u32,
+        )
+    });
+    let geometry = visible_geometry(buffer, window.geometry, scale);
+    if let Some(texture) = window.texture {
+        let source = content_source(buffer, window.geometry, scale);
+        push_clipped_texture(scene, visible, visible, source, texture, tint, z);
+    }
+    for child in &window.children {
+        let size = (
+            child.buffer_size.0 as f32 / scale,
+            child.buffer_size.1 as f32 / scale,
+        );
+        let dest = child_rect(visible, geometry, child.offset, size);
+        let source = Rect::new(
+            0.0,
+            0.0,
+            child.buffer_size.0 as f32,
+            child.buffer_size.1 as f32,
+        );
+        push_clipped_texture(scene, dest, visible, source, child.texture, tint, z);
+    }
+}
+
+/// Pushes a texture command with `source` cropped to `clip`.
+fn push_clipped_texture(
+    scene: &mut Scene,
+    dest: Rect,
+    clip: Rect,
+    source: Rect,
+    texture: TextureId,
+    tint: Color,
+    z: i32,
+) {
+    let Some((rect, source)) = clip_texture(dest, source, clip) else {
+        return;
+    };
     scene.push(DrawCommand::Texture {
         rect,
+        source: Some(source),
         texture,
-        tint: Color::WHITE,
-        z: base + 1,
+        tint,
+        z,
     });
+}
+
+fn unit_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    }
 }
 
 fn push_ui_commands(
@@ -224,7 +287,7 @@ fn push_ui_commands(
     z: i32,
     commands: &[UiDrawCommand],
     assets: &SceneAssets<'_>,
-    texture: Option<TextureId>,
+    window: Option<&WindowDraw>,
 ) {
     let base = 10 + z.saturating_mul(4);
     for command in commands {
@@ -281,24 +344,25 @@ fn push_ui_commands(
                 });
             }
             UiDrawCommand::Surface { rect, tint, z } => {
-                let Some(texture) = texture else {
+                let Some(window) = window else {
                     continue;
                 };
                 let Ok(tint) = Color::from_hex(tint) else {
                     eprintln!("lua draw: invalid surface tint '{tint}'");
                     continue;
                 };
-                scene.push(DrawCommand::Texture {
-                    rect: Rect::new(
+                push_window_surface(
+                    scene,
+                    Rect::new(
                         origin.x + rect.x,
                         origin.y + rect.y,
                         rect.width,
                         rect.height,
                     ),
-                    texture,
+                    base.saturating_add(*z),
+                    window,
                     tint,
-                    z: base.saturating_add(*z),
-                });
+                );
             }
             UiDrawCommand::Image {
                 name,
@@ -316,6 +380,7 @@ fn push_ui_commands(
                     continue;
                 };
                 scene.push(DrawCommand::Texture {
+                    source: None,
                     rect: Rect::new(
                         origin.x + rect.x,
                         origin.y + rect.y,
@@ -412,6 +477,7 @@ fn push_object(
     {
         let placed = background_image_rect(assets, name, rect, style);
         scene.push(DrawCommand::Texture {
+            source: None,
             rect: placed,
             texture,
             tint: Color::WHITE,
@@ -437,6 +503,7 @@ fn push_object(
             size,
         );
         scene.push(DrawCommand::Texture {
+            source: None,
             rect: icon,
             texture,
             tint: Color::WHITE,
@@ -670,16 +737,36 @@ fn style_text<'a>(style: &'a ComputedStyle, names: &[&str]) -> Option<&'a str> {
     })
 }
 
-#[derive(Clone, Copy, Debug)]
+/// A committed subsurface buffer drawn relative to its parent surface.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ChildDraw {
+    pub texture: TextureId,
+    pub buffer_size: (u32, u32),
+    /// Position relative to the root surface origin, in logical surface units.
+    pub offset: (f32, f32),
+}
+
+#[derive(Clone, Debug)]
 pub struct WindowDraw {
     pub object: ObjectId,
     pub texture: Option<TextureId>,
+    pub buffer_size: Option<(u32, u32)>,
+    pub geometry: Option<Rect>,
+    pub scale: f32,
+    pub children: Vec<ChildDraw>,
 }
 
 impl WindowDraw {
     #[must_use]
     pub const fn new(object: ObjectId, texture: Option<TextureId>) -> Self {
-        Self { object, texture }
+        Self {
+            object,
+            texture,
+            buffer_size: None,
+            geometry: None,
+            scale: 1.0,
+            children: Vec::new(),
+        }
     }
 }
 

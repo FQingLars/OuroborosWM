@@ -37,11 +37,17 @@ impl State {
         let object = ObjectId::from_raw(id);
         let rect = self.workspace.tree.object(object).ok()?.rect();
         let target = self.focus_target_for_object(object)?;
-        Some((
-            object,
-            target,
-            Point::new(x - f64::from(rect.x), y - f64::from(rect.y)),
-        ))
+        let mut local = Point::new(x - f64::from(rect.x), y - f64::from(rect.y));
+        // CSD clients position their real content inside the surface buffer
+        // with `set_window_geometry`; the scene rect starts at that geometry,
+        // so pointer coordinates must add its origin before reaching the client.
+        if let Some(surface) = target.wl_surface()
+            && let Some(geometry) = self.window_geometry(surface.as_ref())
+        {
+            local.x += f64::from(geometry.x);
+            local.y += f64::from(geometry.y);
+        }
+        Some((object, target, local))
     }
 
     pub(super) fn window_at_point(&self) -> Option<(ObjectId, FocusTarget, Point<f64, Logical>)> {
