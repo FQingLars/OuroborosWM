@@ -407,15 +407,20 @@ popup grab имеет приоритет. IME реализован: `zwp_text_in
   `Ok(None)`, если ничего не изменилось, и frontends пропускают `present`
   (и frame callbacks). Любой ввод, commit, создание/удаление поверхности,
   смена конфига и движение курсора (старый+новый rect) помечают damage. Не
-  вызывай `present` безусловно по таймеру. Сейчас damage только гейтит кадр:
-  сцена всё ещё перерисовывается целиком, инкрементальный present не сделан.
+  вызывай `present` безусловно по таймеру. Если damage не `full` и протокол не
+  dirty, презентуются только выходы, пересекающиеся с damage-регионами
+  (`damaged_output_indices`); неизменённые выходы пропускаются целиком.
+  Каждый показанный выход всё ещё перерисовывает всю сцену и полный swapchain
+  image — scissor/инкрементальный present не сделан. `OUROBOROSWM_FRAME_STATS=1`
+  печатает статистику раз в 120 кадров для замеров.
 - **Frame callbacks — только после успешного `present`.** `Protocol::
-  send_frame_callbacks` вручную обходит `with_surface_tree_downward` и вызывает
-  `frame_callbacks.drain(..).done(time)` после `Ok(())` из `Swapchain::present`;
-  на `SwapchainOutOfDate`/ошибке не отправляй. Не используй
-  `send_frames_surface_tree`: забранный до `on_commit_buffer_handler` буфер
-  делает surface «unmapped» для Smithay, и все callbacks молча теряются —
-  клиент зависает. Время — `start.elapsed().as_millis()`. Скрытые/свёрнутые
+  send_frame_callbacks_for(outputs)` вручную обходит `with_surface_tree_downward`
+  и вызывает `frame_callbacks.drain(..).done(time)` после `Ok(())` из
+  `Swapchain::present`; на `SwapchainOutOfDate`/ошибке не отправляй. Callback
+  получают только видимые окна, пересекающиеся с реально презентованными
+  выходами. Не используй `send_frames_surface_tree`: забранный до
+  `on_commit_buffer_handler` буфер делает surface «unmapped» для Smithay, и все
+  callbacks молча теряются — клиент зависает. Время — `start.elapsed().as_millis()`. Скрытые/свёрнутые
   окна callbacks не получают: проверяй `tree.object(...).visible()` перед
   отправкой, иначе клиент продолжает анимироваться в фоне.
 - GPU-smoke-тест в `renderer` пропускается, если нет Vulkan loader/device;

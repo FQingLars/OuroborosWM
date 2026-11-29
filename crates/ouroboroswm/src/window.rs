@@ -225,8 +225,8 @@ impl App {
             return;
         };
 
-        let scene = match presenter.prepare(&mut gpu.renderer, protocol, desktop) {
-            Ok(Some(scene)) => scene,
+        let frame = match presenter.prepare(&mut gpu.renderer, protocol, desktop) {
+            Ok(Some(frame)) => frame,
             Ok(None) => return,
             Err(error) => {
                 eprintln!("cannot build scene: {error}");
@@ -239,7 +239,8 @@ impl App {
             std::slice::from_ref(&gpu.swapchain),
             &gpu.renderer,
             protocol,
-            &scene,
+            &frame.scene,
+            &frame.outputs,
         ) {
             Ok(()) => {}
             Err(VulkanError::SwapchainOutOfDate) => {

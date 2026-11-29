@@ -410,18 +410,27 @@ impl Protocol {
     }
 
     /// True once after a hot reload; frontends clear stale texture ids.
-    pub(crate) fn send_frame_callbacks(&mut self) {
+    /// Sends frame callbacks only to windows visible on one of `outputs`.
+    pub(crate) fn send_frame_callbacks_for(&mut self, outputs: &[usize]) {
         let time = self.start.elapsed().as_millis() as u32;
         let surfaces: Vec<WlSurface> = self
             .state
             .windows
             .iter()
             .filter(|(_, object)| {
-                self.state
-                    .workspace
-                    .tree
-                    .object(**object)
-                    .is_ok_and(|node| node.visible())
+                let Ok(node) = self.state.workspace.tree.object(**object) else {
+                    return false;
+                };
+                if !node.visible() {
+                    return false;
+                }
+                let rect = node.rect();
+                outputs.iter().any(|index| {
+                    self.state
+                        .outputs
+                        .get(*index)
+                        .is_some_and(|entry| entry.rect.intersection(rect).is_some())
+                })
             })
             .map(|(surface, _)| surface.clone())
             .collect();

@@ -566,7 +566,13 @@ impl DrmApp {
                 return;
             };
             match presenter.prepare(&mut gpu.renderer, protocol, desktop) {
-                Ok(Some(scene)) => present_scene(&gpu.swapchains, &gpu.renderer, protocol, &scene),
+                Ok(Some(frame)) => present_scene(
+                    &gpu.swapchains,
+                    &gpu.renderer,
+                    protocol,
+                    &frame.scene,
+                    &frame.outputs,
+                ),
                 Ok(None) => Ok(()),
                 Err(error) => {
                     eprintln!("cannot build DRM scene: {error}");

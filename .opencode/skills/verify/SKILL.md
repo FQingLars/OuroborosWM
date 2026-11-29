@@ -204,3 +204,15 @@ head -c 20 /tmp/opencode/frame-scale2.ppm | tr '\n' ' '
 занимать 64 физических пикселя, а не 32. Для протокола:
 `wayland-info` должен показать `wp_fractional_scale_manager_v1` и
 `wl_output ... scale: 2` (при `--compositor` с тем же конфигом).
+
+## Смоук frame stats
+
+```sh
+timeout 6 env OUROBOROSWM_FRAME_STATS=1 \
+  cargo run -q -p ouroboroswm -- --window 2>&1 | grep 'frame stats'
+```
+
+Раз в 120 кадров печатается `frames/presented/skipped/full_frames/prepare/commands`.
+На одном выходе `full_frames` может совпадать с `frames`; пропуски выходов видны
+только при нескольких выходах и cursor-only damage. `--window` требует активную
+Wayland/X-сессию.

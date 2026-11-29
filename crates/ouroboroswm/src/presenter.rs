@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::error::Error;
+use std::time::{Duration, Instant};
 
 use ouroboroswm_core::{ObjectId, Rect};
 use ouroboroswm_renderer::{
@@ -16,6 +17,51 @@ use crate::compositor::Protocol;
 use crate::screencopy::{capture_bounds, deliver_frame, render_capture};
 use crate::workspace::{DesktopConfig, WindowDraw, quad};
 
+/// Scene plus the outputs that need a new frame.
+pub(crate) struct PreparedFrame {
+    pub(crate) scene: Scene,
+    pub(crate) outputs: Vec<usize>,
+}
+
+#[derive(Default)]
+struct FrameStats {
+    frames: u64,
+    presented_outputs: u64,
+    skipped_outputs: u64,
+    full_frames: u64,
+    commands: u64,
+    prepare_total: Duration,
+    prepare_max: Duration,
+}
+
+impl FrameStats {
+    fn finish(&mut self, outputs: usize, total: usize, commands: usize, elapsed: Duration) {
+        self.frames += 1;
+        self.presented_outputs += outputs as u64;
+        self.skipped_outputs += total.saturating_sub(outputs) as u64;
+        if outputs == total {
+            self.full_frames += 1;
+        }
+        self.commands += commands as u64;
+        self.prepare_total += elapsed;
+        self.prepare_max = self.prepare_max.max(elapsed);
+    }
+
+    fn report(&self) {
+        let frames = self.frames.max(1);
+        let average = self.prepare_total.as_micros() / u128::from(frames);
+        eprintln!(
+            "frame stats: frames={} outputs_presented={} outputs_skipped={} full_frames={} avg_prepare={average}us max_prepare={}us commands={}",
+            self.frames,
+            self.presented_outputs,
+            self.skipped_outputs,
+            self.full_frames,
+            self.prepare_max.as_micros(),
+            self.commands
+        );
+    }
+}
+
 pub(crate) struct Presenter {
     textures: HashMap<ObjectId, TextureId>,
     cursor_visible: bool,
@@ -23,6 +69,9 @@ pub(crate) struct Presenter {
     last_cursor: Option<(f64, f64)>,
     /// The first frame after startup or a renderer rebuild must always draw.
     force: bool,
+    stats: FrameStats,
+    stats_enabled: bool,
+    stats_window: u32,
 }
 
 impl Default for Presenter {
@@ -33,6 +82,9 @@ impl Default for Presenter {
             damage: DamageTracker::new(),
             last_cursor: None,
             force: true,
+            stats: FrameStats::default(),
+            stats_enabled: std::env::var_os("OUROBOROSWM_FRAME_STATS").is_some(),
+            stats_window: 0,
         }
     }
 }
@@ -86,20 +138,57 @@ impl Presenter {
         renderer: &mut SceneRenderer<'_>,
         protocol: &mut Protocol,
         desktop: &DesktopConfig,
-    ) -> Result<Option<Scene>, Box<dyn Error>> {
+    ) -> Result<Option<PreparedFrame>, Box<dyn Error>> {
         self.note_cursor(protocol.state.cursor);
         if !self.force && !protocol.dirty() && self.damage.is_empty() {
+            return Ok(None);
+        }
+        let started = Instant::now();
+
+        let damage = self.damage.take();
+        let total = protocol.outputs().len();
+        let outputs = if self.force || protocol.dirty() || damage.full {
+            (0..total).collect()
+        } else {
+            damaged_output_indices(
+                &protocol
+                    .outputs()
+                    .iter()
+                    .map(|entry| entry.rect)
+                    .collect::<Vec<_>>(),
+                &damage.regions,
+            )
+        };
+        if outputs.is_empty() {
+            self.force = false;
+            protocol.clear_dirty();
+            self.record_stats(0, total, 0, started);
             return Ok(None);
         }
 
         self.upload_pending(renderer, protocol);
         let mut scene = self.build_scene(renderer, protocol, desktop)?;
         self.add_cursor(&mut scene, renderer, protocol, desktop);
+        let commands = scene.len();
 
         self.force = false;
-        let _ = self.damage.take();
         protocol.clear_dirty();
-        Ok(Some(scene))
+        self.record_stats(outputs.len(), total, commands, started);
+        Ok(Some(PreparedFrame { scene, outputs }))
+    }
+
+    fn record_stats(&mut self, outputs: usize, total: usize, commands: usize, started: Instant) {
+        if !self.stats_enabled {
+            return;
+        }
+        self.stats
+            .finish(outputs, total, commands, started.elapsed());
+        self.stats_window += 1;
+        if self.stats_window >= 120 {
+            self.stats.report();
+            self.stats = FrameStats::default();
+            self.stats_window = 0;
+        }
     }
 
     /// Drains `State::pending` into GPU textures, replacing the previous frame
@@ -277,16 +366,23 @@ pub(crate) fn present_scene(
     renderer: &SceneRenderer<'_>,
     protocol: &mut Protocol,
     scene: &Scene,
+    outputs: &[usize],
 ) -> Result<(), VulkanError> {
-    let outputs = protocol.outputs();
-    if swapchains.len() != outputs.len() {
+    let entries = protocol.outputs();
+    if swapchains.len() != entries.len() {
         return Err(VulkanError::OutputMismatch {
             swapchains: swapchains.len(),
-            outputs: outputs.len(),
+            outputs: entries.len(),
         });
     }
 
-    for (swapchain, output) in swapchains.iter().zip(outputs) {
+    for &index in outputs {
+        let (Some(swapchain), Some(output)) = (swapchains.get(index), entries.get(index)) else {
+            return Err(VulkanError::OutputMismatch {
+                swapchains: swapchains.len(),
+                outputs: entries.len(),
+            });
+        };
         let scale = output.info.scale as f32;
         let scaled = if (scale - 1.0).abs() > f32::EPSILON {
             Some(scene.scaled(scale))
@@ -301,8 +397,23 @@ pub(crate) fn present_scene(
             swapchain.present(renderer, &local, Color::BLACK)?;
         }
     }
-    protocol.send_frame_callbacks();
+    protocol.send_frame_callbacks_for(outputs);
     Ok(())
+}
+
+/// Outputs whose logical rect intersects at least one damage region.
+#[must_use]
+fn damaged_output_indices(output_rects: &[Rect], regions: &[Rect]) -> Vec<usize> {
+    output_rects
+        .iter()
+        .enumerate()
+        .filter(|(_, output)| {
+            regions
+                .iter()
+                .any(|region| output.intersection(*region).is_some())
+        })
+        .map(|(index, _)| index)
+        .collect()
 }
 
 fn cursor_damage(old: Option<(f64, f64)>, new: Option<(f64, f64)>) -> Vec<Rect> {
@@ -326,7 +437,7 @@ fn cursor_quads(x: f64, y: f64) -> [Rect; 2] {
 
 #[cfg(test)]
 mod tests {
-    use super::{cursor_damage, cursor_quads};
+    use super::{cursor_damage, cursor_quads, damaged_output_indices};
     use ouroboroswm_core::Rect;
 
     #[test]
@@ -334,6 +445,24 @@ mod tests {
         let [border, body] = cursor_quads(100.0, 50.0);
         assert_eq!(border, Rect::new(99.0, 49.0, 12.0, 16.0));
         assert_eq!(body, Rect::new(100.0, 50.0, 10.0, 14.0));
+    }
+
+    #[test]
+    fn damaged_outputs_only_include_intersecting_viewports() {
+        let outputs = [
+            Rect::new(0.0, 0.0, 1920.0, 1080.0),
+            Rect::new(1920.0, 0.0, 2560.0, 1440.0),
+        ];
+        assert_eq!(
+            damaged_output_indices(&outputs, &[Rect::new(2000.0, 40.0, 40.0, 40.0)]),
+            vec![1]
+        );
+        assert_eq!(
+            damaged_output_indices(&outputs, &[Rect::new(1800.0, 40.0, 200.0, 40.0)]),
+            vec![0, 1]
+        );
+        assert!(damaged_output_indices(&outputs, &[]).is_empty());
+        assert!(damaged_output_indices(&outputs, &[Rect::new(5000.0, 0.0, 10.0, 10.0)]).is_empty());
     }
 
     #[test]
