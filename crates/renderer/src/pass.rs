@@ -328,6 +328,10 @@ fn record_inner(
                 vk::PipelineStageFlags::BOTTOM_OF_PIPE,
                 vk::AccessFlags::empty(),
             ),
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL => (
+                vk::PipelineStageFlags::FRAGMENT_SHADER,
+                vk::AccessFlags::SHADER_READ,
+            ),
             _ => (
                 vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
                 vk::AccessFlags::COLOR_ATTACHMENT_WRITE,

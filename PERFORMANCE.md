@@ -53,6 +53,21 @@ Offscreen at exactly 2560x1600:
 | sea shader | 2.94 ms |
 | shader delta | **2.02 ms** |
 
+## Half-resolution result
+
+`shader_scale = 0.5` renders the sea material into a 1280x800 texture and
+composites it with linear filtering. Same session, 2560x1600, no clients:
+
+| Variant | FPS | GPU | CPU | prepare avg |
+|---|---:|---:|---:|---:|
+| full-res sea | 30 | 8.8% | 10.2% | 0.74 ms |
+| half-res sea | 30 | **4.3%** | 9.8% | 1.56 ms |
+
+The shader portion dropped from ~5.8 points to ~1.3 points (about 4.4x); the
+remaining ~3 points are the full-scene composite and swapchain. Scene
+preparation is higher because the low-res pass records and waits on its own
+command buffer, but total CPU is slightly lower and GPU more than halved.
+
 ## Interpretation
 
 - Throttling to 30 fps and removing the second Voronoi layer took the
@@ -70,7 +85,9 @@ Offscreen at exactly 2560x1600:
 ## Next optimization options
 
 1. Half-resolution wallpaper target, upscaled to the output. Shader cost
-   should drop ~4x, leaving roughly 3% composite + ~1.5% shader at 30 fps.
+   dropped ~4.4x, leaving ~3% composite + ~1.3% shader at 30 fps. Implemented
+   as the `shader_scale` style property, with `desktop.shader_scale = 0.5` in
+   the default config.
 2. 20-24 fps wallpaper instead of 30. Roughly linear: ~6-7% GPU.
 3. Stop the wallpaper when it is fully covered by opaque content.
 4. Reduce idle CPU with a calloop-style event loop instead of the fixed 8 ms

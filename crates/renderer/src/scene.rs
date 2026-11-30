@@ -14,6 +14,7 @@ use ouroboroswm_core::Rect;
 
 use crate::offscreen::DrawBatch;
 use crate::text::{PlacedGlyph, TextRenderer};
+use crate::texture::{RenderTarget, TextureId};
 use crate::vulkan::PipelineBinding;
 use crate::{
     Color, DrawCommand, GraphicsPipeline, MaterialId, MaterialRegistry, OffscreenTarget,
@@ -31,6 +32,8 @@ pub struct SceneRenderer<'a> {
     text: TextRenderer<'a>,
     materials: MaterialRegistry,
     custom: HashMap<MaterialId, CustomMaterial<'a>>,
+    /// Low-resolution material targets keyed by the full command identity.
+    low_res: HashMap<LowResKey, TextureId>,
     /// Seconds since the compositor started, forwarded to every batch as the
     /// first push-constant float. `Cell` keeps `batches(&self)` cheap while
     /// letting the presenter advance animations every frame.
@@ -43,6 +46,18 @@ pub struct SceneRenderer<'a> {
 struct CustomMaterial<'a> {
     solid: GraphicsPipeline<'a>,
     text: GraphicsPipeline<'a>,
+}
+
+/// Identity of a downscaled material target. Rect coordinates are hashed as
+/// bits so two equal-sized quads at different positions never share a target.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct LowResKey {
+    material: MaterialId,
+    x: u32,
+    y: u32,
+    width: u32,
+    height: u32,
+    z: i32,
 }
 
 impl std::fmt::Debug for SceneRenderer<'_> {
@@ -68,6 +83,7 @@ impl<'a> SceneRenderer<'a> {
             text: TextRenderer::new(context, format)?,
             materials,
             custom: HashMap::new(),
+            low_res: HashMap::new(),
             frame_time: Cell::new(0.0),
         })
     }
@@ -154,6 +170,121 @@ impl<'a> SceneRenderer<'a> {
     #[must_use]
     pub const fn textures(&self) -> &TextureRenderer<'a> {
         &self.textures
+    }
+
+    /// Replaces downscaled [`DrawCommand::ShaderQuad`]s with textured quads
+    /// rendered into persistent low-resolution targets.
+    ///
+    /// Full-resolution command lists pass through unchanged. Targets are keyed
+    /// by material and command identity, so repeated frames reuse the same
+    /// image while a moved or resized object gets a fresh one.
+    pub fn prepare_scene(&mut self, scene: &Scene) -> Result<Scene, VulkanError> {
+        let mut prepared = Scene::new();
+        let mut used = Vec::new();
+        for command in scene.commands() {
+            let DrawCommand::ShaderQuad {
+                rect,
+                color,
+                material,
+                params,
+                scale,
+                z,
+            } = command
+            else {
+                prepared.push(command.clone());
+                continue;
+            };
+            if !scale.is_finite() || *scale >= 0.999 || !rect.is_finite() || rect.is_empty() {
+                prepared.push(command.clone());
+                continue;
+            }
+            let width = (rect.width * scale.clamp(0.25, 1.0))
+                .ceil()
+                .clamp(1.0, 8192.0);
+            let height = (rect.height * scale.clamp(0.25, 1.0))
+                .ceil()
+                .clamp(1.0, 8192.0);
+            let (width, height) = (width as u32, height as u32);
+            let key = LowResKey {
+                material: *material,
+                x: rect.x.to_bits(),
+                y: rect.y.to_bits(),
+                width,
+                height,
+                z: *z,
+            };
+            let texture = match self
+                .low_res
+                .get(&key)
+                .copied()
+                .filter(|id| self.textures.texture_size(*id) == Some((width, height)))
+            {
+                Some(texture) => texture,
+                None => {
+                    let texture =
+                        self.textures
+                            .create_render_target(width, height, self.format())?;
+                    if let Some(old) = self.low_res.insert(key, texture) {
+                        self.textures.remove(old);
+                    }
+                    texture
+                }
+            };
+            used.push(texture);
+            let target = self
+                .textures
+                .render_target(texture)
+                .ok_or(VulkanError::TextureNotFound(texture))?;
+            let mut temp = Scene::new();
+            temp.push(DrawCommand::ShaderQuad {
+                rect: Rect::new(0.0, 0.0, width as f32, height as f32),
+                color: *color,
+                material: *material,
+                params: *params,
+                scale: 1.0,
+                z: 0,
+            });
+            let batches = self.batches(&temp, width, height)?;
+            self.render_to_texture(&target, &batches)?;
+            prepared.push(DrawCommand::Texture {
+                rect: *rect,
+                source: None,
+                texture,
+                tint: Color::WHITE,
+                z: *z,
+            });
+        }
+
+        let stale: Vec<(LowResKey, TextureId)> = self
+            .low_res
+            .iter()
+            .filter(|(_, texture)| !used.contains(texture))
+            .map(|(key, texture)| (*key, *texture))
+            .collect();
+        for (key, texture) in stale {
+            self.low_res.remove(&key);
+            self.textures.remove(texture);
+        }
+        Ok(prepared)
+    }
+
+    /// Renders one prepared batch list into a texture and leaves it in
+    /// `SHADER_READ_ONLY_OPTIMAL` for the following composite pass.
+    fn render_to_texture(
+        &self,
+        target: &RenderTarget,
+        batches: &[DrawBatch<'_>],
+    ) -> Result<(), VulkanError> {
+        crate::offscreen::render_batches_to_image(
+            self.solid.context(),
+            target.image,
+            target.view,
+            vk::Extent2D {
+                width: target.width,
+                height: target.height,
+            },
+            batches,
+        )
     }
 
     /// Renders `scene` in stable z-order. Empty or non-finite quads are
@@ -1301,6 +1432,7 @@ mod tests {
             color: Color::WHITE,
             material: sea,
             params: [1.0, 3.4, 0.62, 1.25, 0.18, 0.55, 1.05, 0.0],
+            scale: 1.0,
             z: 0,
         });
 
@@ -1329,6 +1461,7 @@ mod tests {
             color: Color::WHITE,
             material: sea,
             params: [0.0, 9.0, 2.5, 3.0, 1.0, 0.1, 1.6, 0.0],
+            scale: 1.0,
             z: 0,
         });
         renderer.set_frame_time(0.0);
@@ -1341,6 +1474,52 @@ mod tests {
             first, styled,
             "style-driven shader parameters must reach the material"
         );
+    }
+
+    #[test]
+    fn half_resolution_material_composites_through_a_texture() {
+        let Some(context) = context() else {
+            return;
+        };
+        let target = OffscreenTarget::new(&context, 32, 32, FORMAT).unwrap();
+        let mut renderer = SceneRenderer::new(&context, FORMAT).unwrap();
+        let sea = renderer
+            .register_material(SEA_VERTEX_SPV, SEA_FRAGMENT_SPV, "main", "main")
+            .unwrap();
+        let mut scene = Scene::new();
+        scene.push(DrawCommand::ShaderQuad {
+            rect: Rect::new(0.0, 0.0, 32.0, 32.0),
+            color: Color::WHITE,
+            material: sea,
+            params: [1.0, 3.4, 0.62, 1.25, 0.18, 0.55, 1.05, 0.0],
+            scale: 0.5,
+            z: 0,
+        });
+
+        let prepared = renderer.prepare_scene(&scene).unwrap();
+        assert_eq!(renderer.low_res.len(), 1, "one low-res target is cached");
+        assert!(
+            matches!(
+                prepared.commands(),
+                [DrawCommand::Texture {
+                    texture: _,
+                    rect,
+                    ..
+                }] if *rect == Rect::new(0.0, 0.0, 32.0, 32.0)
+            ),
+            "a scaled shader command becomes a textured quad"
+        );
+
+        let frame = renderer.render(&target, &prepared, Color::BLACK).unwrap();
+        assert_ne!(
+            frame.pixel_rgba(16, 16).unwrap()[0..3],
+            [0, 0, 0],
+            "the low-res material must still paint the desktop"
+        );
+
+        // Reusing the same key must not allocate another target.
+        let _ = renderer.prepare_scene(&scene).unwrap();
+        assert_eq!(renderer.low_res.len(), 1);
     }
 
     #[test]

@@ -38,12 +38,37 @@ impl fmt::Display for TextureId {
     }
 }
 
+/// Handles for rendering into a texture owned by [`TextureRenderer`].
+///
+/// The target must not outlive the renderer; it is only valid until the next
+/// texture removal or pool rebuild, so it is meant to be used immediately.
+pub(crate) struct RenderTarget {
+    pub(crate) image: vk::Image,
+    pub(crate) view: vk::ImageView,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) format: vk::Format,
+}
+
+impl fmt::Debug for RenderTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RenderTarget")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .field("format", &self.format)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Owns the textured pipeline, its descriptor pool and uploaded textures.
 pub struct TextureRenderer<'a> {
     // Field order matters for Drop: textures free their descriptor sets before
     // the pool, and the pipeline is destroyed before its set layout.
     textures: HashMap<TextureId, GpuTexture<'a>>,
     sampler: vk::Sampler,
+    /// Smooth filtering for downscaled/upscaled render targets. Text and
+    /// client surfaces keep the pixel-exact NEAREST sampler above.
+    linear_sampler: vk::Sampler,
     descriptor_pool: vk::DescriptorPool,
     pool_capacity: u32,
     pipeline: GraphicsPipeline<'a>,
@@ -100,22 +125,7 @@ impl<'a> TextureRenderer<'a> {
             }
         };
 
-        let sampler_info = vk::SamplerCreateInfo::default()
-            .mag_filter(vk::Filter::NEAREST)
-            .min_filter(vk::Filter::NEAREST)
-            .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
-            .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-            .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-            .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
-            .anisotropy_enable(false)
-            .max_anisotropy(1.0)
-            .compare_enable(false)
-            .min_lod(0.0)
-            .max_lod(0.0)
-            .border_color(vk::BorderColor::FLOAT_TRANSPARENT_BLACK)
-            .unnormalized_coordinates(false);
-        // SAFETY: sampler info is valid.
-        let sampler = match unsafe { device.create_sampler(&sampler_info, None) } {
+        let sampler = match create_sampler(context, vk::Filter::NEAREST) {
             Ok(sampler) => sampler,
             Err(error) => {
                 // SAFETY: objects belong to this device.
@@ -123,13 +133,26 @@ impl<'a> TextureRenderer<'a> {
                     device.destroy_descriptor_pool(descriptor_pool, None);
                     device.destroy_descriptor_set_layout(set_layout, None);
                 }
-                return Err(VulkanError::vk("create texture sampler", error));
+                return Err(error);
+            }
+        };
+        let linear_sampler = match create_sampler(context, vk::Filter::LINEAR) {
+            Ok(sampler) => sampler,
+            Err(error) => {
+                // SAFETY: objects belong to this device.
+                unsafe {
+                    device.destroy_sampler(sampler, None);
+                    device.destroy_descriptor_pool(descriptor_pool, None);
+                    device.destroy_descriptor_set_layout(set_layout, None);
+                }
+                return Err(error);
             }
         };
 
         Ok(Self {
             textures: HashMap::new(),
             sampler,
+            linear_sampler,
             descriptor_pool,
             pool_capacity: INITIAL_TEXTURE_CAPACITY,
             pipeline,
@@ -183,6 +206,62 @@ impl<'a> TextureRenderer<'a> {
         format: vk::Format,
         data: &[u8],
     ) -> Result<GpuTexture<'a>, VulkanError> {
+        let texture = self.create_texture_resources(
+            width,
+            height,
+            format,
+            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+            self.sampler,
+            "create texture",
+        )?;
+        self.upload_pixels(texture.image, width, height, data)?;
+        Ok(texture)
+    }
+
+    /// Creates a device-local image that can be used both as a color attachment
+    /// and as a sampled source. It has no initial pixel data; the first render
+    /// into it clears it from `UNDEFINED`.
+    pub(crate) fn create_render_target(
+        &mut self,
+        width: u32,
+        height: u32,
+        format: vk::Format,
+    ) -> Result<TextureId, VulkanError> {
+        validate_extent(width, height)?;
+        bytes_per_pixel(format)?;
+        if self.textures.len() >= self.pool_capacity as usize {
+            self.grow_pool()?;
+        }
+        let id = TextureId(self.next_id);
+        self.next_id = self
+            .next_id
+            .checked_add(1)
+            .ok_or(VulkanError::TextureIdOverflow)?;
+        let texture = self.create_texture_resources(
+            width,
+            height,
+            format,
+            vk::ImageUsageFlags::COLOR_ATTACHMENT
+                | vk::ImageUsageFlags::SAMPLED
+                | vk::ImageUsageFlags::TRANSFER_SRC
+                | vk::ImageUsageFlags::TRANSFER_DST,
+            self.linear_sampler,
+            "create render target",
+        )?;
+        self.textures.insert(id, texture);
+        Ok(id)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn create_texture_resources(
+        &self,
+        width: u32,
+        height: u32,
+        format: vk::Format,
+        usage: vk::ImageUsageFlags,
+        sampler: vk::Sampler,
+        operation: &'static str,
+    ) -> Result<GpuTexture<'a>, VulkanError> {
         let device = self.context.device();
         let image_info = vk::ImageCreateInfo::default()
             .image_type(vk::ImageType::TYPE_2D)
@@ -196,12 +275,12 @@ impl<'a> TextureRenderer<'a> {
             .array_layers(1)
             .samples(vk::SampleCountFlags::TYPE_1)
             .tiling(vk::ImageTiling::OPTIMAL)
-            .usage(vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST)
+            .usage(usage)
             .sharing_mode(vk::SharingMode::EXCLUSIVE)
             .initial_layout(vk::ImageLayout::UNDEFINED);
         // SAFETY: image info is fully initialized.
         let image = unsafe { device.create_image(&image_info, None) }
-            .map_err(|error| VulkanError::vk("create texture image", error))?;
+            .map_err(|error| VulkanError::vk(operation, error))?;
         // SAFETY: `image` was created by this device.
         let requirements = unsafe { device.get_image_memory_requirements(image) };
         let memory_type = match find_memory_type(
@@ -262,17 +341,13 @@ impl<'a> TextureRenderer<'a> {
             }
         };
 
-        if let Err(error) = self.upload_pixels(image, width, height, data) {
-            // SAFETY: objects are owned by this device.
-            unsafe {
-                device.destroy_image_view(view, None);
-                device.free_memory(memory, None);
-                device.destroy_image(image, None);
-            }
-            return Err(error);
-        }
-
-        let descriptor_set = match self.allocate_descriptor_set(view) {
+        let descriptor_set = match allocate_descriptor_set_from(
+            self.context,
+            self.descriptor_pool,
+            self.set_layout,
+            sampler,
+            view,
+        ) {
             Ok(set) => set,
             Err(error) => {
                 // SAFETY: objects are owned by this device.
@@ -289,6 +364,7 @@ impl<'a> TextureRenderer<'a> {
             context: self.context,
             pool: self.descriptor_pool,
             descriptor_set,
+            sampler,
             image,
             memory,
             view,
@@ -470,7 +546,7 @@ impl<'a> TextureRenderer<'a> {
                 self.context,
                 new_pool,
                 self.set_layout,
-                self.sampler,
+                texture.sampler,
                 texture.view,
             ) {
                 Ok(set) => new_sets.push(set),
@@ -501,19 +577,6 @@ impl<'a> TextureRenderer<'a> {
             device.destroy_descriptor_pool(old_pool, None);
         }
         Ok(())
-    }
-
-    fn allocate_descriptor_set(
-        &self,
-        view: vk::ImageView,
-    ) -> Result<vk::DescriptorSet, VulkanError> {
-        allocate_descriptor_set_from(
-            self.context,
-            self.descriptor_pool,
-            self.set_layout,
-            self.sampler,
-            view,
-        )
     }
 
     /// Renders one textured quad (or any vertex list) into `target`.
@@ -575,10 +638,41 @@ impl<'a> TextureRenderer<'a> {
             .map(|texture| (texture.width, texture.height))
     }
 
+    /// Raw handles for a render target created by [`Self::create_render_target`].
+    pub(crate) fn render_target(&self, id: TextureId) -> Option<RenderTarget> {
+        self.textures.get(&id).map(|texture| RenderTarget {
+            image: texture.image,
+            view: texture.view,
+            width: texture.width,
+            height: texture.height,
+            format: texture.format,
+        })
+    }
+
     /// Removes and destroys a texture. Returns `false` for unknown ids.
     pub fn remove(&mut self, id: TextureId) -> bool {
         self.textures.remove(&id).is_some()
     }
+}
+
+fn create_sampler(context: &VulkanContext, filter: vk::Filter) -> Result<vk::Sampler, VulkanError> {
+    let sampler_info = vk::SamplerCreateInfo::default()
+        .mag_filter(filter)
+        .min_filter(filter)
+        .mipmap_mode(vk::SamplerMipmapMode::NEAREST)
+        .address_mode_u(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+        .address_mode_v(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+        .address_mode_w(vk::SamplerAddressMode::CLAMP_TO_EDGE)
+        .anisotropy_enable(false)
+        .max_anisotropy(1.0)
+        .compare_enable(false)
+        .min_lod(0.0)
+        .max_lod(0.0)
+        .border_color(vk::BorderColor::FLOAT_TRANSPARENT_BLACK)
+        .unnormalized_coordinates(false);
+    // SAFETY: sampler info is valid.
+    unsafe { context.device().create_sampler(&sampler_info, None) }
+        .map_err(|error| VulkanError::vk("create texture sampler", error))
 }
 
 fn create_descriptor_pool(
@@ -631,6 +725,7 @@ struct GpuTexture<'a> {
     context: &'a VulkanContext,
     pool: vk::DescriptorPool,
     descriptor_set: vk::DescriptorSet,
+    sampler: vk::Sampler,
     image: vk::Image,
     memory: vk::DeviceMemory,
     view: vk::ImageView,

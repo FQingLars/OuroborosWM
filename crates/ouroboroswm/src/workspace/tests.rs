@@ -2963,6 +2963,7 @@ fn style_shader_parameters_fill_the_material_slots() {
             wm.style("theme", "card", {
                 background = "#112233",
                 material = "sea",
+                shader_scale = 0.5,
                 shader = { speed = 1.0, scale = 3.4, foam = 1.25 },
             })
         end
@@ -2982,16 +2983,17 @@ fn style_shader_parameters_fill_the_material_slots() {
         ],
     );
 
-    let params = scene_of(&workspace, &desktop())
+    let (params, scale) = scene_of(&workspace, &desktop())
         .commands()
         .iter()
         .find_map(|command| match command {
-            DrawCommand::ShaderQuad { params, .. } => Some(*params),
+            DrawCommand::ShaderQuad { params, scale, .. } => Some((*params, *scale)),
             _ => None,
         })
         .expect("shader quad");
     assert_eq!(params[..4], [1.0, 3.4, 0.0, 1.25]);
     assert_eq!(params[4..], [0.0; 4]);
+    assert_eq!(scale, 0.5, "shader_scale must reach the render command");
 }
 
 #[test]

@@ -117,6 +117,18 @@ impl SceneAssets<'_> {
         params
     }
 
+    /// Resolution fraction for procedural materials (`shader_scale` style).
+    ///
+    /// Values below 1.0 render the material into a smaller offscreen target
+    /// and composite it with linear filtering. Out-of-range or malformed
+    /// values fall back to full resolution.
+    fn shader_scale(&self, style: &ComputedStyle) -> f32 {
+        style_number(style, "shader_scale")
+            .filter(|scale| scale.is_finite())
+            .unwrap_or(1.0)
+            .clamp(0.25, 1.0)
+    }
+
     fn warn_once(&self, key: &str, message: &str) {
         log_once(self.warned, key, message);
     }
@@ -349,6 +361,7 @@ fn push_ui_commands(
     window: Option<&WindowDraw>,
 ) {
     let base = 10 + z.saturating_mul(4);
+    let shader_scale = assets.shader_scale(style);
     for command in commands {
         match command {
             UiDrawCommand::Rect {
@@ -378,7 +391,14 @@ fn push_ui_commands(
                 let command = if material == assets.basic || !has_shader_params(&params) {
                     quad(placed, color, material, base.saturating_add(*z))
                 } else {
-                    shader_quad(placed, color, material, params, base.saturating_add(*z))
+                    shader_quad(
+                        placed,
+                        color,
+                        material,
+                        params,
+                        shader_scale,
+                        base.saturating_add(*z),
+                    )
                 };
                 scene.push(command);
             }
@@ -487,6 +507,7 @@ fn push_object(
     let material_name = style_text(style, &["material"]);
     let material = assets.material(material_name);
     let shader_params = assets.shader_params(style, material_name);
+    let shader_scale = assets.shader_scale(style);
     let opacity = style_opacity(style);
 
     // A simple hard-edged drop shadow behind the object. It is drawn one z
@@ -511,7 +532,7 @@ fn push_object(
             if material == assets.basic || !has_shader_params(&shader_params) {
                 quad(rect, color, material, base)
             } else {
-                shader_quad(rect, color, material, shader_params, base)
+                shader_quad(rect, color, material, shader_params, shader_scale, base)
             },
         );
     }
@@ -585,7 +606,14 @@ fn push_object(
                 if material == assets.basic || !has_shader_params(&shader_params) {
                     quad(border, color, material, base + 1)
                 } else {
-                    shader_quad(border, color, material, shader_params, base + 1)
+                    shader_quad(
+                        border,
+                        color,
+                        material,
+                        shader_params,
+                        shader_scale,
+                        base + 1,
+                    )
                 },
             );
         }
@@ -888,6 +916,7 @@ impl Demo {
                 renderer.material(),
             )?
             .scaled(scale);
+        let scene = renderer.prepare_scene(&scene)?;
         Ok(renderer.render(&target, &scene, Color::BLACK)?)
     }
 }
@@ -906,6 +935,7 @@ pub fn shader_quad(
     color: Color,
     material: MaterialId,
     params: [f32; 8],
+    scale: f32,
     z: i32,
 ) -> DrawCommand {
     DrawCommand::ShaderQuad {
@@ -913,6 +943,7 @@ pub fn shader_quad(
         color,
         material,
         params,
+        scale,
         z,
     }
 }

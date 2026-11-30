@@ -76,6 +76,95 @@ impl DrawBatch<'_> {
     }
 }
 
+/// Renders `batches` into an existing color image and leaves it in
+/// `SHADER_READ_ONLY_OPTIMAL` for a later composite pass.
+///
+/// Used by the low-resolution material path; the image and view are owned by
+/// the texture pool, so this helper only records/submits one transient frame.
+pub(crate) fn render_batches_to_image(
+    context: &VulkanContext,
+    image: vk::Image,
+    view: vk::ImageView,
+    extent: vk::Extent2D,
+    batches: &[DrawBatch<'_>],
+) -> Result<(), VulkanError> {
+    let device = context.device();
+    let pool_info = vk::CommandPoolCreateInfo::default()
+        .queue_family_index(context.queue_family_index())
+        .flags(vk::CommandPoolCreateFlags::TRANSIENT);
+    // SAFETY: queue family index comes from this device.
+    let pool = unsafe { device.create_command_pool(&pool_info, None) }
+        .map_err(|error| VulkanError::vk("create low-res command pool", error))?;
+    let allocate_info = vk::CommandBufferAllocateInfo::default()
+        .command_pool(pool)
+        .level(vk::CommandBufferLevel::PRIMARY)
+        .command_buffer_count(1);
+    // SAFETY: the pool was created with this queue family.
+    let command_buffer = match unsafe { device.allocate_command_buffers(&allocate_info) } {
+        Ok(buffers) => buffers[0],
+        Err(error) => {
+            // SAFETY: the pool belongs to this device.
+            unsafe { device.destroy_command_pool(pool, None) };
+            return Err(VulkanError::vk("allocate low-res command buffer", error));
+        }
+    };
+    let fence = match unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) } {
+        Ok(fence) => fence,
+        Err(error) => {
+            // SAFETY: the pool belongs to this device.
+            unsafe { device.destroy_command_pool(pool, None) };
+            return Err(VulkanError::vk("create low-res fence", error));
+        }
+    };
+
+    let result = (|| -> Result<(), VulkanError> {
+        // SAFETY: the command buffer is allocated and idle.
+        unsafe {
+            device
+                .begin_command_buffer(
+                    command_buffer,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .map_err(|error| VulkanError::vk("begin low-res frame", error))?;
+        }
+        let recorded = crate::pass::record_scene(
+            context,
+            command_buffer,
+            image,
+            view,
+            extent,
+            batches,
+            Color::TRANSPARENT,
+            vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+        )?;
+        // SAFETY: all handles are valid for this command buffer.
+        unsafe {
+            device
+                .end_command_buffer(command_buffer)
+                .map_err(|error| VulkanError::vk("end low-res frame", error))?;
+            let submit =
+                vk::SubmitInfo::default().command_buffers(std::slice::from_ref(&command_buffer));
+            device
+                .queue_submit(context.queue(), std::slice::from_ref(&submit), fence)
+                .map_err(|error| VulkanError::vk("submit low-res frame", error))?;
+            device
+                .wait_for_fences(std::slice::from_ref(&fence), true, u64::MAX)
+                .map_err(|error| VulkanError::vk("wait for low-res frame", error))?;
+        }
+        drop(recorded);
+        Ok(())
+    })();
+
+    // SAFETY: the fence has been waited on (or was never submitted), and the
+    // command pool is no longer in use.
+    unsafe {
+        device.destroy_fence(fence, None);
+        device.destroy_command_pool(pool, None);
+    }
+    result
+}
+
 fn offset_indices(indices: &[u32], base: u32) -> Result<Vec<u32>, VulkanError> {
     indices
         .iter()

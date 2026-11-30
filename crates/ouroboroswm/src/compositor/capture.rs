@@ -22,6 +22,7 @@ pub(super) fn render_capture(
     let scene = workspace
         .scene(desktop, &windows, renderer.material())?
         .scaled(scale);
+    let scene = renderer.prepare_scene(&scene)?;
     Ok(renderer.render(&target, &scene, Color::BLACK)?)
 }
 

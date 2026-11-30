@@ -49,6 +49,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         color,
         material: sea,
         params: [1.0, 3.4, 0.62, 1.25, 0.18, 0.55, 1.05, 0.0],
+        scale: 1.0,
         z: 0,
     });
 

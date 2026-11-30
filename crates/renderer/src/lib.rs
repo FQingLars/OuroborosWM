@@ -534,6 +534,10 @@ pub enum DrawCommand {
         color: Color,
         material: MaterialId,
         params: [f32; 8],
+        /// Fraction of the target resolution used to evaluate the material.
+        /// Values below `1.0` are rendered into an offscreen texture and
+        /// composited with linear filtering; `1.0` renders directly.
+        scale: f32,
         z: i32,
     },
     /// Single-line (or `\n`-separated) text drawn with the built-in glyph
@@ -675,12 +679,14 @@ impl Scene {
                     color,
                     material,
                     params,
+                    scale,
                     z,
                 } => DrawCommand::ShaderQuad {
                     rect: rect(*source),
                     color: *color,
                     material: *material,
                     params: *params,
+                    scale: *scale,
                     z: *z,
                 },
                 DrawCommand::Texture {
@@ -772,12 +778,14 @@ impl Scene {
                     color,
                     material,
                     params,
+                    scale,
                     z,
                 } => DrawCommand::ShaderQuad {
                     rect: rect(*source),
                     color: *color,
                     material: *material,
                     params: *params,
+                    scale: *scale,
                     z: *z,
                 },
                 DrawCommand::Texture {

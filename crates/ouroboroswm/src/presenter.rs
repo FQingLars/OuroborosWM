@@ -463,10 +463,11 @@ impl Presenter {
         };
         protocol.state.workspace.ensure_materials(renderer)?;
         protocol.state.workspace.ensure_images(renderer)?;
-        protocol
+        let scene = protocol
             .state
             .workspace
-            .scene(desktop, &windows, renderer.material())
+            .scene(desktop, &windows, renderer.material())?;
+        Ok(renderer.prepare_scene(&scene)?)
     }
 
     /// Loads and uploads the themed cursor for `scale`, or marks it failed so

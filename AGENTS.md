@@ -270,9 +270,12 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   стиле объекта `shader = { speed = 1.0, ... }`; список или массив в стиле
   заполняет слоты позиционно. В рендерер это идёт как `DrawCommand::ShaderQuad`
   (только когда есть ненулевые параметры), так что новый материал не требует
-  Rust-кода. Built-in пайплайны блок игнорируют. Анимированный материал сам
-  кадры не запрашивает: объект должен держать `on_frame` + `frame_interval`,
-  иначе presenter остановит idle-кадры и картинка замрёт.
+  Rust-кода. Built-in пайплайны блок игнорируют. Стилевое свойство
+  `shader_scale` (0.25..1.0) включает half-res путь: `SceneRenderer::prepare_scene`
+  рисует материал в offscreen-текстуру уменьшенного размера и композитит её
+  LINEAR-фильтром; значения вне диапазона трактуются как 1.0. Анимированный
+  материал сам кадры не запрашивает: объект должен держать `on_frame` +
+  `frame_interval`, иначе presenter остановит idle-кадры и картинка замрёт.
 - **`wm.image` — PNG через тот же asset-whitelist.** `wm.image(name, path)`
   объявляется в `ui()`; `path` читается через whitelist, а `builtin:<name>`
   берёт встроенный ассет (`builtin:wallpaper` из `assets/wallpaper.png`,

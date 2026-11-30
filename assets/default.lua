@@ -2609,6 +2609,9 @@ function ui()
     -- values here or through the inspector; `sea.frag` reads them in this
     -- order from the material's `parameters` list.
     wm.style("theme", "desktop", {
+        -- The water is low-frequency, so half resolution is visually
+        -- indistinguishable and cuts the procedural shader cost roughly 4x.
+        shader_scale = 0.5,
         shader = {
             speed = 1.0,
             scale = 3.4,
