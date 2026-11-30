@@ -233,6 +233,7 @@ impl Protocol {
             alt_pressed: false,
             ctrl_pressed: false,
             shift_pressed: false,
+            super_pressed: false,
             gesture_route: GestureRoute::Idle,
             xwayland_host: None,
             inspector,

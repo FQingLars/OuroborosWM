@@ -11,6 +11,13 @@ use xcursor::CursorTheme;
 use xcursor::parser::parse_xcursor;
 
 const DEFAULT_THEME: &str = "default";
+/// Themes tried in order when the requested theme has no `left_ptr`.
+///
+/// A theme directory can contain only `index.theme` (for example the system
+/// `default` alias), and `xcursor` does not follow `Inherits=` for cursor
+/// files. Falling back to a real theme keeps the arrow shape instead of the
+/// rectangular placeholder.
+const FALLBACK_THEMES: [&str; 3] = ["Adwaita", "breeze_cursors", "breeze"];
 const DEFAULT_SIZE: f32 = 24.0;
 const MIN_SIZE: f32 = 8.0;
 const MAX_SIZE: f32 = 256.0;
@@ -34,10 +41,6 @@ pub(crate) fn load_cursor(scale: f64) -> Option<CursorImage> {
     } else {
         1.0
     };
-    let theme_name = std::env::var("XCURSOR_THEME")
-        .ok()
-        .filter(|name| !name.is_empty())
-        .unwrap_or_else(|| DEFAULT_THEME.to_owned());
     let logical_size = std::env::var("XCURSOR_SIZE")
         .ok()
         .and_then(|value| value.parse::<f32>().ok())
@@ -46,7 +49,30 @@ pub(crate) fn load_cursor(scale: f64) -> Option<CursorImage> {
         .clamp(MIN_SIZE, MAX_SIZE);
     let wanted = (f64::from(logical_size) * scale).round().max(1.0);
 
-    let theme = CursorTheme::load(&theme_name);
+    let requested = std::env::var("XCURSOR_THEME")
+        .ok()
+        .filter(|name| !name.is_empty());
+    let mut themes = Vec::with_capacity(1 + FALLBACK_THEMES.len());
+    if let Some(name) = requested {
+        themes.push(name);
+    }
+    themes.push(DEFAULT_THEME.to_owned());
+    themes.extend(FALLBACK_THEMES.iter().map(|name| (*name).to_owned()));
+
+    let mut seen = std::collections::HashSet::new();
+    for theme_name in themes {
+        if !seen.insert(theme_name.clone()) {
+            continue;
+        }
+        if let Some(image) = load_theme(&theme_name, wanted, scale) {
+            return Some(image);
+        }
+    }
+    None
+}
+
+fn load_theme(theme_name: &str, wanted: f64, scale: f64) -> Option<CursorImage> {
+    let theme = CursorTheme::load(theme_name);
     let path = theme.load_icon("left_ptr")?;
     parse_image(&path, wanted, scale)
 }

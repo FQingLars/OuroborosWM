@@ -29,6 +29,9 @@ impl Protocol {
         if scancode == 42 || scancode == 54 {
             self.shift_pressed = pressed;
         }
+        if scancode == 125 || scancode == 126 {
+            self.super_pressed = pressed;
+        }
         if !pressed && self.consumed_keys.remove(&scancode) {
             return;
         }
@@ -95,13 +98,17 @@ impl Protocol {
                 EventKind::KeyUp
             };
             let focus_before = self.state.workspace.tree.focused();
-            match self.state.workspace.dispatch_key(
+            match self.state.workspace.dispatch_key_with_mods(
                 kind,
                 scancode,
                 cursor_x,
                 cursor_y,
-                self.alt_pressed,
-                self.shift_pressed,
+                KeyMods {
+                    alt: self.alt_pressed,
+                    ctrl: self.ctrl_pressed,
+                    shift: self.shift_pressed,
+                    super_key: self.super_pressed,
+                },
             ) {
                 Ok(true) => {
                     if pressed {

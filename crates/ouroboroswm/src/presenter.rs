@@ -503,7 +503,7 @@ impl Presenter {
             return;
         }
         if let (Some(texture), Some(meta)) = (self.cursor_texture, self.cursor_meta) {
-            let scale = desktop.scale.max(f64::EPSILON) as f32;
+            let scale = self.cursor_scale.max(f64::EPSILON) as f32;
             scene.push(DrawCommand::Texture {
                 source: None,
                 rect: Rect::new(

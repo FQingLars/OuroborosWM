@@ -692,6 +692,79 @@ fn super_opens_the_launcher_and_typing_filters_it() {
 }
 
 #[test]
+fn lua_focus_handler_runs_when_tree_focus_changes() {
+    let source = format!(
+        r#"{DEFAULT_LAYOUT}
+        function ui()
+            wm.behavior("window", {{
+                on_focus = function(self, event)
+                    if self.focused then
+                        return {{ set = {{ title = "Focused" }} }}
+                    end
+                end,
+            }})
+            wm.spawn("window", nil, {{
+                name = "w",
+                rect = {{ x = 10, y = 20, width = 300, height = 200 }},
+            }})
+        end"#
+    );
+    let mut workspace = super::Workspace::with_layout(&desktop(), &source).unwrap();
+    let window = workspace
+        .names
+        .iter()
+        .find_map(|(id, name)| (name == "w").then_some(*id))
+        .unwrap();
+
+    workspace.focus_window(window).unwrap();
+
+    assert_eq!(
+        workspace
+            .shell
+            .inspector()
+            .get_computed(window, "title")
+            .unwrap(),
+        json!("Focused")
+    );
+}
+
+#[test]
+fn lua_close_request_handler_can_veto_a_close() {
+    let source = format!(
+        r#"{DEFAULT_LAYOUT}
+        function ui()
+            wm.behavior("window", {{
+                on_window_close_request = function(self, event)
+                    return {{ consume = true, set = {{ title = "Kept" }} }}
+                end,
+            }})
+            wm.spawn("window", nil, {{
+                name = "w",
+                rect = {{ x = 10, y = 20, width = 300, height = 200 }},
+            }})
+        end"#
+    );
+    let mut workspace = super::Workspace::with_layout(&desktop(), &source).unwrap();
+    let window = workspace
+        .names
+        .iter()
+        .find_map(|(id, name)| (name == "w").then_some(*id))
+        .unwrap();
+
+    workspace.request_close(window).unwrap();
+
+    assert!(workspace.take_close_requests().is_empty());
+    assert_eq!(
+        workspace
+            .shell
+            .inspector()
+            .get_computed(window, "title")
+            .unwrap(),
+        json!("Kept")
+    );
+}
+
+#[test]
 fn lua_titlebar_close_button_queues_a_close_request() {
     let mut workspace = super::Workspace::new(&desktop()).unwrap();
     let window = opened_window(&mut workspace);

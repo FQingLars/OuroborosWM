@@ -94,10 +94,15 @@ pub const DEFAULT_TIMER_INTERVAL_MS: u64 = 1000;
 pub type CommandTable = Rc<RefCell<HashMap<String, Vec<String>>>>;
 
 /// Keyboard modifiers visible to Lua key handlers.
+///
+/// `super_key` is exposed to Lua as `event.super`; the Rust field cannot be
+/// called `super` because that is a keyword.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KeyMods {
     pub alt: bool,
+    pub ctrl: bool,
     pub shift: bool,
+    pub super_key: bool,
 }
 
 /// Gesture family reported to `wm.global`'s `on_gesture`.
@@ -1112,7 +1117,9 @@ impl BehaviorRuntime {
         table.set("button", button)?;
         table.set("key", key)?;
         table.set("alt", mods.alt)?;
+        table.set("ctrl", mods.ctrl)?;
         table.set("shift", mods.shift)?;
+        table.set("super", mods.super_key)?;
         table.set("target", i64::try_from(target.get()).unwrap_or(i64::MAX))?;
         table.set("object", i64::try_from(current.get()).unwrap_or(i64::MAX))?;
         if let Some(gesture) = gesture {

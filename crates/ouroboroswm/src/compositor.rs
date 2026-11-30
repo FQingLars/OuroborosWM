@@ -74,7 +74,7 @@ use ouroboroswm_core::{ObjectId, Rect};
 use ouroboroswm_inspect::Inspector;
 use ouroboroswm_renderer::{Color, DEFAULT_FORMAT, OffscreenTarget, SceneRenderer, VulkanContext};
 use ouroboroswm_ui::{
-    EventKind, GestureInput, GestureKind, GesturePhase, perform_session_action,
+    EventKind, GestureInput, GestureKind, GesturePhase, KeyMods, perform_session_action,
     set_child_environment,
 };
 
@@ -293,6 +293,8 @@ pub(crate) struct Protocol {
     ctrl_pressed: bool,
     /// Shift modifier state, used for reverse window cycling.
     shift_pressed: bool,
+    /// Super/logo modifier state, exposed to Lua as `event.super`.
+    super_pressed: bool,
     /// Active touchpad gesture owner; reset on end/hot reload.
     gesture_route: GestureRoute,
     /// External inspector JSON socket, absent in tests/one-shot dumps.

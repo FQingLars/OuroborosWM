@@ -130,16 +130,21 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   `{ consume, capture, set = { property = value }, focus, raise, close, rect = {...} }`;
   `set` идёт через `set_style_attribute` (inline + autosave), `rect` применяется
   к объекту, `capture` удерживает pointer-события за объектом до `pointer_up`,
-  `close` ставит запрос в `Workspace::take_close_requests`. События
+  `close` проходит через `Workspace::request_close`: сначала
+  `on_window_close_request` (direct, без всплытия) может отменить закрытие
+  `consume`/`set`, иначе объект попадает в `take_close_requests`. События
   всплывают от topmost-объекта к родителям до первого consumed; consumed
   pointer/key не уходят клиенту. `pointer_up`/`click` адресуются объекту,
   получившему `pointer_down`; `window_open` — новому клиентскому окну;
   `window_restore` — после применения persisted-атрибутов в `name_object`, чтобы
   Lua скрыл окна чужого workspace/minimized и поправил фокус. `window_restore`
   не эмитится при повторном присвоении того же имени.
+  `on_focus` — direct-событие старому (`self.focused=false`) и новому
+  (`true`) объекту при смене `tree.focus`; правки из него применяются обычным
+  outcome, но вложенная смена фокуса не запускает вторую цепочку.
   В событии есть `x`/`y`, `local_x`/`local_y`, `screen {width,height}`,
-  `button`, `key`, `alt`, `shift`, `windows`; не используй `event.local` —
-  `local` зарезервирован в Lua.
+  `button`, `key`, `alt`, `ctrl`, `shift`, `super`, `windows`; не используй
+  `event.local` — `local` зарезервирован в Lua.
 - **`on_frame` — единственный путь анимаций.** Тип/объект объявляет
   `on_frame = function(self, event) ... end`; обработчик не всплывает и получает
   `event.dt_ms` — реальное время с предыдущего анимационного кадра, первый кадр
@@ -467,9 +472,12 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   клиента сходятся в одно действие.
 - **Курсор — оверлей композитора из XCursor-темы.** `crates/ouroboroswm/src/cursor.rs`
   читает `XCURSOR_THEME`/`XCURSOR_SIZE`, грузит `left_ptr` и выбирает кадр под
-  `desktop.scale`; `Presenter` рисует текстуру с учётом hotspot на `z = i32::MAX`.
-  Если тема/иконка недоступны, остаются две заглушки-квада. Системный курсор
-  скрыт через `window.set_cursor_visible(false)`, видимость переключают
+  scale; если тема не содержит иконку (например, системный `default` — только
+  `index.theme`), перебирает `Adwaita`, `breeze_cursors`, `breeze`. `Presenter`
+  рисует текстуру с учётом hotspot на `z = i32::MAX`; точка клика — это
+  `state.cursor`, то есть сам hotspot, а не центр/габарит спрайта. Если ни одна
+  тема не загрузилась, остаются две заглушки-квада. Системный курсор скрыт через
+  `window.set_cursor_visible(false)`, видимость переключают
   `CursorEntered`/`CursorLeft` (`App.cursor_visible`). Анимированные курсоры и
   смена формы по контексту пока не реализованы.
 - **Popup — обычный объект сцены.** `new_popup` находит родителя через

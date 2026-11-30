@@ -422,6 +422,7 @@ fn builtin_window_behavior_controls_open_draw_and_keys() {
         KeyMods {
             alt: true,
             shift: false,
+            ..KeyMods::default()
         },
     );
     assert!(keyed.consumed);
@@ -535,6 +536,7 @@ fn global_handlers_receive_windows_and_return_actions() {
         KeyMods {
             alt: true,
             shift: false,
+            ..KeyMods::default()
         },
     );
     assert!(outcome.consumed);
@@ -593,6 +595,7 @@ fn global_handlers_see_shift_and_window_attributes_and_return_sets() {
         KeyMods {
             alt: true,
             shift: true,
+            ..KeyMods::default()
         },
     );
     assert!(outcome.consumed);
@@ -600,6 +603,53 @@ fn global_handlers_see_shift_and_window_attributes_and_return_sets() {
     assert_eq!(outcome.windows[0].id, window);
     assert_eq!(outcome.windows[0].set.get("workspace"), Some(&json!(3)));
     assert_eq!(outcome.windows[0].set.get("minimized"), Some(&json!(false)));
+}
+
+#[test]
+fn global_handlers_see_ctrl_and_super_modifiers() {
+    let source = r##"
+        function ui()
+            wm.global({
+                on_key_down = function(event)
+                    return { consume = event.ctrl and event.super }
+                end,
+            })
+        end
+    "##;
+    let config = UiConfig::load(source).unwrap();
+    let (mut tree, mut shell, root) = tree_and_shell();
+    let applied = config.apply(&mut tree, &mut shell, root).unwrap();
+    let names = names(&applied);
+
+    let outcome = applied.behavior.dispatch_global(
+        &tree,
+        shell.inspector(),
+        &names,
+        EventKind::KeyDown,
+        10.0,
+        10.0,
+        None,
+        Some(46),
+        KeyMods {
+            ctrl: true,
+            super_key: true,
+            ..KeyMods::default()
+        },
+    );
+    assert!(outcome.consumed);
+
+    let plain = applied.behavior.dispatch_global(
+        &tree,
+        shell.inspector(),
+        &names,
+        EventKind::KeyDown,
+        10.0,
+        10.0,
+        None,
+        Some(46),
+        KeyMods::default(),
+    );
+    assert!(!plain.consumed);
 }
 
 #[test]

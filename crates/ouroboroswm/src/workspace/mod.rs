@@ -166,6 +166,12 @@ pub struct Workspace {
     overrides_path: Option<PathBuf>,
     inspector: Option<InspectorUi>,
     close_requests: Vec<ObjectId>,
+    /// Set while a `window_close_request` handler runs, so a handler cannot
+    /// recursively enqueue the same close.
+    close_request_active: bool,
+    /// Set while focus events are being dispatched, so a handler that changes
+    /// focus applies it without starting another event chain.
+    focus_events_suppressed: bool,
     resized_windows: Vec<ObjectId>,
     visibility_changes: Vec<VisibilityChange>,
     history: Vec<InspectorChange>,
@@ -362,6 +368,8 @@ impl Workspace {
             overrides_path,
             inspector: None,
             close_requests: Vec::new(),
+            close_request_active: false,
+            focus_events_suppressed: false,
             resized_windows: Vec::new(),
             visibility_changes: Vec::new(),
             history: Vec::new(),
@@ -404,8 +412,94 @@ impl Workspace {
 
     /// Focuses and raises a client window.
     pub fn focus_window(&mut self, object: ObjectId) -> Result<(), Box<dyn Error>> {
-        self.tree.set_focus(Some(object))?;
+        self.set_focus(Some(object))?;
         self.raise_window(object)?;
+        Ok(())
+    }
+
+    /// Changes tree focus and dispatches `on_focus` to the old and new objects.
+    ///
+    /// Focus events are direct (no bubbling): they describe one object's state
+    /// transition. A handler may request another focus change; while focus
+    /// events are being dispatched that change is applied without recursively
+    /// starting a second event chain.
+    pub fn set_focus(&mut self, next: Option<ObjectId>) -> Result<bool, Box<dyn Error>> {
+        let old = self.tree.focused();
+        if old == next {
+            return Ok(false);
+        }
+        self.tree.set_focus(next)?;
+        if self.focus_events_suppressed {
+            return Ok(true);
+        }
+        self.focus_events_suppressed = true;
+        let result = self.dispatch_focus_events(old, next);
+        self.focus_events_suppressed = false;
+        result?;
+        Ok(true)
+    }
+
+    fn dispatch_focus_events(
+        &mut self,
+        old: Option<ObjectId>,
+        new: Option<ObjectId>,
+    ) -> Result<(), Box<dyn Error>> {
+        for object in [old, new].into_iter().flatten() {
+            if !self.tree.contains(object) {
+                continue;
+            }
+            let (x, y) = self.window_event_point(object);
+            let outcome = self.behavior.dispatch_direct(
+                &self.tree,
+                self.shell.inspector(),
+                Some(&self.styles),
+                &self.names,
+                EventKind::Focus,
+                object,
+                x,
+                y,
+                None,
+                None,
+                KeyMods::default(),
+            );
+            self.apply_outcome(object, outcome)?;
+        }
+        Ok(())
+    }
+
+    /// Sends `window_close_request` to one window, then queues the close unless
+    /// Lua consumed the request.
+    ///
+    /// Close actions from pointer/key handlers and `windows` actions all pass
+    /// through here, so `on_window_close_request` can veto a close or replace
+    /// it with its own outcome. A `close` returned by the request handler
+    /// itself is ignored to avoid recursion.
+    pub fn request_close(&mut self, object: ObjectId) -> Result<(), Box<dyn Error>> {
+        if self.close_request_active {
+            self.close_requests.push(object);
+            return Ok(());
+        }
+        self.close_request_active = true;
+        let (x, y) = self.window_event_point(object);
+        let outcome = self.behavior.dispatch_direct(
+            &self.tree,
+            self.shell.inspector(),
+            Some(&self.styles),
+            &self.names,
+            EventKind::WindowCloseRequest,
+            object,
+            x,
+            y,
+            None,
+            None,
+            KeyMods::default(),
+        );
+        let result = self.apply_outcome(object, outcome);
+        self.close_request_active = false;
+        let consumed = result?.consumed;
+        if !consumed {
+            self.close_requests.push(object);
+        }
         Ok(())
     }
 
@@ -888,6 +982,7 @@ impl Workspace {
 
     /// Dispatches a key event to the global handler first, then to the focused
     /// object. Returns `true` when either handler consumed it.
+    #[allow(dead_code)] // Compatibility wrapper; callers pass all modifiers via `dispatch_key_with_mods`.
     pub fn dispatch_key(
         &mut self,
         kind: EventKind,
@@ -896,6 +991,28 @@ impl Workspace {
         y: f64,
         alt: bool,
         shift: bool,
+    ) -> Result<bool, Box<dyn Error>> {
+        self.dispatch_key_with_mods(
+            kind,
+            key,
+            x,
+            y,
+            KeyMods {
+                alt,
+                shift,
+                ..KeyMods::default()
+            },
+        )
+    }
+
+    /// Like [`Workspace::dispatch_key`], but forwards every modifier to Lua.
+    pub fn dispatch_key_with_mods(
+        &mut self,
+        kind: EventKind,
+        key: u32,
+        x: f64,
+        y: f64,
+        mods: KeyMods,
     ) -> Result<bool, Box<dyn Error>> {
         let target = self
             .tree
@@ -911,7 +1028,7 @@ impl Workspace {
             y,
             None,
             Some(key),
-            KeyMods { alt, shift },
+            mods,
         );
         if self.apply_outcome(target, global)?.consumed {
             return Ok(true);
@@ -935,7 +1052,7 @@ impl Workspace {
             y,
             None,
             Some(key),
-            KeyMods { alt, shift },
+            mods,
         );
         Ok(self.apply_outcome(target, outcome)?.consumed)
     }
@@ -1070,7 +1187,7 @@ impl Workspace {
             self.focus_window(target)?;
         } else {
             if outcome.focus {
-                self.tree.set_focus(Some(target))?;
+                self.set_focus(Some(target))?;
             }
             if outcome.raise {
                 self.raise_window(target)?;
@@ -1080,8 +1197,8 @@ impl Workspace {
             self.tree.set_rect(target, rect)?;
             self.note_resize(target);
         }
-        if outcome.close {
-            self.close_requests.push(target);
+        if outcome.close && !self.close_request_active {
+            self.request_close(target)?;
         }
         let relayout = !outcome.windows.is_empty();
         self.apply_window_actions(outcome.windows)?;
@@ -1129,14 +1246,14 @@ impl Workspace {
                 self.focus_window(object)?;
             } else {
                 if action.focus {
-                    self.tree.set_focus(Some(object))?;
+                    self.set_focus(Some(object))?;
                 }
                 if action.raise {
                     self.raise_window(object)?;
                 }
             }
-            if action.close {
-                self.close_requests.push(object);
+            if action.close && !self.close_request_active {
+                self.request_close(object)?;
             }
         }
         Ok(())
