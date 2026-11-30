@@ -152,10 +152,13 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   обычный outcome (`set`, `rect`, `windows`, `focus`, `raise`, `close`,
   `consume`) плюс `stop = true`; `nil`/`false` тоже останавливают объект.
   `Workspace::tick_frame` вызывается из `Presenter::prepare` до damage-гейта, а
-  `needs_frame`/`prepare` учитывают `animations_active()`: кадры запрашиваются,
-  только пока есть незавершённые `on_frame`, плюс один финальный кадр. Ошибка
-  или кривой результат снимает только этот объект с анимации. Глобальный
-  `wm.global` не принимает `on_frame` — анимация принадлежит объекту.
+  `needs_frame`/`prepare` учитывают `animations_active(now)`: кадры запрашиваются,
+  только пока есть незавершённые `on_frame` и подошёл их срок, плюс один
+  финальный кадр. `frame_interval` (мс, целое > 0) на типе/объекте задаёт
+  минимальный период между вызовами; без него — каждый тик. `dt_ms` считается
+  отдельно для каждого объекта, поэтому 30 fps обои не сбивают 60 fps анимации
+  окна. Ошибка или кривой результат снимает только этот объект с анимации.
+  Глобальный `wm.global` не принимает `on_frame` — анимация принадлежит объекту.
 - **`wm.command`/`wm.exec` — только allowlist.** `wm.command(name, argv)`
   объявляет программу, `wm.exec(name)` запускает уже объявленную и возвращает
   pid. `argv` — непустая последовательность непустых строк; оболочки,
@@ -250,11 +253,15 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   (корень — каталог конфига) либо `builtin:<name>` (`builtin:sea.vert|frag`
   встроены в бинарь), GLSL в рантайме не компилируется. Регистрация идёт один
   раз в `Workspace::ensure_materials`; ошибка материала не роняет кадр.
-  Кастомный шейдер получает 16-байтовый push-constant блок
-  `{ float time; float width; float height; float reserved; }` (секунды и
-  physical-размер target) во всех батчах; built-in пайплайны его игнорируют.
-  Анимированный материал сам кадры не запрашивает: объект должен держать
-  `on_frame`, иначе presenter остановит idle-кадры и картинка замрёт.
+  Кастомный шейдер получает 48-байтовый push-constant блок: `time`, `width`,
+  `height`, `reserved` и восемь параметров. Имена параметров задаются в
+  `wm.material(... parameters = { "speed", ... })`, значения — в обычном
+  стиле объекта `shader = { speed = 1.0, ... }`; список или массив в стиле
+  заполняет слоты позиционно. В рендерер это идёт как `DrawCommand::ShaderQuad`
+  (только когда есть ненулевые параметры), так что новый материал не требует
+  Rust-кода. Built-in пайплайны блок игнорируют. Анимированный материал сам
+  кадры не запрашивает: объект должен держать `on_frame` + `frame_interval`,
+  иначе presenter остановит idle-кадры и картинка замрёт.
 - **`wm.image` — PNG через тот же asset-whitelist.** `wm.image(name, path)`
   объявляется в `ui()`; `path` читается через whitelist, а `builtin:<name>`
   берёт встроенный ассет (`builtin:wallpaper` из `assets/wallpaper.png`,

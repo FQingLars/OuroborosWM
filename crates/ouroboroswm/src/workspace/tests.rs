@@ -2437,7 +2437,7 @@ fn on_frame_uses_real_elapsed_time_and_stops_when_idle() {
         end"##,
     );
     let mut workspace = Workspace::with_layout(&desktop(), &source).unwrap();
-    assert!(workspace.animations_active());
+    assert!(workspace.animations_active(std::time::Instant::now()));
 
     let start = Instant::now();
     assert!(workspace.tick_frame(start));
@@ -2448,9 +2448,47 @@ fn on_frame_uses_real_elapsed_time_and_stops_when_idle() {
     assert_eq!(ticker_phase(&workspace, "ticker"), 50.0);
     assert!(workspace.tick_frame(start + Duration::from_millis(80)));
     assert_eq!(ticker_phase(&workspace, "ticker"), 80.0);
-    assert!(!workspace.animations_active());
+    assert!(!workspace.animations_active(std::time::Instant::now()));
     assert!(!workspace.tick_frame(start + Duration::from_millis(200)));
     assert_eq!(ticker_phase(&workspace, "ticker"), 80.0);
+}
+
+#[test]
+fn frame_interval_throttles_dispatch_without_stopping_the_animation() {
+    use std::time::{Duration, Instant};
+
+    let source = r##"
+        function ui()
+            wm.type("ticker", {
+                attributes = {
+                    { name = "phase", kind = "float", default = 0 },
+                },
+                frame_interval = 33,
+                on_frame = function(self, event)
+                    return { set = { phase = (self.attributes.phase or 0) + event.dt_ms } }
+                end,
+            })
+            wm.spawn("ticker", nil, {
+                name = "ticker",
+                rect = { x = 0, y = 0, width = 10, height = 10 },
+            })
+        end
+        function layout(ctx) return {} end
+    "##;
+    let mut workspace = Workspace::with_layout(&desktop(), source).unwrap();
+    let start = Instant::now();
+
+    assert!(workspace.tick_frame(start));
+    assert_eq!(ticker_phase(&workspace, "ticker"), 0.0);
+    assert!(!workspace.animations_active(start + Duration::from_millis(10)));
+    assert!(!workspace.tick_frame(start + Duration::from_millis(10)));
+    assert_eq!(ticker_phase(&workspace, "ticker"), 0.0);
+
+    assert!(workspace.animations_active(start + Duration::from_millis(33)));
+    assert!(workspace.tick_frame(start + Duration::from_millis(33)));
+    assert_eq!(ticker_phase(&workspace, "ticker"), 33.0);
+    assert!(!workspace.tick_frame(start + Duration::from_millis(60)));
+    assert_eq!(ticker_phase(&workspace, "ticker"), 33.0);
 }
 
 #[test]
@@ -2467,7 +2505,7 @@ fn on_frame_false_runs_once_and_does_not_rearm() {
 
     assert!(workspace.tick_frame(start));
     assert_eq!(ticker_phase(&workspace, "ticker"), 1.0);
-    assert!(!workspace.animations_active());
+    assert!(!workspace.animations_active(std::time::Instant::now()));
     assert!(!workspace.tick_frame(start + Duration::from_millis(16)));
     assert_eq!(ticker_phase(&workspace, "ticker"), 1.0);
 }
@@ -2504,7 +2542,7 @@ fn on_frame_errors_isolate_to_the_failing_object() {
     assert!(workspace.tick_frame(start));
     assert_eq!(ticker_phase(&workspace, "bad"), 0.0);
     assert_eq!(ticker_phase(&workspace, "good"), 0.0);
-    assert!(workspace.animations_active());
+    assert!(workspace.animations_active(std::time::Instant::now()));
 
     assert!(workspace.tick_frame(start + Duration::from_millis(16)));
     assert_eq!(ticker_phase(&workspace, "bad"), 0.0);
@@ -2552,7 +2590,7 @@ fn timers_gate_frames_by_interval_and_first_tick_reports_the_interval() {
     );
     let mut workspace = Workspace::with_layout(&desktop(), &source).unwrap();
     assert!(workspace.behavior.has_timer_handlers());
-    assert!(!workspace.animations_active());
+    assert!(!workspace.animations_active(std::time::Instant::now()));
 
     // The first check only asks for one frame: it arms the timer without
     // dispatching it, so startup does not run the handler early.
@@ -2576,7 +2614,7 @@ fn timers_gate_frames_by_interval_and_first_tick_reports_the_interval() {
     assert!(!workspace.tick_timers(start + Duration::from_millis(1999)));
     assert!(workspace.tick_timers(start + Duration::from_millis(2000)));
     assert_phase(&workspace, "ticker", 2000.0);
-    assert!(!workspace.animations_active());
+    assert!(!workspace.animations_active(std::time::Instant::now()));
 }
 
 #[test]
@@ -2824,6 +2862,51 @@ fn object_material_resolves_and_falls_back_to_the_default() {
 
     workspace.material_ids.insert("fancy".to_owned(), None);
     assert_eq!(background_material(&workspace), basic);
+}
+
+#[test]
+fn style_shader_parameters_fill_the_material_slots() {
+    use ouroboroswm_renderer::{DrawCommand, MaterialId};
+
+    let source = r##"
+        function ui()
+            wm.type("card", { attributes = {} })
+            wm.spawn("card", nil, {
+                name = "card",
+                rect = { x = 0, y = 0, width = 40, height = 20 },
+            })
+            wm.style("theme", "card", {
+                background = "#112233",
+                material = "sea",
+                shader = { speed = 1.0, scale = 3.4, foam = 1.25 },
+            })
+        end
+        function layout(ctx) return {} end
+    "##;
+    let mut workspace = Workspace::with_layout(&desktop(), source).unwrap();
+    workspace
+        .material_ids
+        .insert("sea".to_owned(), Some(MaterialId::from_raw(9)));
+    workspace.material_params.insert(
+        "sea".to_owned(),
+        vec![
+            "speed".to_owned(),
+            "scale".to_owned(),
+            "warp".to_owned(),
+            "foam".to_owned(),
+        ],
+    );
+
+    let params = scene_of(&workspace, &desktop())
+        .commands()
+        .iter()
+        .find_map(|command| match command {
+            DrawCommand::ShaderQuad { params, .. } => Some(*params),
+            _ => None,
+        })
+        .expect("shader quad");
+    assert_eq!(params[..4], [1.0, 3.4, 0.0, 1.25]);
+    assert_eq!(params[4..], [0.0; 4]);
 }
 
 #[test]

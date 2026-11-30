@@ -270,12 +270,14 @@ function ui()
     -- Built-in PNG icons and the wallpaper are embedded in the binary as
     -- `builtin:<name>` images, so the shipped config stays self-contained.
     wm.image("wallpaper", "builtin:wallpaper")
-    -- Animated SPIR-V wallpaper: two Voronoi layers warped by slow swells.
+    -- Animated SPIR-V wallpaper: one Voronoi layer warped by slow swells.
     -- `builtin:` reads the shader embedded in the binary, so the default
-    -- config needs no files next to init.lua.
+    -- config needs no files next to init.lua. Parameters are exposed to the
+    -- style cascade below through the `shader` map; order matters.
     wm.material("sea", {
         vertex = "builtin:sea.vert",
         fragment = "builtin:sea.frag",
+        parameters = { "speed", "scale", "warp", "foam", "glint", "vignette", "contrast" },
     })
     wm.image("icon-terminal", "builtin:icon-terminal")
     wm.image("icon-files", "builtin:icon-files")
@@ -2406,6 +2408,20 @@ function ui()
         border_color = "#45475a",
         border_width = 1,
     })
+    -- Shader tunables live in the same cascade as colors and sizes. Edit the
+    -- values here or through the inspector; `sea.frag` reads them in this
+    -- order from the material's `parameters` list.
+    wm.style("theme", "desktop", {
+        shader = {
+            speed = 1.0,
+            scale = 3.4,
+            warp = 0.62,
+            foam = 1.25,
+            glint = 0.18,
+            vignette = 0.55,
+            contrast = 1.05,
+        },
+    })
 
     -- Full-output scene object below client windows. Two jobs: it draws the
     -- vignette over the builtin wallpaper, and it gives empty desktop clicks a
@@ -2421,6 +2437,9 @@ function ui()
             width = config.desktop.width,
             height = config.desktop.height,
         },
+        -- 33 ms ≈ 30 fps. The shader is decorative; wasting a full GPU frame
+        -- at 60 Hz for it is unnecessary and heats the iGPU.
+        frame_interval = 33,
         draw = function(self, ctx)
             local w = math.max(0, ctx.width or self.rect.width)
             local h = math.max(0, ctx.height or self.rect.height)
@@ -2476,9 +2495,9 @@ function ui()
             return { consume = true }
         end,
         -- The sea shader reads time from the renderer push constant, but the
-        -- presenter still needs a reason to draw every frame. Returning true
-        -- keeps this one object in the animation set; the engine skips no
-        -- frames while the live wallpaper is visible.
+        -- presenter still needs a reason to schedule animation frames.
+        -- `frame_interval` above throttles dispatch to ~30 fps; returning true
+        -- keeps the object armed until the config is rebuilt.
         on_frame = function(self, event)
             return true
         end,

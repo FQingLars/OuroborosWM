@@ -9,6 +9,8 @@ pub(super) struct SceneAssets<'a> {
     pub basic: MaterialId,
     /// Registered custom materials; `None` marks a material that failed.
     pub materials: &'a HashMap<String, Option<MaterialId>>,
+    /// Ordered parameter names per material, used for style-level `shader`.
+    pub material_params: &'a HashMap<String, Vec<String>>,
     /// Uploaded image textures keyed by `wm.image` name.
     pub textures: &'a HashMap<String, Option<TextureId>>,
     /// Declared images, used for aspect-ratio math without a GPU query.
@@ -69,6 +71,52 @@ impl SceneAssets<'_> {
             .map(|image| (image.width, image.height))
     }
 
+    /// Resolves the object's `shader` style for `material_name`.
+    ///
+    /// A map is read by the ordered parameter names declared in `wm.material`;
+    /// an array fills the eight slots positionally. Missing or invalid values
+    /// become zero, which keeps one bad style from failing the whole frame.
+    fn shader_params(&self, style: &ComputedStyle, material_name: Option<&str>) -> [f32; 8] {
+        let Some(value) = style.get("shader") else {
+            return [0.0; 8];
+        };
+        let mut params = [0.0f32; 8];
+        match value {
+            serde_json::Value::Array(items) => {
+                for (slot, item) in params.iter_mut().zip(items) {
+                    if let Some(number) = item.as_f64().filter(|number| number.is_finite()) {
+                        *slot = number as f32;
+                    }
+                }
+            }
+            serde_json::Value::Object(map) => {
+                if let Some(names) = material_name.and_then(|name| self.material_params.get(name)) {
+                    for (slot, name) in params.iter_mut().zip(names) {
+                        if let Some(number) = map
+                            .get(name)
+                            .and_then(serde_json::Value::as_f64)
+                            .filter(|number| number.is_finite())
+                        {
+                            *slot = number as f32;
+                        }
+                    }
+                } else {
+                    for (index, slot) in params.iter_mut().enumerate() {
+                        if let Some(number) = map
+                            .get(&format!("p{index}"))
+                            .and_then(serde_json::Value::as_f64)
+                            .filter(|number| number.is_finite())
+                        {
+                            *slot = number as f32;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        params
+    }
+
     fn warn_once(&self, key: &str, message: &str) {
         log_once(self.warned, key, message);
     }
@@ -115,6 +163,7 @@ impl Workspace {
         let assets = SceneAssets {
             basic: material,
             materials: &self.material_ids,
+            material_params: &self.material_params,
             textures: &self.image_ids,
             declared: &self.images,
             warned: &self.warned,
@@ -156,6 +205,7 @@ impl Workspace {
                     node.z(),
                     &commands,
                     &assets,
+                    style,
                     window,
                 ),
                 Some(Err(error)) => {
@@ -275,6 +325,10 @@ fn push_clipped_texture(
     });
 }
 
+fn has_shader_params(params: &[f32; 8]) -> bool {
+    params.iter().any(|value| *value != 0.0)
+}
+
 fn unit_scale(scale: f32) -> f32 {
     if scale.is_finite() && scale > 0.0 {
         scale
@@ -283,6 +337,7 @@ fn unit_scale(scale: f32) -> f32 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_ui_commands(
     scene: &mut Scene,
     origin: Rect,
@@ -290,6 +345,7 @@ fn push_ui_commands(
     z: i32,
     commands: &[UiDrawCommand],
     assets: &SceneAssets<'_>,
+    style: &ComputedStyle,
     window: Option<&WindowDraw>,
 ) {
     let base = 10 + z.saturating_mul(4);
@@ -299,10 +355,12 @@ fn push_ui_commands(
                 rect,
                 color,
                 material,
+                params,
                 z,
             } => {
+                let material_name = material.as_deref();
                 let Some(material) =
-                    resolve_material(material.as_deref(), assets.materials, assets.basic)
+                    resolve_material(material_name, assets.materials, assets.basic)
                 else {
                     continue;
                 };
@@ -310,17 +368,19 @@ fn push_ui_commands(
                     eprintln!("lua draw: invalid color '{color}'");
                     continue;
                 };
-                scene.push(quad(
-                    Rect::new(
-                        origin.x + rect.x,
-                        origin.y + rect.y,
-                        rect.width,
-                        rect.height,
-                    ),
-                    color,
-                    material,
-                    base.saturating_add(*z),
-                ));
+                let params = params.unwrap_or_else(|| assets.shader_params(style, material_name));
+                let placed = Rect::new(
+                    origin.x + rect.x,
+                    origin.y + rect.y,
+                    rect.width,
+                    rect.height,
+                );
+                let command = if material == assets.basic || !has_shader_params(&params) {
+                    quad(placed, color, material, base.saturating_add(*z))
+                } else {
+                    shader_quad(placed, color, material, params, base.saturating_add(*z))
+                };
+                scene.push(command);
             }
             UiDrawCommand::Text {
                 origin: text_origin,
@@ -424,7 +484,9 @@ fn push_object(
     }
 
     let base = 10 + z.saturating_mul(4);
-    let material = assets.material(style_text(style, &["material"]));
+    let material_name = style_text(style, &["material"]);
+    let material = assets.material(material_name);
+    let shader_params = assets.shader_params(style, material_name);
     let opacity = style_opacity(style);
 
     // A simple hard-edged drop shadow behind the object. It is drawn one z
@@ -444,7 +506,14 @@ fn push_object(
         && let Some(color) = style_color(style, "background")?
         && color.a > 0.0
     {
-        scene.push(quad(rect, with_opacity(color, opacity), material, base));
+        let color = with_opacity(color, opacity);
+        scene.push(
+            if material == assets.basic || !has_shader_params(&shader_params) {
+                quad(rect, color, material, base)
+            } else {
+                shader_quad(rect, color, material, shader_params, base)
+            },
+        );
     }
 
     // `background_gradient` paints over the flat background and below the
@@ -512,7 +581,13 @@ fn push_object(
     {
         let color = with_opacity(color, opacity);
         for border in borders(rect, width) {
-            scene.push(quad(border, color, material, base + 1));
+            scene.push(
+                if material == assets.basic || !has_shader_params(&shader_params) {
+                    quad(border, color, material, base + 1)
+                } else {
+                    shader_quad(border, color, material, shader_params, base + 1)
+                },
+            );
         }
     }
 
@@ -821,6 +896,22 @@ pub fn quad(rect: Rect, color: Color, material: MaterialId, z: i32) -> DrawComma
         rect,
         color,
         material,
+        z,
+    }
+}
+
+pub fn shader_quad(
+    rect: Rect,
+    color: Color,
+    material: MaterialId,
+    params: [f32; 8],
+    z: i32,
+) -> DrawCommand {
+    DrawCommand::ShaderQuad {
+        rect,
+        color,
+        material,
+        params,
         z,
     }
 }

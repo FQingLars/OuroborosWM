@@ -154,6 +154,8 @@ pub struct Workspace {
     declarations: HashMap<u64, ObjectId>,
     behavior: BehaviorRuntime,
     material_ids: HashMap<String, Option<MaterialId>>,
+    /// Ordered shader parameter names per material, used to resolve style maps.
+    material_params: HashMap<String, Vec<String>>,
     /// RGBA8 images declared by `wm.image`, decoded at config load time.
     images: Vec<UiImage>,
     /// Uploaded textures keyed by image name; `None` means the upload failed.
@@ -188,8 +190,11 @@ pub struct Workspace {
 /// scanning the whole tree every idle frame.
 #[derive(Debug, Default)]
 struct FrameClock {
-    last: Option<Instant>,
+    /// Last dispatch per object, used for `event.dt_ms` with mixed intervals.
+    last: HashMap<ObjectId, Instant>,
     active: HashSet<ObjectId>,
+    /// Earliest next dispatch per active object.
+    next_due: HashMap<ObjectId, Instant>,
     /// Objects whose `on_frame` returned `false`/`stop`; they are not re-armed
     /// until the configuration is rebuilt.
     finished: HashSet<ObjectId>,
@@ -359,6 +364,7 @@ impl Workspace {
             declarations,
             behavior,
             material_ids: HashMap::new(),
+            material_params: HashMap::new(),
             images,
             image_ids: HashMap::new(),
             warned: RefCell::new(HashSet::new()),
@@ -549,6 +555,8 @@ impl Workspace {
             if self.material_ids.contains_key(&material.name) {
                 continue;
             }
+            self.material_params
+                .insert(material.name.clone(), material.parameters.clone());
             match renderer.register_material(
                 &material.vertex_spv,
                 &material.fragment_spv,
@@ -617,6 +625,7 @@ impl Workspace {
     /// [`Workspace::ensure_materials`] re-registers every declared material.
     pub fn reset_materials(&mut self) {
         self.material_ids.clear();
+        self.material_params.clear();
     }
 
     /// GPU texture of a declared image, if it uploaded successfully.
@@ -644,9 +653,15 @@ impl Workspace {
     /// request frames only while an animation needs them. When every handler
     /// returned `false`/`stop` the next idle frame is preserved.
     #[must_use]
-    pub fn animations_active(&self) -> bool {
+    pub fn animations_active(&self, now: Instant) -> bool {
         self.behavior.has_frame_handlers()
-            && (!self.frames.active.is_empty() || self.frames.scanned != self.tree.len())
+            && (self.frames.scanned != self.tree.len()
+                || self.frames.active.iter().any(|object| {
+                    self.frames
+                        .next_due
+                        .get(object)
+                        .is_none_or(|due| *due <= now)
+                }))
     }
 
     /// Runs every active `on_frame` handler with the real time since the
@@ -673,32 +688,44 @@ impl Workspace {
                     && self.behavior.is_frame_target(self.shell.inspector(), id)
                 {
                     self.frames.active.insert(id);
+                    self.frames.next_due.insert(id, now);
                 }
             }
         }
 
         if self.frames.active.is_empty() {
-            self.frames.last = None;
+            self.frames.last.clear();
+            self.frames.next_due.clear();
             return false;
         }
 
-        // The first frame after idle uses `dt = 0`: there is no meaningful
-        // elapsed time and a large jump would finish one-shot animations
-        // instantly.
-        let dt_ms = self.frames.last.map_or(0.0, |last| {
-            now.saturating_duration_since(last).as_secs_f64() * 1000.0
-        });
-        let dt_ms = dt_ms.clamp(0.0, MAX_FRAME_DT_MS);
-        self.frames.last = Some(now);
+        let targets: Vec<ObjectId> = self
+            .frames
+            .active
+            .iter()
+            .copied()
+            .filter(|id| self.frames.next_due.get(id).is_none_or(|due| *due <= now))
+            .collect();
+        if targets.is_empty() {
+            return false;
+        }
 
-        let targets: Vec<ObjectId> = self.frames.active.iter().copied().collect();
         let mut ran = false;
         for id in targets {
             if !self.tree.contains(id) {
                 self.frames.active.remove(&id);
+                self.frames.next_due.remove(&id);
+                self.frames.last.remove(&id);
                 self.frames.finished.insert(id);
                 continue;
             }
+            // The first frame after idle uses `dt = 0`: there is no meaningful
+            // elapsed time and a large jump would finish one-shot animations
+            // instantly.
+            let dt_ms = self.frames.last.get(&id).map_or(0.0, |last| {
+                now.saturating_duration_since(*last).as_secs_f64() * 1000.0
+            });
+            let dt_ms = dt_ms.clamp(0.0, MAX_FRAME_DT_MS);
             let Some(outcome) = self.behavior.dispatch_frame(
                 &self.tree,
                 self.shell.inspector(),
@@ -708,14 +735,23 @@ impl Workspace {
                 dt_ms,
             ) else {
                 self.frames.active.remove(&id);
+                self.frames.next_due.remove(&id);
+                self.frames.last.remove(&id);
                 self.frames.finished.insert(id);
                 continue;
             };
             ran = true;
+            self.frames.last.insert(id, now);
+            let interval = self.behavior.frame_interval_ms(self.shell.inspector(), id);
+            self.frames
+                .next_due
+                .insert(id, now + std::time::Duration::from_millis(interval));
             let stop = outcome.stop || !outcome.errors.is_empty();
             let failed = self.apply_outcome(id, outcome).is_err();
             if stop || failed {
                 self.frames.active.remove(&id);
+                self.frames.next_due.remove(&id);
+                self.frames.last.remove(&id);
                 self.frames.finished.insert(id);
             }
         }

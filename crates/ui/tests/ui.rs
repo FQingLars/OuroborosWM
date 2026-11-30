@@ -1134,12 +1134,14 @@ fn builtin_material_shaders_are_embedded_and_validated() {
             wm.material("sea", {
                 vertex = "builtin:sea.vert",
                 fragment = "builtin:sea.frag",
+                parameters = { "speed", "scale", "foam" },
             })
         end
     "#;
     let config = UiConfig::load(source).unwrap();
     let material = &config.materials()[0];
     assert_eq!(material.name, "sea");
+    assert_eq!(material.parameters, ["speed", "scale", "foam"]);
     assert_eq!(material.vertex_spv.get(..4), Some([3, 2, 35, 7].as_slice()));
     assert_eq!(
         material.fragment_spv.get(..4),

@@ -236,6 +236,38 @@ impl<'a> SceneRenderer<'a> {
                             descriptor_set: None,
                             vertices,
                             indices: None,
+                            params: [0.0; 8],
+                            push_constants: None,
+                        }),
+                    }
+                }
+                DrawCommand::ShaderQuad {
+                    rect,
+                    color,
+                    material,
+                    params,
+                    ..
+                } => {
+                    let pipeline = self.solid_pipeline(material)?;
+                    let mut vertices = Vec::new();
+                    push_quad(&mut vertices, rect, color, width, height);
+                    if vertices.is_empty() {
+                        continue;
+                    }
+                    match batches.last_mut() {
+                        Some(batch)
+                            if batch.descriptor_set.is_none()
+                                && batch.pipeline.pipeline == pipeline.pipeline
+                                && batch.params == params =>
+                        {
+                            batch.append(vertices, None)?;
+                        }
+                        _ => batches.push(DrawBatch {
+                            pipeline,
+                            descriptor_set: None,
+                            vertices,
+                            indices: None,
+                            params,
                             push_constants: None,
                         }),
                     }
@@ -263,6 +295,7 @@ impl<'a> SceneRenderer<'a> {
                             descriptor_set: Some(descriptor_set),
                             vertices,
                             indices: None,
+                            params: [0.0; 8],
                             push_constants: None,
                         }),
                     }
@@ -303,6 +336,7 @@ impl<'a> SceneRenderer<'a> {
                             descriptor_set: Some(descriptor_set),
                             vertices,
                             indices: None,
+                            params: [0.0; 8],
                             push_constants: None,
                         }),
                     }
@@ -332,15 +366,20 @@ impl<'a> SceneRenderer<'a> {
                             descriptor_set: None,
                             vertices,
                             indices: Some(indices),
+                            params: [0.0; 8],
                             push_constants: None,
                         }),
                     }
                 }
             }
         }
-        let frame = frame_push_constants(self.frame_time.get(), width, height);
         for batch in &mut batches {
-            batch.push_constants = Some(frame);
+            batch.push_constants = Some(frame_push_constants(
+                self.frame_time.get(),
+                width,
+                height,
+                &batch.params,
+            ));
         }
         Ok(batches)
     }
@@ -368,15 +407,20 @@ impl<'a> SceneRenderer<'a> {
     }
 }
 
-/// Packs the 16-byte frame block shared by all pipelines: seconds, physical
-/// width, physical height, then one reserved float. Shaders read this with a
-/// matching `layout(push_constant)` block; built-in pipelines ignore it.
-fn frame_push_constants(time: f32, width: u32, height: u32) -> [u8; 16] {
-    let mut bytes = [0u8; 16];
+/// Packs the 48-byte block shared by all pipelines: seconds, physical width,
+/// physical height, one reserved float, then eight per-object shader
+/// parameters. Shaders read this with a matching `layout(push_constant)`
+/// block; built-in pipelines ignore it.
+fn frame_push_constants(time: f32, width: u32, height: u32, params: &[f32; 8]) -> [u8; 48] {
+    let mut bytes = [0u8; 48];
     bytes[0..4].copy_from_slice(&time.to_le_bytes());
     bytes[4..8].copy_from_slice(&(width as f32).to_le_bytes());
     bytes[8..12].copy_from_slice(&(height as f32).to_le_bytes());
     bytes[12..16].copy_from_slice(&0.0f32.to_le_bytes());
+    for (index, value) in params.iter().enumerate() {
+        let offset = 16 + index * 4;
+        bytes[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+    }
     bytes
 }
 
@@ -1252,10 +1296,11 @@ mod tests {
             .register_material(SEA_VERTEX_SPV, SEA_FRAGMENT_SPV, "main", "main")
             .unwrap();
         let mut scene = Scene::new();
-        scene.push(DrawCommand::Quad {
+        scene.push(DrawCommand::ShaderQuad {
             rect: Rect::new(0.0, 0.0, 32.0, 32.0),
             color: Color::WHITE,
             material: sea,
+            params: [1.0, 3.4, 0.62, 1.25, 0.18, 0.55, 1.05, 0.0],
             z: 0,
         });
 
@@ -1276,6 +1321,25 @@ mod tests {
         assert_ne!(
             first, second,
             "the sea shader must animate from the frame push constant"
+        );
+
+        let mut restyled = Scene::new();
+        restyled.push(DrawCommand::ShaderQuad {
+            rect: Rect::new(0.0, 0.0, 32.0, 32.0),
+            color: Color::WHITE,
+            material: sea,
+            params: [0.0, 9.0, 2.5, 3.0, 1.0, 0.1, 1.6, 0.0],
+            z: 0,
+        });
+        renderer.set_frame_time(0.0);
+        let styled = renderer
+            .render(&target, &restyled, Color::BLACK)
+            .unwrap()
+            .pixel_rgba(16, 16)
+            .unwrap();
+        assert_ne!(
+            first, styled,
+            "style-driven shader parameters must reach the material"
         );
     }
 

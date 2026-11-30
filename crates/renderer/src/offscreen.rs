@@ -24,9 +24,11 @@ pub(crate) struct DrawBatch<'a> {
     pub(crate) descriptor_set: Option<vk::DescriptorSet>,
     pub(crate) vertices: Vec<Vertex>,
     pub(crate) indices: Option<Vec<u32>>,
-    /// Frame-global push constants (time, width, height, reserved). Shared by
-    /// every batch in one frame and read by animated custom materials.
-    pub(crate) push_constants: Option<[u8; 16]>,
+    /// Per-object shader parameters appended after the frame clock.
+    pub(crate) params: [f32; 8],
+    /// Frame clock plus per-object parameters. The first 16 bytes are shared
+    /// by every batch; the remaining 32 bytes are eight shader parameters.
+    pub(crate) push_constants: Option<[u8; 48]>,
 }
 
 impl DrawBatch<'_> {
@@ -344,6 +346,7 @@ impl<'a> OffscreenTarget<'a> {
             descriptor_set: None,
             vertices: vertices.to_vec(),
             indices: None,
+            params: [0.0; 8],
             push_constants: None,
         };
         self.render_batches(clear, &[batch])
@@ -363,6 +366,7 @@ impl<'a> OffscreenTarget<'a> {
             descriptor_set: Some(descriptor_set),
             vertices: vertices.to_vec(),
             indices: None,
+            params: [0.0; 8],
             push_constants: None,
         };
         self.render_batches(clear, &[batch])

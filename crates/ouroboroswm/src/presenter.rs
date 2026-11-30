@@ -170,7 +170,7 @@ impl Presenter {
         self.force
             || protocol.dirty()
             || !self.damage.is_empty()
-            || protocol.state.workspace.animations_active()
+            || protocol.state.workspace.animations_active(now)
             || protocol.state.workspace.timers_active(now)
             || protocol.state.screencopy.has_ready()
     }
@@ -242,7 +242,7 @@ impl Presenter {
         if !self.force
             && !protocol.dirty()
             && self.damage.is_empty()
-            && !protocol.state.workspace.animations_active()
+            && !protocol.state.workspace.animations_active(now)
             && !protocol.state.workspace.timers_active(now)
         {
             return Ok(None);

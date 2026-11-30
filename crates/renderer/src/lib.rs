@@ -523,6 +523,19 @@ pub enum DrawCommand {
         material: MaterialId,
         z: i32,
     },
+    /// A quad with up to eight per-object shader parameters.
+    ///
+    /// The parameters are appended to the frame push-constant block after the
+    /// clock/size values, so a custom material can expose tunables through the
+    /// style cascade without a new descriptor set or uniform buffer. Built-in
+    /// pipelines ignore them.
+    ShaderQuad {
+        rect: Rect,
+        color: Color,
+        material: MaterialId,
+        params: [f32; 8],
+        z: i32,
+    },
     /// Single-line (or `\n`-separated) text drawn with the built-in glyph
     /// atlas. `origin` is the top-left corner of the first line box, `size` is
     /// the pixel size, and `material` may be [`crate::SceneRenderer::material`]
@@ -572,6 +585,7 @@ impl DrawCommand {
     pub const fn material(&self) -> Option<MaterialId> {
         match self {
             Self::Quad { material, .. }
+            | Self::ShaderQuad { material, .. }
             | Self::Text { material, .. }
             | Self::Custom { material, .. } => Some(*material),
             Self::Texture { .. } => None,
@@ -581,7 +595,10 @@ impl DrawCommand {
     #[must_use]
     pub const fn z(&self) -> i32 {
         match self {
-            Self::Quad { z, .. } | Self::Text { z, .. } | Self::Custom { z, .. } => *z,
+            Self::Quad { z, .. }
+            | Self::ShaderQuad { z, .. }
+            | Self::Text { z, .. }
+            | Self::Custom { z, .. } => *z,
             Self::Texture { z, .. } => *z,
         }
     }
@@ -651,6 +668,19 @@ impl Scene {
                     rect: rect(*source),
                     color: *color,
                     material: *material,
+                    z: *z,
+                },
+                DrawCommand::ShaderQuad {
+                    rect: source,
+                    color,
+                    material,
+                    params,
+                    z,
+                } => DrawCommand::ShaderQuad {
+                    rect: rect(*source),
+                    color: *color,
+                    material: *material,
+                    params: *params,
                     z: *z,
                 },
                 DrawCommand::Texture {
@@ -735,6 +765,19 @@ impl Scene {
                     rect: rect(*source),
                     color: *color,
                     material: *material,
+                    z: *z,
+                },
+                DrawCommand::ShaderQuad {
+                    rect: source,
+                    color,
+                    material,
+                    params,
+                    z,
+                } => DrawCommand::ShaderQuad {
+                    rect: rect(*source),
+                    color: *color,
+                    material: *material,
+                    params: *params,
                     z: *z,
                 },
                 DrawCommand::Texture {

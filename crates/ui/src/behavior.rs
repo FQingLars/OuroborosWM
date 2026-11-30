@@ -173,6 +173,8 @@ pub struct UiMaterial {
     pub fragment_spv: Vec<u8>,
     pub vertex_entry: String,
     pub fragment_entry: String,
+    /// Ordered parameter names exposed to the style cascade as `shader = { ... }`.
+    pub parameters: Vec<String>,
 }
 
 /// Paths collected from `wm.material` before assets are resolved.
@@ -183,6 +185,7 @@ pub(crate) struct UiMaterialSpec {
     pub fragment_path: String,
     pub vertex_entry: String,
     pub fragment_entry: String,
+    pub parameters: Vec<String>,
 }
 
 /// One custom draw command returned by a Lua `draw` function.
@@ -194,6 +197,9 @@ pub enum UiDrawCommand {
         rect: Rect,
         color: String,
         material: Option<String>,
+        /// Optional per-command parameters; style-level `shader` is used when
+        /// this is absent. Both fill the same eight shader slots.
+        params: Option<[f32; 8]>,
         z: i32,
     },
     Text {
@@ -226,6 +232,8 @@ pub struct BehaviorOverride {
     pub handlers: BTreeMap<EventKind, RegistryKey>,
     /// Period of `on_timer` in milliseconds; `None` uses the type default.
     pub timer_interval_ms: Option<u64>,
+    /// Minimum period between `on_frame` dispatches; `None` means every tick.
+    pub frame_interval_ms: Option<u64>,
 }
 
 impl fmt::Debug for BehaviorOverride {
@@ -234,6 +242,7 @@ impl fmt::Debug for BehaviorOverride {
             .field("has_draw", &self.draw.is_some())
             .field("handlers", &self.handlers.keys().collect::<Vec<_>>())
             .field("timer_interval_ms", &self.timer_interval_ms)
+            .field("frame_interval_ms", &self.frame_interval_ms)
             .finish()
     }
 }
@@ -499,6 +508,29 @@ impl BehaviorRuntime {
         interval
             .or_else(|| type_name.and_then(|name| self.type_defs.get(name)?.timer_interval_ms))
             .unwrap_or(DEFAULT_TIMER_INTERVAL_MS)
+    }
+
+    /// Minimum interval between `on_frame` dispatches for `id`.
+    ///
+    /// Zero means every compositor tick. Object overrides win over the type
+    /// declaration, matching handler resolution.
+    #[must_use]
+    pub fn frame_interval_ms(&self, inspector: &Inspector, id: ObjectId) -> u64 {
+        let mut interval = None;
+        let mut type_name = None;
+        if let Some(node) = self.nodes.get(&id) {
+            interval = node.overrides.frame_interval_ms;
+            type_name = Some(node.type_name.as_str());
+        }
+        let type_name = type_name.or_else(|| {
+            inspector
+                .bound_type(id)
+                .ok()
+                .and_then(|type_id| inspector.registry().name(type_id).ok())
+        });
+        interval
+            .or_else(|| type_name.and_then(|name| self.type_defs.get(name)?.frame_interval_ms))
+            .unwrap_or(0)
     }
 
     /// Dispatches one `dt_ms` animation tick to the object's `on_frame`
@@ -1520,6 +1552,7 @@ fn parse_draw_command(materials: &[UiMaterial], table: &Table) -> Result<UiDrawC
         .map_err(|error| error.to_string())?
         .unwrap_or(0);
     let z = i32::try_from(z).map_err(|_| "draw z does not fit in i32".to_owned())?;
+    let params = parse_shader_params(table)?;
 
     if table
         .get::<Option<bool>>("texture")
@@ -1622,8 +1655,30 @@ fn parse_draw_command(materials: &[UiMaterial], table: &Table) -> Result<UiDrawC
         rect,
         color,
         material,
+        params,
         z,
     })
+}
+
+fn parse_shader_params(table: &Table) -> Result<Option<[f32; 8]>, String> {
+    let Some(values) = table
+        .get::<Option<Table>>("params")
+        .map_err(|error| error.to_string())?
+    else {
+        return Ok(None);
+    };
+    let mut params = [0.0f32; 8];
+    for (index, value) in values.sequence_values::<f64>().enumerate() {
+        let value = value.map_err(|error| error.to_string())?;
+        if !value.is_finite() {
+            return Err("draw params must be finite".to_owned());
+        }
+        if index >= params.len() {
+            return Err("draw params accepts at most eight values".to_owned());
+        }
+        params[index] = value as f32;
+    }
+    Ok(Some(params))
 }
 
 fn rect_from_table(table: &Table) -> Result<Rect, String> {
@@ -1670,6 +1725,14 @@ pub(crate) fn parse_behavior(
             .filter(|interval| *interval > 0);
         behavior.timer_interval_ms = Some(interval.ok_or_else(|| {
             mlua::Error::runtime("timer_interval must be a positive integer (milliseconds)")
+        })?);
+    }
+    if let Some(interval) = table.get::<Option<i64>>("frame_interval")? {
+        let interval = u64::try_from(interval)
+            .ok()
+            .filter(|interval| *interval > 0);
+        behavior.frame_interval_ms = Some(interval.ok_or_else(|| {
+            mlua::Error::runtime("frame_interval must be a positive integer (milliseconds)")
         })?);
     }
     for kind in [

@@ -357,6 +357,7 @@ impl UiConfig {
                 fragment_spv: material_bytes(&runtime, &spec.fragment_path)?,
                 vertex_entry: spec.vertex_entry.clone(),
                 fragment_entry: spec.fragment_entry.clone(),
+                parameters: spec.parameters.clone(),
             });
         }
         let mut images = Vec::with_capacity(builder.images.len());
@@ -638,6 +639,22 @@ fn install(
             let fragment_entry = spec
                 .get::<Option<String>>("fragment_entry")?
                 .unwrap_or_else(|| "main".to_owned());
+            let mut parameters = Vec::new();
+            if let Some(list) = spec.get::<Option<mlua::Table>>("parameters")? {
+                for item in list.sequence_values::<String>() {
+                    let parameter = item?;
+                    if parameter.trim().is_empty() {
+                        return Err(lua_error("material parameter names must not be empty"));
+                    }
+                    if parameters.contains(&parameter) {
+                        return Err(lua_error("material parameter names must be unique"));
+                    }
+                    parameters.push(parameter);
+                }
+                if parameters.len() > 8 {
+                    return Err(lua_error("a material accepts at most eight parameters"));
+                }
+            }
 
             builder.apply(UiEvent::Material(UiMaterialSpec {
                 name,
@@ -645,6 +662,7 @@ fn install(
                 fragment_path,
                 vertex_entry,
                 fragment_entry,
+                parameters,
             }))
         })?,
     )?;
@@ -968,6 +986,9 @@ fn merge_behavior(base: &mut BehaviorOverride, overlay: BehaviorOverride) {
     }
     if overlay.timer_interval_ms.is_some() {
         base.timer_interval_ms = overlay.timer_interval_ms;
+    }
+    if overlay.frame_interval_ms.is_some() {
+        base.frame_interval_ms = overlay.frame_interval_ms;
     }
     for (kind, key) in overlay.handlers {
         base.handlers.insert(kind, key);
