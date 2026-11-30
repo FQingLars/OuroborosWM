@@ -253,9 +253,10 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   переиспользует rect'ы в `on_pointer_down`; minimized-окна остаются в списке,
   приглушены и клик возвращает их. `launcher` — обычный scene-объект
   (`visible=false`), меню-кнопка или Super переключает его. Это Rofi-подобный
-  вертикальный список 560×480: приложения из `wm.apps()` (XDG `.desktop`),
-  fuzzy-subsequence по name/keywords/comment/command + frecency из
-  `launch_count`/`last_launch_age`, прокрутка по `launcher_rows()`.
+  вертикальный список 520×420: приложения из `wm.apps()` (XDG `.desktop`),
+  fuzzy-subsequence по name и точная подстрока по keywords/executable (comment
+  в поиске не участвует) + frecency из `launch_count`/`last_launch_age`,
+  прокрутка по `launcher_rows()`.
   Enter/клик запускают `wm.launch_app(entry.id, config.launcher.terminal)`,
   стрелки/Tab/PageUp/PageDown/Home/End двигают выбор и скроллят его в вид,
   Backspace правит, Esc очищает/закрывает. Иконка — встроенный PNG по

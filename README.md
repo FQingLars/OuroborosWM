@@ -135,12 +135,13 @@ sudo ./packaging/install-session.sh
 - Правила окон: `floating_apps`/`floating_titles` в `ui()` открывают известные
   диалоги и утилиты по центру; остальные окна каскадом. Списки — обычные данные,
   их можно дополнять без Rust.
-- Лаунчер: Rofi-подобная модальная карточка 560x480 с вертикальным списком,
+- Лаунчер: Rofi-подобная модальная карточка 520x420 с вертикальным списком,
   поиском и счётчиком результатов. Список приложений собирается из XDG
   `.desktop`-файлов (`XDG_DATA_HOME` + `XDG_DATA_DIRS`), а не из allowlist;
   `NoDisplay`/`Hidden`/`TryExec`/`OnlyShowIn` учитываются, локализованные
   `Name[xx]`/`Comment[xx]` читаются. Фильтр — fuzzy-subsequence по имени,
-  keywords, comment и команде, с бонусом за историю запусков (frecency).
+  точная подстрока по keywords и имени исполняемого файла (comment в поиске не
+  участвует), с бонусом за историю запусков (frecency).
   История лежит в `launcher.json` рядом с конфигом. Enter запускает выбранное
   через `wm.launch_app`; для `Terminal=true` подставляется
   `config.launcher.terminal` (по умолчанию `kitty -e`). Стрелки/Tab/PageUp/

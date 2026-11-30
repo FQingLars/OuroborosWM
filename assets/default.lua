@@ -133,13 +133,13 @@ end
 -- list is a Rofi-style vertical stack; entries come from `wm.apps()` (XDG
 -- `.desktop` files), not from a hardcoded allowlist.
 local launcher_metrics = {
-    padding = 18,
-    width = 560,
-    height = 480,
+    padding = 14,
+    width = 520,
+    height = 420,
     gap = 2,
-    title_height = 62,
-    footer_height = 28,
-    item_height = 46,
+    title_height = 56,
+    footer_height = 26,
+    item_height = 40,
     icon_size = 24,
 }
 
@@ -685,6 +685,25 @@ function ui()
         return score + math.max(0, 20 - math.floor(#haystack / 4))
     end
 
+    -- Keywords and executable names are matched as plain substrings. Fuzzy
+    -- subsequences over them are far too permissive: "fire" is a subsequence
+    -- of "firmware" and turns unrelated apps into results.
+    local function substring_score(haystack, needle)
+        if needle == "" then
+            return 0
+        end
+        local position = string.find(
+            string.lower(tostring(haystack or "")),
+            needle,
+            1,
+            true
+        )
+        if position == nil then
+            return -1
+        end
+        return 60 + math.max(0, 20 - position) + (position == 1 and 20 or 0)
+    end
+
     local function launcher_load_apps()
         local ok, list = pcall(wm.apps)
         if ok and type(list) == "table" then
@@ -702,16 +721,17 @@ function ui()
         local list = {}
         for _, entry in ipairs(launcher_apps) do
             local name = fuzzy_score(entry.name or "", query)
-            local keywords = fuzzy_score(
+            local keywords = substring_score(
                 table.concat(entry.keywords or {}, " "),
                 query
             )
-            local comment = fuzzy_score(entry.comment or "", query)
-            local command = fuzzy_score(
-                table.concat(entry.command or {}, " "),
-                query
-            )
-            local best = math.max(name * 5, keywords * 3, comment * 2, command)
+            -- Only search name, keywords and the executable basename. Long
+            -- comments match almost any fuzzy subsequence and turn the list
+            -- into noise ("fire" matching btop's description, for example).
+            local executable = tostring((entry.command or {})[1] or "")
+            executable = executable:match("([^/]+)$") or executable
+            local command = substring_score(executable, query)
+            local best = math.max(name * 5, keywords * 3, command * 2)
             if query == "" or best >= 0 then
                 local age_hours = math.min((entry.last_launch_age or 0) / 3600, 720)
                 local frecency = (entry.launch_count or 0) * 4
@@ -1902,16 +1922,10 @@ function ui()
                     local hovered = launcher_hover == index
                     local selected = launcher_index == index
                     local pressed = launcher_pressed == index
-                    local fill = "#24243a"
-                    if pressed then
-                        fill = with_alpha(a.accent or "#89b4fa", 0.26)
-                    elseif selected then
-                        fill = "#363653"
-                    elseif hovered then
-                        fill = "#2f2f47"
-                    end
-                    push_rounded(cmds, padding, row_y, inner, row_height, 6, fill, 2)
                     if selected or hovered or pressed then
+                        local fill = pressed and with_alpha(a.accent or "#89b4fa", 0.26)
+                            or (selected and "#363653" or "#2f2f47")
+                        push_rounded(cmds, padding, row_y, inner, row_height, 6, fill, 2)
                         push_quad(
                             cmds,
                             padding,
@@ -2985,7 +2999,7 @@ function ui()
         visible = false,
         rect = launcher_rect(config.desktop.width, config.desktop.height),
         attributes = {
-            item_height = 150,
+            item_height = launcher_metrics.item_height,
             padding = launcher_metrics.padding,
             background = "#202031",
             foreground = "#cdd6f4",
