@@ -49,27 +49,50 @@ impl State {
                         )
                     })
             });
-        let id = topmost_object(wayland.chain(x11), x, y)?;
-        let object = ObjectId::from_raw(id);
-        let rect = self.workspace.content_rect(object).or_else(|| {
-            self.workspace
-                .tree
-                .object(object)
-                .ok()
-                .map(|node| node.rect())
-        })?;
-        let target = self.focus_target_for_object(object)?;
-        let mut local = Point::new(x - f64::from(rect.x), y - f64::from(rect.y));
-        // CSD clients position their real content inside the surface buffer
-        // with `set_window_geometry`; the scene rect starts at that geometry,
-        // so pointer coordinates must add its origin before reaching the client.
-        if let Some(surface) = target.wl_surface()
-            && let Some(geometry) = self.window_geometry(surface.as_ref())
-        {
-            local.x += f64::from(geometry.x);
-            local.y += f64::from(geometry.y);
+        // `set_input_region` is per-surface: a transparent or holey window must
+        // not swallow clicks meant for the window below it. Walk candidates
+        // topmost-first and take the first whose input region accepts the
+        // point. A missing region means the whole surface is interactive.
+        let mut candidates: Vec<(u64, Rect, i32)> = wayland.chain(x11).collect();
+        candidates.sort_by_key(|(id, _, z)| (*z, *id));
+        for (id, rect, _) in candidates.into_iter().rev() {
+            if !rect.contains(ouroboroswm_core::Point::new(x as f32, y as f32)) {
+                continue;
+            }
+            let object = ObjectId::from_raw(id);
+            let Some(target) = self.focus_target_for_object(object) else {
+                continue;
+            };
+            let mut local = Point::new(x - f64::from(rect.x), y - f64::from(rect.y));
+            // CSD clients position their real content inside the surface
+            // buffer with `set_window_geometry`; the scene rect starts at that
+            // geometry, so pointer coordinates must add its origin before
+            // reaching the client.
+            if let Some(surface) = target.wl_surface()
+                && let Some(geometry) = self.window_geometry(surface.as_ref())
+            {
+                local.x += f64::from(geometry.x);
+                local.y += f64::from(geometry.y);
+            }
+            if self.input_region_accepts(&target, local) {
+                return Some((object, target, local));
+            }
         }
-        Some((object, target, local))
+        None
+    }
+
+    /// Checks a surface's `wl_surface.set_input_region` at a surface-local
+    /// point. X11 windows and surfaces without an explicit region accept every
+    /// point.
+    fn input_region_accepts(&self, target: &FocusTarget, local: Point<f64, Logical>) -> bool {
+        let Some(surface) = target.wl_surface() else {
+            return true;
+        };
+        let point = Point::<i32, Logical>::from((local.x.round() as i32, local.y.round() as i32));
+        with_states(surface.as_ref(), |states| {
+            let mut cached = states.cached_state.get::<SurfaceAttributes>();
+            input_region_contains(cached.current().input_region.as_ref(), point)
+        })
     }
 
     pub(super) fn window_at_point(&self) -> Option<(ObjectId, FocusTarget, Point<f64, Logical>)> {
@@ -126,8 +149,22 @@ pub(super) fn surface_origin(
     Point::new(point.x - local.x, point.y - local.y)
 }
 
+/// Whether a surface-local point is inside the client's input region.
+///
+/// A missing region means the whole surface accepts input, matching the
+/// Wayland default. Region coordinates are surface-local, including the
+/// `set_window_geometry` origin, which `window_at` already adds.
+pub(super) fn input_region_contains(
+    region: Option<&RegionAttributes>,
+    point: Point<i32, Logical>,
+) -> bool {
+    region.is_none_or(|region| region.contains(point))
+}
+
 /// Picks the topmost window by `(z, id)` whose half-open rect contains the
-/// point.
+/// point. Kept for the pure hit-test regression; `window_at` additionally
+/// filters by surface input regions.
+#[cfg(test)]
 pub(super) fn topmost_object(
     objects: impl Iterator<Item = (u64, Rect, i32)>,
     x: f64,
@@ -137,4 +174,31 @@ pub(super) fn topmost_object(
         .filter(|(_, rect, _)| rect.contains(ouroboroswm_core::Point::new(x as f32, y as f32)))
         .max_by_key(|(id, _, z)| (*z, *id))
         .map(|(id, _, _)| id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::input_region_contains;
+    use smithay::utils::{Logical, Point, Rectangle, Size};
+    use smithay::wayland::compositor::{RectangleKind, RegionAttributes};
+
+    #[test]
+    fn input_region_defaults_to_the_whole_surface_and_honours_subtract() {
+        let point = Point::<i32, Logical>::from((5, 5));
+        assert!(input_region_contains(None, point));
+
+        let mut region = RegionAttributes::default();
+        region.rects.push((
+            RectangleKind::Add,
+            Rectangle::new(Point::from((0, 0)), Size::from((10, 10))),
+        ));
+        assert!(input_region_contains(Some(&region), point));
+        assert!(!input_region_contains(Some(&region), Point::from((20, 20))));
+
+        region.rects.push((
+            RectangleKind::Subtract,
+            Rectangle::new(Point::from((0, 0)), Size::from((6, 6))),
+        ));
+        assert!(!input_region_contains(Some(&region), point));
+    }
 }

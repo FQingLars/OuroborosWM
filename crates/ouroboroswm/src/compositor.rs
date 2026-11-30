@@ -37,8 +37,8 @@ use smithay::reexports::wayland_server::{Client, Display, DisplayHandle, Listeni
 use smithay::utils::{Logical, Physical, Point, Raw, Rectangle, Serial, Size, Transform};
 use smithay::wayland::buffer::BufferHandler;
 use smithay::wayland::compositor::{
-    BufferAssignment, CompositorClientState, CompositorHandler, CompositorState, SurfaceAttributes,
-    TraversalAction, with_states, with_surface_tree_downward,
+    BufferAssignment, CompositorClientState, CompositorHandler, CompositorState, RegionAttributes,
+    SurfaceAttributes, TraversalAction, with_states, with_surface_tree_downward,
 };
 use smithay::wayland::fractional_scale::FractionalScaleManagerState;
 use smithay::wayland::input_method::{
@@ -459,6 +459,7 @@ impl Protocol {
                 .insert_client(stream, Arc::new(ClientState::default()))?;
         }
         self.display.dispatch_clients(&mut self.state)?;
+        self.drain_pending_client_drag();
         self.state.screencopy.prune();
         // Lua handlers only enqueue `wm.session`; run the fixed command here on
         // the compositor thread so a handler never forks mid-dispatch.
@@ -607,6 +608,9 @@ pub(crate) struct State {
     /// Last configure sent to each client window. `Activated`/`Suspended`
     /// differences are included so a same-size show/hide still sends one.
     pub(crate) configured_windows: HashMap<ObjectId, configure::WindowConfigure>,
+    /// Client-requested move/resize waiting for the next protocol poll to
+    /// install the Lua pointer capture in `Protocol`.
+    pub(crate) pending_client_drag: Option<(ObjectId, Option<ObjectId>)>,
     /// Layer surfaces keyed by their `wl_surface`.
     layers: HashMap<WlSurface, LayerRecord>,
     /// Toplevel protocol handles for buttons the compositor sends itself.

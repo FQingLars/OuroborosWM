@@ -94,7 +94,9 @@ fn window_attributes() -> Vec<AttributeDef> {
         integer("workspace", 1),
         flag("minimized", false),
         flag("maximized", false),
+        flag("fullscreen", false),
         text("restore_rect", ""),
+        text("fullscreen_restore", ""),
     ]
 }
 

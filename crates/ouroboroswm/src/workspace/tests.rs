@@ -632,6 +632,80 @@ fn lua_maximize_toggles_the_window_rect() {
 }
 
 #[test]
+fn lua_fullscreen_covers_the_output_and_stacks_above_the_panel() {
+    let mut workspace = super::Workspace::new(&desktop()).unwrap();
+    let window = opened_window(&mut workspace);
+    let original = workspace.tree.object(window).unwrap().rect();
+
+    assert!(
+        workspace
+            .dispatch_key(EventKind::KeyDown, 87, 0.0, 0.0, true, false)
+            .unwrap()
+    );
+    let fullscreen = workspace.tree.object(window).unwrap().rect();
+    assert_eq!(fullscreen, Rect::new(0.0, 0.0, 1920.0, 1080.0));
+    assert!(workspace.window_fullscreen(window));
+    let z = workspace.tree.object(window).unwrap().z();
+    assert!(
+        z > 1000,
+        "z={z} fullscreen={}",
+        workspace.window_fullscreen(window)
+    );
+    assert_eq!(workspace.take_resized_windows(), vec![window]);
+
+    assert!(
+        workspace
+            .dispatch_key(EventKind::KeyDown, 87, 0.0, 0.0, true, false)
+            .unwrap()
+    );
+    assert_eq!(workspace.tree.object(window).unwrap().rect(), original);
+    assert!(!workspace.window_fullscreen(window));
+}
+
+#[test]
+fn client_move_and_resize_requests_drive_the_lua_drag_policy() {
+    let mut workspace = super::Workspace::new(&desktop()).unwrap();
+    let window = opened_window(&mut workspace);
+    let original = workspace.tree.object(window).unwrap().rect();
+
+    let move_outcome = workspace
+        .dispatch_window_move_request(window, original.x as f64, original.y as f64)
+        .unwrap();
+    assert!(move_outcome.consumed && move_outcome.capture);
+    let moved = workspace
+        .dispatch_pointer_to(
+            EventKind::PointerMove,
+            window,
+            f64::from(original.x) + 40.0,
+            f64::from(original.y) + 30.0,
+            None,
+        )
+        .unwrap();
+    assert!(moved.consumed);
+    assert_eq!(
+        workspace.tree.object(window).unwrap().rect(),
+        Rect::new(
+            original.x + 40.0,
+            original.y + 30.0,
+            original.width,
+            original.height
+        )
+    );
+
+    let resize_outcome = workspace
+        .dispatch_window_resize_request(window, 0.0, 0.0, "bottom_right")
+        .unwrap();
+    assert!(resize_outcome.consumed && resize_outcome.capture);
+    let resized = workspace
+        .dispatch_pointer_to(EventKind::PointerMove, window, 80.0, 60.0, None)
+        .unwrap();
+    assert!(resized.consumed);
+    let rect = workspace.tree.object(window).unwrap().rect();
+    assert_eq!(rect.width, original.width + 80.0);
+    assert_eq!(rect.height, original.height + 60.0);
+}
+
+#[test]
 fn super_opens_the_launcher_and_typing_filters_it() {
     let mut workspace = super::Workspace::new(&desktop()).unwrap();
     let launcher = workspace

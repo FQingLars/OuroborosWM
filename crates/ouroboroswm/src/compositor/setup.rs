@@ -171,6 +171,7 @@ impl Protocol {
             windows: HashMap::new(),
             subsurfaces: HashMap::new(),
             configured_windows: HashMap::new(),
+            pending_client_drag: None,
             layers: HashMap::new(),
             toplevels: HashMap::new(),
             pending: Vec::new(),

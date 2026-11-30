@@ -333,7 +333,7 @@ impl Protocol {
     /// `Activated` is derived from tree focus, so the window that lost and the
     /// window that gained focus both get a configure if they are client
     /// windows. The per-object cache keeps this from resending identical state.
-    fn sync_keyboard_focus_if_changed(&mut self, before: Option<ObjectId>) {
+    pub(crate) fn sync_keyboard_focus_if_changed(&mut self, before: Option<ObjectId>) {
         let after = self.state.workspace.tree.focused();
         if after == before {
             return;
@@ -346,6 +346,31 @@ impl Protocol {
                 self.configure_window(object);
             }
         }
+    }
+
+    /// Starts a Lua-owned pointer capture for a client-requested move/resize.
+    ///
+    /// The client already owns the pressed button, so there is no synthetic
+    /// `pointer_down`; the next release ends the capture through the normal
+    /// `pointer_up` path.
+    /// Installs a client-requested move/resize queued by a protocol handler.
+    pub(crate) fn drain_pending_client_drag(&mut self) {
+        let Some((object, focus_before)) = self.state.pending_client_drag.take() else {
+            return;
+        };
+        if !self.state.workspace.tree.contains(object) {
+            return;
+        }
+        self.begin_client_drag(object);
+        self.sync_keyboard_focus_if_changed(focus_before);
+    }
+
+    pub(crate) fn begin_client_drag(&mut self, object: ObjectId) {
+        self.pointer_capture = Some(object);
+        self.lua_pressed = None;
+        self.state.configured_windows.remove(&object);
+        self.dismiss_popup_grab();
+        self.drain_window_requests();
     }
 
     /// Sends a mouse button event; a press also focuses the window under it.

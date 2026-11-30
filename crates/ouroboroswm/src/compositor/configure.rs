@@ -23,6 +23,7 @@ pub(crate) struct WindowConfigure {
     pub visible: bool,
     pub activated: bool,
     pub maximized: bool,
+    pub fullscreen: bool,
 }
 
 impl WindowConfigure {
@@ -32,6 +33,7 @@ impl WindowConfigure {
             visible,
             activated,
             maximized: false,
+            fullscreen: false,
         }
     }
 
@@ -42,6 +44,15 @@ impl WindowConfigure {
     /// their own maximized decorations correctly.
     pub(crate) const fn with_maximized(mut self, maximized: bool) -> Self {
         self.maximized = maximized;
+        self
+    }
+
+    /// Marks the window as fullscreen in the xdg configure state.
+    ///
+    /// As with `maximized`, only the protocol state is mirrored; the actual
+    /// rectangle still comes from the Lua layout.
+    pub(crate) const fn with_fullscreen(mut self, fullscreen: bool) -> Self {
+        self.fullscreen = fullscreen;
         self
     }
 
@@ -72,6 +83,7 @@ pub(crate) fn apply_toplevel_configure(state: &mut ToplevelState, desired: Windo
     set_state(state, xdg_toplevel::State::Activated, desired.activated());
     set_state(state, xdg_toplevel::State::Suspended, desired.suspended());
     set_state(state, xdg_toplevel::State::Maximized, desired.maximized);
+    set_state(state, xdg_toplevel::State::Fullscreen, desired.fullscreen);
 }
 
 fn set_state(state: &mut ToplevelState, kind: xdg_toplevel::State, enabled: bool) {
@@ -116,7 +128,8 @@ impl Protocol {
             visible,
             activated,
         )
-        .with_maximized(self.state.workspace.window_maximized(object));
+        .with_maximized(self.state.workspace.window_maximized(object))
+        .with_fullscreen(self.state.workspace.window_fullscreen(object));
 
         if let Some(surface) = self.state.xwayland.surface_for_object(object).cloned() {
             // X11 has no configure-state set: visibility maps to
@@ -211,6 +224,14 @@ mod tests {
         assert!(state.states.contains(xdg_toplevel::State::Maximized));
         let restored = states(WindowConfigure::new((800, 600), true, true));
         assert!(!restored.states.contains(xdg_toplevel::State::Maximized));
+    }
+
+    #[test]
+    fn fullscreen_is_mirrored_into_the_toplevel_state() {
+        let state = states(WindowConfigure::new((2560, 1600), true, true).with_fullscreen(true));
+        assert!(state.states.contains(xdg_toplevel::State::Fullscreen));
+        let restored = states(WindowConfigure::new((800, 600), true, true));
+        assert!(!restored.states.contains(xdg_toplevel::State::Fullscreen));
     }
 
     #[test]

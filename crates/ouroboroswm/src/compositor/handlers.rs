@@ -189,6 +189,23 @@ impl XdgDecorationHandler for State {
     fn decoration_destroyed(&mut self, _toplevel: ToplevelSurface) {}
 }
 
+/// Maps an xdg resize edge to the stable string exposed as `event.edges`.
+fn resize_edges_name(edges: xdg_toplevel::ResizeEdge) -> &'static str {
+    use xdg_toplevel::ResizeEdge;
+    match edges {
+        ResizeEdge::Top => "top",
+        ResizeEdge::Bottom => "bottom",
+        ResizeEdge::Left => "left",
+        ResizeEdge::Right => "right",
+        ResizeEdge::TopLeft => "top_left",
+        ResizeEdge::BottomLeft => "bottom_left",
+        ResizeEdge::TopRight => "top_right",
+        ResizeEdge::BottomRight => "bottom_right",
+        ResizeEdge::None => "none",
+        _ => "none",
+    }
+}
+
 fn advertise_server_side_decoration(toplevel: &ToplevelSurface) {
     toplevel.with_pending_state(|state| {
         state.decoration_mode = Some(DecorationMode::ServerSide);
@@ -256,6 +273,46 @@ impl XdgShellHandler for State {
         };
         self.spawn_popup_under(&parent_surface, &surface, positioner.get_geometry());
         let _ = surface.send_configure();
+    }
+
+    fn move_request(&mut self, surface: ToplevelSurface, _seat: wl_seat::WlSeat, _serial: Serial) {
+        let Some(object) = self.windows.get(surface.wl_surface()).copied() else {
+            return;
+        };
+        let (x, y) = self.cursor;
+        let focus_before = self.workspace.tree.focused();
+        match self.workspace.dispatch_window_move_request(object, x, y) {
+            Ok(outcome) if outcome.capture => {
+                self.pending_client_drag = Some((object, focus_before));
+            }
+            Ok(_) => {}
+            Err(error) => eprintln!("lua window_move_request failed: {error}"),
+        }
+    }
+
+    fn resize_request(
+        &mut self,
+        surface: ToplevelSurface,
+        _seat: wl_seat::WlSeat,
+        _serial: Serial,
+        edges: xdg_toplevel::ResizeEdge,
+    ) {
+        let Some(object) = self.windows.get(surface.wl_surface()).copied() else {
+            return;
+        };
+        let (x, y) = self.cursor;
+        let edges = resize_edges_name(edges);
+        let focus_before = self.workspace.tree.focused();
+        match self
+            .workspace
+            .dispatch_window_resize_request(object, x, y, edges)
+        {
+            Ok(outcome) if outcome.capture => {
+                self.pending_client_drag = Some((object, focus_before));
+            }
+            Ok(_) => {}
+            Err(error) => eprintln!("lua window_resize_request failed: {error}"),
+        }
     }
 
     fn grab(&mut self, surface: PopupSurface, seat: wl_seat::WlSeat, serial: Serial) {

@@ -406,7 +406,17 @@ impl Workspace {
                 top = top.max(node.z());
             }
         }
-        self.tree.set_z(object, top.saturating_add(1).min(999))?;
+        // Fullscreen windows must cover the panel but stay below the inspector
+        // (10000) and cursor (i32::MAX). Ordinary windows stay below the shell.
+        let z = if self.window_fullscreen(object) {
+            // Jump above the panel (1000) and layer-top (2000) even when no
+            // other fullscreen window is open, but stay below overlay (9000)
+            // and the inspector (10000).
+            top.saturating_add(1).clamp(8_000, 8_999)
+        } else {
+            top.saturating_add(1).min(999)
+        };
+        self.tree.set_z(object, z)?;
         Ok(())
     }
 
@@ -898,6 +908,20 @@ impl Workspace {
             .unwrap_or(false)
     }
 
+    /// Whether Lua marked the window as fullscreen.
+    ///
+    /// Geometry remains Lua policy; the engine only mirrors the state into the
+    /// xdg configure and lets a fullscreen window stack above the shell.
+    #[must_use]
+    pub(crate) fn window_fullscreen(&self, id: ObjectId) -> bool {
+        self.shell
+            .inspector()
+            .get_computed(id, "fullscreen")
+            .ok()
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
+    }
+
     /// Resolves a Lua-supplied id: declaration keys win, then real objects.
     ///
     /// `wm.spawn` returns a 1-based declaration key, while `event.windows`
@@ -1126,6 +1150,51 @@ impl Workspace {
         Ok(self.apply_outcome(target, outcome)?.consumed)
     }
 
+    /// Dispatches a client-requested interactive move to the window's Lua
+    /// handler, using the current pointer position as the drag anchor.
+    pub fn dispatch_window_move_request(
+        &mut self,
+        target: ObjectId,
+        x: f64,
+        y: f64,
+    ) -> Result<DispatchOutcome, Box<dyn Error>> {
+        let outcome = self.behavior.dispatch_window_request(
+            &self.tree,
+            self.shell.inspector(),
+            Some(&self.styles),
+            &self.names,
+            EventKind::WindowMoveRequest,
+            target,
+            x,
+            y,
+            None,
+        );
+        self.apply_outcome(target, outcome)
+    }
+
+    /// Dispatches a client-requested interactive resize. `edges` is a
+    /// `xdg_toplevel.ResizeEdge` name (`"left"`, `"top_right"`, ...).
+    pub fn dispatch_window_resize_request(
+        &mut self,
+        target: ObjectId,
+        x: f64,
+        y: f64,
+        edges: &str,
+    ) -> Result<DispatchOutcome, Box<dyn Error>> {
+        let outcome = self.behavior.dispatch_window_request(
+            &self.tree,
+            self.shell.inspector(),
+            Some(&self.styles),
+            &self.names,
+            EventKind::WindowResizeRequest,
+            target,
+            x,
+            y,
+            Some(edges),
+        );
+        self.apply_outcome(target, outcome)
+    }
+
     fn window_event_point(&self, target: ObjectId) -> (f64, f64) {
         self.tree.object(target).map_or((0.0, 0.0), |node| {
             let rect = node.rect();
@@ -1219,7 +1288,7 @@ impl Workspace {
             };
             let mut configure_state_changed = false;
             for (property, value) in action.set {
-                if property == "maximized" {
+                if property == "maximized" || property == "fullscreen" {
                     configure_state_changed = true;
                 }
                 self.set_style_attribute(object, &property, value)?;

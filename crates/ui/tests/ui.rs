@@ -1092,6 +1092,42 @@ fn on_frame_table_reuses_outcome_fields_and_stop_flag() {
 }
 
 #[test]
+fn window_resize_requests_reach_lua_with_edges_and_do_not_bubble() {
+    let source = r#"
+        function ui()
+            wm.type("grip", {
+                attributes = { { name = "edges", kind = "string", default = "" } },
+                on_window_resize_request = function(self, event)
+                    return { consume = true, set = { edges = event.edges } }
+                end,
+            })
+            wm.spawn("grip", nil, { name = "grip", rect = { x = 0, y = 0, width = 10, height = 10 } })
+        end
+    "#;
+    let config = UiConfig::load(source).unwrap();
+    let (mut tree, mut shell, root) = tree_and_shell();
+    let applied = config.apply(&mut tree, &mut shell, root).unwrap();
+    let grip = applied.by_name["grip"];
+
+    let outcome = applied.behavior.dispatch_window_request(
+        &tree,
+        shell.inspector(),
+        Some(&applied.styles),
+        &names(&applied),
+        EventKind::WindowResizeRequest,
+        grip,
+        5.0,
+        5.0,
+        Some("bottom_right"),
+    );
+    assert!(outcome.consumed);
+    assert_eq!(
+        outcome.mutations,
+        vec![(grip, "edges".to_owned(), json!("bottom_right"))]
+    );
+}
+
+#[test]
 fn global_on_frame_is_rejected_in_favor_of_object_handlers() {
     let source = r#"
         function ui()

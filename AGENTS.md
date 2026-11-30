@@ -426,6 +426,24 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   весь rect окна — это снова спрячет 30 верхних строк контента. CSD-клиентам
   отвечаем `ServerSide` через `zxdg_decoration_manager_v1`, иначе они рисуют
   второй titlebar внутри нашего.
+- **`fullscreen` — такой же Lua-атрибут, как `maximized`.** `WindowConfigure`
+  выставляет `xdg_toplevel::State::Fullscreen`, `layout_rules.window` растягивает
+  окно на весь output, а `raise_window` поднимает fullscreen на `8000..8999`
+  (выше панели/слоёв, ниже overlay/инспектора/курсора). Дефолтный конфиг
+  переключает по `Alt+F11`; выход возвращает `fullscreen_restore`, а вход из
+  maximized — исходный floating rect. Не добавляй отдельный Rust-путь для
+  геометрии fullscreen.
+- **Клиентские `move`/`resize` — те же Lua-события.** `xdg_toplevel.move`/
+  `resize` диспатчатся напрямую окну как `on_window_move_request`/
+  `on_window_resize_request`; `event.edges` — `left/right/top/bottom` и
+  комбинации. Обработчик возвращает `{ capture = true }`, Rust ставит
+  `pointer_capture`; следующий release заканчивает drag. X11 EWMH
+  move/resize-запросы по-прежнему игнорируются — политика в Lua.
+- **`wl_surface.set_input_region` учитывается в hit-test.** `window_at`
+  перебирает окна сверху вниз и берёт первое, чей input region содержит точку;
+  пустой/вычтенный регион пропускает клик к окну ниже. Регион задан в
+  surface-координатах, поэтому к точке уже добавлен `set_window_geometry`.
+  Не возвращай простой `max_by_key(z,id)` без проверки региона.
   При ресайзе `Protocol::configure_window` шлёт `xdg_toplevel.configure` с новым
   размером (throttle по последнему размеру), иначе клиентская текстура просто
   растягивается и шрифт мылится.

@@ -33,6 +33,8 @@ pub enum EventKind {
     KeyUp,
     WindowOpen,
     WindowRestore,
+    WindowMoveRequest,
+    WindowResizeRequest,
     WindowMinimizeRequest,
     WindowCloseRequest,
     Focus,
@@ -53,6 +55,8 @@ impl EventKind {
             Self::KeyUp => "key_up",
             Self::WindowOpen => "window_open",
             Self::WindowRestore => "window_restore",
+            Self::WindowMoveRequest => "window_move_request",
+            Self::WindowResizeRequest => "window_resize_request",
             Self::WindowMinimizeRequest => "window_minimize_request",
             Self::WindowCloseRequest => "window_close_request",
             Self::Focus => "focus",
@@ -73,6 +77,8 @@ impl EventKind {
             Self::KeyUp => "on_key_up",
             Self::WindowOpen => "on_window_open",
             Self::WindowRestore => "on_window_restore",
+            Self::WindowMoveRequest => "on_window_move_request",
+            Self::WindowResizeRequest => "on_window_resize_request",
             Self::WindowMinimizeRequest => "on_window_minimize_request",
             Self::WindowCloseRequest => "on_window_close_request",
             Self::Focus => "on_focus",
@@ -593,6 +599,7 @@ impl BehaviorRuntime {
             None,
             KeyMods::default(),
             None,
+            None,
         ) {
             Ok(table) => table,
             Err(error) => {
@@ -697,7 +704,41 @@ impl BehaviorRuntime {
         mods: KeyMods,
     ) -> BehaviorOutcome {
         self.dispatch_chain(
-            tree, inspector, styles, names, kind, target, x, y, button, key, mods, true,
+            tree, inspector, styles, names, kind, target, x, y, button, key, mods, true, None,
+        )
+    }
+
+    /// Dispatches a client-initiated window request directly to that window.
+    ///
+    /// `edges` is only meaningful for `window_resize_request` and is exposed as
+    /// `event.edges` (`"left"`, `"top_right"`, ...). The event never bubbles.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_window_request(
+        &self,
+        tree: &ObjectTree,
+        inspector: &Inspector,
+        styles: Option<&StyleRuntime>,
+        names: &HashMap<ObjectId, String>,
+        kind: EventKind,
+        target: ObjectId,
+        x: f64,
+        y: f64,
+        edges: Option<&str>,
+    ) -> BehaviorOutcome {
+        self.dispatch_chain(
+            tree,
+            inspector,
+            styles,
+            names,
+            kind,
+            target,
+            x,
+            y,
+            None,
+            None,
+            KeyMods::default(),
+            false,
+            edges,
         )
     }
 
@@ -722,7 +763,7 @@ impl BehaviorRuntime {
         mods: KeyMods,
     ) -> BehaviorOutcome {
         self.dispatch_chain(
-            tree, inspector, styles, names, kind, target, x, y, button, key, mods, false,
+            tree, inspector, styles, names, kind, target, x, y, button, key, mods, false, None,
         )
     }
 
@@ -741,6 +782,7 @@ impl BehaviorRuntime {
         key: Option<u32>,
         mods: KeyMods,
         bubble: bool,
+        edges: Option<&str>,
     ) -> BehaviorOutcome {
         let mut outcome = BehaviorOutcome::default();
         let Some(runtime) = &self.runtime else {
@@ -772,6 +814,7 @@ impl BehaviorRuntime {
             };
             let event = match self.event_table(
                 runtime, tree, inspector, names, kind, target, id, x, y, button, key, mods, None,
+                edges,
             ) {
                 Ok(table) => table,
                 Err(error) => {
@@ -899,7 +942,8 @@ impl BehaviorRuntime {
             return outcome;
         };
         let event = match self.event_table(
-            runtime, tree, inspector, names, kind, target, target, x, y, button, key, mods, gesture,
+            runtime, tree, inspector, names, kind, target, target, x, y, button, key, mods,
+            gesture, None,
         ) {
             Ok(table) => table,
             Err(error) => {
@@ -1109,6 +1153,7 @@ impl BehaviorRuntime {
         key: Option<u32>,
         mods: KeyMods,
         gesture: Option<&GestureInput>,
+        edges: Option<&str>,
     ) -> Result<Table, ConfigError> {
         let table = runtime.lua().create_table()?;
         table.set("kind", kind.name())?;
@@ -1120,6 +1165,9 @@ impl BehaviorRuntime {
         table.set("ctrl", mods.ctrl)?;
         table.set("shift", mods.shift)?;
         table.set("super", mods.super_key)?;
+        if let Some(edges) = edges {
+            table.set("edges", edges)?;
+        }
         table.set("target", i64::try_from(target.get()).unwrap_or(i64::MAX))?;
         table.set("object", i64::try_from(current.get()).unwrap_or(i64::MAX))?;
         if let Some(gesture) = gesture {
@@ -1633,6 +1681,8 @@ pub(crate) fn parse_behavior(
         EventKind::KeyUp,
         EventKind::WindowOpen,
         EventKind::WindowRestore,
+        EventKind::WindowMoveRequest,
+        EventKind::WindowResizeRequest,
         EventKind::WindowMinimizeRequest,
         EventKind::WindowCloseRequest,
         EventKind::Focus,

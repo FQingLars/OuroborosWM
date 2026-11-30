@@ -81,6 +81,10 @@
   Клиентский `WM_CHANGE_STATE` (`XwmHandler::minimize_request`) диспатчится как
   `on_window_minimize_request` только целевому окну; решение и видимость
   задаёт Lua, Rust политику не хардкодит.
+- X11 EWMH `move_request`/`resize_request` по-прежнему игнорируются: политика
+  move/resize живёт в Lua, но X11-клиентские запросы не диспатчатся в
+  `on_window_move_request`/`on_window_resize_request`. Wayland xdg-запросы уже
+  идут через эти события.
 - Политика фокуса не формализована в AGENTS: текущее поведение задаёт
   `assets/default.lua`.
 - `wm.api_version = 1` есть, но внешних пользователей и гарантий стабильности

@@ -442,6 +442,10 @@ function ui()
         return window_attribute(window, "maximized", false) == true
     end
 
+    local function window_fullscreen(window)
+        return window_attribute(window, "fullscreen", false) == true
+    end
+
     local function format_rect(value)
         return string.format("%g,%g,%g,%g", value.x, value.y, value.width, value.height)
     end
@@ -762,6 +766,47 @@ function ui()
                 height = math.max(48, event.screen.height - top - config.layout.gap),
             }
             action.set = { maximized = true, restore_rect = format_rect(target.rect) }
+        end
+        return { consume = true, windows = { action } }
+    end
+
+    -- Fullscreen is a Lua policy like maximize: the engine only mirrors the
+    -- attribute into the xdg configure and keeps the window above the shell.
+    local function toggle_fullscreen(event, target)
+        target = target or focused_window(event)
+        if target == nil then
+            return { consume = true }
+        end
+        local action = {
+            id = target.id,
+            visible = true,
+            focus = true,
+            raise = true,
+        }
+        if window_fullscreen(target) then
+            local restored = parse_rect(window_attribute(target, "fullscreen_restore", ""))
+            if restored then
+                action.rect = restored
+            end
+            action.set = { fullscreen = false, fullscreen_restore = "" }
+        else
+            -- Leaving a maximized window goes straight back to its original
+            -- floating rect, not to the intermediate maximized geometry.
+            local saved = window_maximized(target)
+                and window_attribute(target, "restore_rect", "")
+                or format_rect(target.rect)
+            action.rect = {
+                x = 0,
+                y = 0,
+                width = event.screen.width,
+                height = event.screen.height,
+            }
+            action.set = {
+                fullscreen = true,
+                fullscreen_restore = saved,
+                maximized = false,
+                restore_rect = "",
+            }
         end
         return { consume = true, windows = { action } }
     end
@@ -1925,7 +1970,9 @@ function ui()
                     workspace = current_workspace,
                     minimized = false,
                     maximized = false,
+                    fullscreen = false,
                     restore_rect = "",
+                    fullscreen_restore = "",
                 },
                 windows = { { id = self.id, visible = true } },
             }
@@ -1962,6 +2009,44 @@ function ui()
         -- here, not in Rust: reuse the same action as Alt+F9 / titlebar.
         on_window_minimize_request = function(self, event)
             return minimize_window(event, self)
+        end,
+        -- Client-requested interactive move/resize (xdg_toplevel.move/resize).
+        -- The client keeps its pressed button; Rust routes the following
+        -- pointer moves to this object and ends the capture on release.
+        on_window_move_request = function(self, event)
+            window_drag = {
+                id = self.id,
+                mode = "move",
+                start_x = event.x,
+                start_y = event.y,
+                rect = self.rect,
+            }
+            return dismiss_launcher({
+                consume = true,
+                capture = true,
+                focus = true,
+                raise = true,
+            })
+        end,
+        on_window_resize_request = function(self, event)
+            local edges = event.edges or ""
+            window_drag = {
+                id = self.id,
+                mode = "resize",
+                left = edges:find("left", 1, true) ~= nil,
+                right = edges:find("right", 1, true) ~= nil,
+                top = edges:find("top", 1, true) ~= nil,
+                bottom = edges:find("bottom", 1, true) ~= nil,
+                start_x = event.x,
+                start_y = event.y,
+                rect = self.rect,
+            }
+            return dismiss_launcher({
+                consume = true,
+                capture = true,
+                focus = true,
+                raise = true,
+            })
         end,
         on_pointer_down = function(self, event)
             local a = self.attributes
@@ -2054,6 +2139,10 @@ function ui()
                 end
                 if d.bottom then
                     h = math.max(48, r.height + dy)
+                end
+                if d.top then
+                    h = math.max(48, r.height - dy)
+                    y = r.y + r.height - h
                 end
             end
             return {
@@ -2219,6 +2308,9 @@ function ui()
             end
             if key == 68 then
                 return toggle_maximize(event)
+            end
+            if key == 87 then
+                return toggle_fullscreen(event)
             end
             if key == 67 then
                 return minimize_window(event)
@@ -2681,6 +2773,9 @@ layout_rules.launcher = function(object, ctx)
 end
 
 layout_rules.window = function(object, ctx)
+    if object.attributes.fullscreen then
+        return rect(object, 0, 0, ctx.width, ctx.height)
+    end
     if object.attributes.maximized then
         local frame = window_frame(ctx)
         return rect(object, frame.x, frame.y, frame.width, frame.height)
@@ -2729,7 +2824,9 @@ function layout(ctx)
             if object.type == "panel" then
                 panel_thickness = object.attributes.thickness or config.panel.height
             elseif object.type == "window" then
-                if object.visible and not object.attributes.maximized then
+                if object.visible
+                    and not object.attributes.maximized
+                    and not object.attributes.fullscreen then
                     table.insert(windows, object)
                 end
             end
