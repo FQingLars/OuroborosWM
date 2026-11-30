@@ -10,9 +10,20 @@ use std::fmt;
 use ash::{Entry, Instance, vk};
 use raw_window_handle::{HasDisplayHandle, HasWindowHandle};
 
-use crate::pass::record_scene;
+use crate::pass::{record_scene, record_scene_partial};
 use crate::vulkan::{VulkanContext, VulkanError};
 use crate::{Color, Scene, SceneRenderer};
+
+/// Persistent full-size color target used as the composition surface.
+///
+/// Swapchain images rotate, so partial updates cannot be drawn directly into
+/// the acquired image. The compositor keeps one complete frame here and copies
+/// it to the swapchain after updating only the damaged region.
+struct CompositionImage {
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+    view: vk::ImageView,
+}
 
 /// Instance extensions required to create a surface for `display`.
 pub fn required_instance_extensions(
@@ -67,6 +78,9 @@ pub struct Swapchain<'a> {
     image_available: vk::Semaphore,
     render_finished: vk::Semaphore,
     in_flight: vk::Fence,
+    composition: CompositionImage,
+    /// False after creation/resize, so the next frame is a full redraw.
+    composition_valid: bool,
 }
 
 impl fmt::Debug for Swapchain<'_> {
@@ -167,6 +181,20 @@ impl<'a> Swapchain<'a> {
             }
         };
 
+        let composition = match CompositionImage::new(context, extent, format) {
+            Ok(composition) => composition,
+            Err(error) => {
+                // SAFETY: all handles were created by this device.
+                unsafe {
+                    context.device().destroy_fence(in_flight, None);
+                    context.device().destroy_semaphore(render_finished, None);
+                    context.device().destroy_semaphore(image_available, None);
+                }
+                destroy_setup(context, command_pool, &views, &loader, handle);
+                return Err(error);
+            }
+        };
+
         Ok(Self {
             context,
             surface,
@@ -182,6 +210,8 @@ impl<'a> Swapchain<'a> {
             image_available,
             render_finished,
             in_flight,
+            composition,
+            composition_valid: false,
         })
     }
 
@@ -222,23 +252,44 @@ impl<'a> Swapchain<'a> {
                 return Err(error);
             }
         };
+        let composition = match CompositionImage::new(self.context, extent, format) {
+            Ok(composition) => composition,
+            Err(error) => {
+                destroy_views(self.context, &views);
+                // SAFETY: the new swapchain is not used yet.
+                unsafe { self.loader.destroy_swapchain(handle, None) };
+                return Err(error);
+            }
+        };
         destroy_views(self.context, &self.views);
         // SAFETY: the old swapchain is no longer used after the idle wait.
         unsafe { self.loader.destroy_swapchain(self.handle, None) };
+        let old_composition = std::mem::replace(&mut self.composition, composition);
+        old_composition.destroy(self.context);
         self.handle = handle;
         self.images = images;
         self.views = views;
         self.format = format;
         self.extent = extent;
+        self.composition_valid = false;
         Ok(())
     }
 
-    /// Draws `scene` into the next swapchain image and presents it.
+    /// Marks the persistent composition image stale, forcing a full redraw on
+    /// the next present.
+    pub const fn invalidate_composition(&mut self) {
+        self.composition_valid = false;
+    }
+
+    /// Draws `scene` into the persistent composition image, copying it into the
+    /// next swapchain image. `damage` limits the redraw to a physical region;
+    /// `None` forces a full redraw.
     pub fn present(
-        &self,
+        &mut self,
         renderer: &SceneRenderer<'_>,
         scene: &Scene,
         clear: Color,
+        damage: Option<vk::Rect2D>,
     ) -> Result<(), VulkanError> {
         let device = self.context.device();
         // SAFETY: the fence belongs to the single in-flight frame.
@@ -271,8 +322,13 @@ impl<'a> Swapchain<'a> {
             .get(index)
             .ok_or(VulkanError::SwapchainOutOfDate)?;
 
+        let region = if self.composition_valid {
+            damage.and_then(|region| clamp_region(region, self.extent))
+        } else {
+            None
+        };
         let batches = renderer.batches(scene, self.extent.width, self.extent.height)?;
-        let recorded = self.record(&batches, image, view, clear)?;
+        let recorded = self.record(&batches, image, view, clear, region)?;
 
         let wait = [self.image_available];
         let stages = [vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT];
@@ -299,6 +355,7 @@ impl<'a> Swapchain<'a> {
 
         // SAFETY: the submission completed, so the recorded resources are idle.
         drop(recorded);
+        self.composition_valid = true;
 
         let swapchains = [self.handle];
         let image_indices = [image_index];
@@ -323,8 +380,9 @@ impl<'a> Swapchain<'a> {
         &self,
         batches: &[crate::offscreen::DrawBatch<'_>],
         image: vk::Image,
-        view: vk::ImageView,
+        _view: vk::ImageView,
         clear: Color,
+        region: Option<vk::Rect2D>,
     ) -> Result<crate::pass::RecordedFrame<'a>, VulkanError> {
         let device = self.context.device();
         // SAFETY: the previous frame is fenced off.
@@ -343,15 +401,35 @@ impl<'a> Swapchain<'a> {
                 )
                 .map_err(|error| VulkanError::vk("begin swapchain command buffer", error))?;
         }
-        let recorded = record_scene(
+        let recorded = match region {
+            Some(region) => record_scene_partial(
+                self.context,
+                self.command_buffer,
+                self.composition.image,
+                self.composition.view,
+                self.extent,
+                batches,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                region,
+            ),
+            None => record_scene(
+                self.context,
+                self.command_buffer,
+                self.composition.image,
+                self.composition.view,
+                self.extent,
+                batches,
+                clear,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            ),
+        }?;
+        record_copy(
             self.context,
             self.command_buffer,
+            &self.composition,
             image,
-            view,
             self.extent,
-            batches,
-            clear,
-            vk::ImageLayout::PRESENT_SRC_KHR,
         )?;
         // SAFETY: the command buffer is in the recording state.
         unsafe {
@@ -386,7 +464,228 @@ impl Drop for Swapchain<'_> {
             self.loader.destroy_swapchain(self.handle, None);
             self.surface_loader.destroy_surface(self.surface, None);
         }
+        // SAFETY: the device is idle after the wait above.
+        let composition = std::mem::replace(
+            &mut self.composition,
+            CompositionImage {
+                image: vk::Image::null(),
+                memory: vk::DeviceMemory::null(),
+                view: vk::ImageView::null(),
+            },
+        );
+        composition.destroy(self.context);
     }
+}
+
+impl CompositionImage {
+    fn new(
+        context: &VulkanContext,
+        extent: vk::Extent2D,
+        format: vk::Format,
+    ) -> Result<Self, VulkanError> {
+        let device = context.device();
+        let image_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(format)
+            .extent(vk::Extent3D {
+                width: extent.width,
+                height: extent.height,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::OPTIMAL)
+            .usage(
+                vk::ImageUsageFlags::COLOR_ATTACHMENT
+                    | vk::ImageUsageFlags::TRANSFER_SRC
+                    | vk::ImageUsageFlags::TRANSFER_DST,
+            )
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED);
+        // SAFETY: device and image info are valid.
+        let image = unsafe { device.create_image(&image_info, None) }
+            .map_err(|error| VulkanError::vk("create composition image", error))?;
+        // SAFETY: the image was created by this device.
+        let requirements = unsafe { device.get_image_memory_requirements(image) };
+        let memory_type = match crate::gpu::find_memory_type(
+            context,
+            requirements,
+            vk::MemoryPropertyFlags::DEVICE_LOCAL,
+        ) {
+            Ok(memory_type) => memory_type,
+            Err(error) => {
+                // SAFETY: created by this device.
+                unsafe { device.destroy_image(image, None) };
+                return Err(error);
+            }
+        };
+        let allocate = vk::MemoryAllocateInfo::default()
+            .allocation_size(requirements.size)
+            .memory_type_index(memory_type);
+        // SAFETY: the image belongs to this device.
+        let memory = match unsafe { device.allocate_memory(&allocate, None) } {
+            Ok(memory) => memory,
+            Err(error) => {
+                // SAFETY: created by this device.
+                unsafe { device.destroy_image(image, None) };
+                return Err(VulkanError::vk("allocate composition memory", error));
+            }
+        };
+        // SAFETY: memory was allocated for this image.
+        if let Err(error) = unsafe { device.bind_image_memory(image, memory, 0) } {
+            // SAFETY: created by this device.
+            unsafe {
+                device.free_memory(memory, None);
+                device.destroy_image(image, None);
+            }
+            return Err(VulkanError::vk("bind composition memory", error));
+        }
+        let view_info = vk::ImageViewCreateInfo::default()
+            .image(image)
+            .view_type(vk::ImageViewType::TYPE_2D)
+            .format(format)
+            .subresource_range(vk::ImageSubresourceRange {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                base_mip_level: 0,
+                level_count: 1,
+                base_array_layer: 0,
+                layer_count: 1,
+            });
+        // SAFETY: the image belongs to this device.
+        let view = match unsafe { device.create_image_view(&view_info, None) } {
+            Ok(view) => view,
+            Err(error) => {
+                // SAFETY: created by this device.
+                unsafe {
+                    device.free_memory(memory, None);
+                    device.destroy_image(image, None);
+                }
+                return Err(VulkanError::vk("create composition view", error));
+            }
+        };
+        Ok(Self {
+            image,
+            memory,
+            view,
+        })
+    }
+
+    fn destroy(self, context: &VulkanContext) {
+        // SAFETY: the caller waited for the device to become idle.
+        unsafe {
+            context.device().destroy_image_view(self.view, None);
+            context.device().destroy_image(self.image, None);
+            context.device().free_memory(self.memory, None);
+        }
+    }
+}
+
+fn record_copy(
+    context: &VulkanContext,
+    command_buffer: vk::CommandBuffer,
+    composition: &CompositionImage,
+    destination: vk::Image,
+    extent: vk::Extent2D,
+) -> Result<(), VulkanError> {
+    let range = vk::ImageSubresourceRange {
+        aspect_mask: vk::ImageAspectFlags::COLOR,
+        base_mip_level: 0,
+        level_count: 1,
+        base_array_layer: 0,
+        layer_count: 1,
+    };
+    // SAFETY: both images are valid and owned by this device.
+    unsafe {
+        let to_transfer_dst = vk::ImageMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::empty())
+            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .old_layout(vk::ImageLayout::UNDEFINED)
+            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(destination)
+            .subresource_range(range);
+        context.device().cmd_pipeline_barrier(
+            command_buffer,
+            vk::PipelineStageFlags::TOP_OF_PIPE,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &[to_transfer_dst],
+        );
+        let copy = vk::ImageCopy::default()
+            .src_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            })
+            .dst_subresource(vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            })
+            .extent(vk::Extent3D {
+                width: extent.width,
+                height: extent.height,
+                depth: 1,
+            });
+        context.device().cmd_copy_image(
+            command_buffer,
+            composition.image,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            destination,
+            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+            &[copy],
+        );
+        let to_present = vk::ImageMemoryBarrier::default()
+            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+            .dst_access_mask(vk::AccessFlags::empty())
+            .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+            .new_layout(vk::ImageLayout::PRESENT_SRC_KHR)
+            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+            .image(destination)
+            .subresource_range(range);
+        context.device().cmd_pipeline_barrier(
+            command_buffer,
+            vk::PipelineStageFlags::TRANSFER,
+            vk::PipelineStageFlags::BOTTOM_OF_PIPE,
+            vk::DependencyFlags::empty(),
+            &[],
+            &[],
+            &[to_present],
+        );
+    }
+    Ok(())
+}
+
+fn clamp_region(region: vk::Rect2D, extent: vk::Extent2D) -> Option<vk::Rect2D> {
+    let x0 = region.offset.x.max(0);
+    let y0 = region.offset.y.max(0);
+    let x1 = region
+        .offset
+        .x
+        .saturating_add(region.extent.width as i32)
+        .min(extent.width as i32);
+    let y1 = region
+        .offset
+        .y
+        .saturating_add(region.extent.height as i32)
+        .min(extent.height as i32);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some(vk::Rect2D {
+        offset: vk::Offset2D { x: x0, y: y0 },
+        extent: vk::Extent2D {
+            width: (x1 - x0) as u32,
+            height: (y1 - y0) as u32,
+        },
+    })
 }
 
 fn create_swapchain(
@@ -578,4 +877,58 @@ fn destroy_setup(
         loader.destroy_swapchain(swapchain, None);
     }
     destroy_views(context, views);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clamp_region;
+    use ash::vk;
+
+    #[test]
+    fn clamp_region_rejects_empty_and_clips_to_extent() {
+        let extent = vk::Extent2D {
+            width: 100,
+            height: 50,
+        };
+        let outside = vk::Rect2D {
+            offset: vk::Offset2D { x: 120, y: 10 },
+            extent: vk::Extent2D {
+                width: 10,
+                height: 10,
+            },
+        };
+        assert!(clamp_region(outside, extent).is_none());
+        let negative = vk::Rect2D {
+            offset: vk::Offset2D { x: -10, y: -5 },
+            extent: vk::Extent2D {
+                width: 20,
+                height: 20,
+            },
+        };
+        let clamped = clamp_region(negative, extent).expect("overlaps the target");
+        assert_eq!(clamped.offset, vk::Offset2D { x: 0, y: 0 });
+        assert_eq!(
+            clamped.extent,
+            vk::Extent2D {
+                width: 10,
+                height: 15
+            }
+        );
+        let overflow = vk::Rect2D {
+            offset: vk::Offset2D { x: 90, y: 40 },
+            extent: vk::Extent2D {
+                width: 100,
+                height: 100,
+            },
+        };
+        let clamped = clamp_region(overflow, extent).expect("overlaps the target");
+        assert_eq!(clamped.offset, vk::Offset2D { x: 90, y: 40 });
+        assert_eq!(
+            clamped.extent,
+            vk::Extent2D {
+                width: 10,
+                height: 10
+            }
+        );
+    }
 }

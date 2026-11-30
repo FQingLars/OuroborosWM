@@ -10,8 +10,8 @@ use std::time::{Duration, Instant};
 
 use ouroboroswm_core::Rect;
 use ouroboroswm_renderer::{
-    Color, DamageTracker, DrawCommand, Scene, SceneRenderer, Swapchain, TextureId, VulkanContext,
-    VulkanError,
+    Color, Damage, DamageTracker, DrawCommand, Scene, SceneRenderer, Swapchain, TextureId,
+    VulkanContext, VulkanError,
 };
 use smithay::input::pointer::{CursorIcon, CursorImageStatus};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
@@ -25,6 +25,10 @@ use crate::workspace::{ChildDraw, DesktopConfig, WindowDraw, Workspace, quad};
 pub(crate) struct PreparedFrame {
     pub(crate) scene: Scene,
     pub(crate) outputs: Vec<usize>,
+    /// Logical damage that produced this frame.
+    pub(crate) damage: Damage,
+    /// True when global dirty/force made every output a full redraw.
+    pub(crate) full: bool,
 }
 
 #[derive(Default)]
@@ -250,15 +254,15 @@ impl Presenter {
         let started = Instant::now();
 
         let damage = self.damage.take();
+        let full = self.force || protocol.dirty() || damage.full;
         // Mirror the drained damage into the screencopy accumulators. This is
         // an observation only: presentation keeps its own copy and gating.
-        protocol.state.screencopy.note_frame_damage(
-            &protocol.state.outputs,
-            self.force || protocol.dirty() || damage.full,
-            &damage.regions,
-        );
+        protocol
+            .state
+            .screencopy
+            .note_frame_damage(&protocol.state.outputs, full, &damage.regions);
         let total = protocol.outputs().len();
-        let outputs = if self.force || protocol.dirty() || damage.full {
+        let outputs = if full {
             (0..total).collect()
         } else {
             damaged_output_indices(
@@ -290,7 +294,12 @@ impl Presenter {
         self.force = false;
         protocol.clear_dirty();
         self.record_stats(outputs.len(), total, commands, started);
-        Ok(Some(PreparedFrame { scene, outputs }))
+        Ok(Some(PreparedFrame {
+            scene,
+            outputs,
+            damage,
+            full,
+        }))
     }
 
     fn record_stats(&mut self, outputs: usize, total: usize, commands: usize, started: Instant) {
@@ -727,11 +736,13 @@ impl Presenter {
 /// window straddling a boundary appear on each output only where they belong.
 /// Client textures live in one map and are sampled by every output.
 pub(crate) fn present_scene(
-    swapchains: &[Swapchain<'_>],
+    swapchains: &mut [Swapchain<'_>],
     renderer: &SceneRenderer<'_>,
     protocol: &mut Protocol,
     scene: &Scene,
     outputs: &[usize],
+    damage: &Damage,
+    full: bool,
 ) -> Result<(), VulkanError> {
     let entries = protocol.outputs();
     if swapchains.len() != entries.len() {
@@ -741,8 +752,10 @@ pub(crate) fn present_scene(
         });
     }
 
+    let mut presented = Vec::with_capacity(outputs.len());
     for &index in outputs {
-        let (Some(swapchain), Some(output)) = (swapchains.get(index), entries.get(index)) else {
+        let (Some(swapchain), Some(output)) = (swapchains.get_mut(index), entries.get(index))
+        else {
             return Err(VulkanError::OutputMismatch {
                 swapchains: swapchains.len(),
                 outputs: entries.len(),
@@ -755,15 +768,67 @@ pub(crate) fn present_scene(
             None
         };
         let source = scaled.as_ref().unwrap_or(scene);
+        let region = if full || damage.full {
+            None
+        } else {
+            let Some(region) = damage_region(&damage.regions, output.rect, scale) else {
+                continue;
+            };
+            Some(region)
+        };
         if output.rect.x == 0.0 && output.rect.y == 0.0 && scaled.is_none() {
-            swapchain.present(renderer, source, Color::BLACK)?;
+            swapchain.present(renderer, source, Color::BLACK, region)?;
         } else {
             let local = source.translated(-output.rect.x * scale, -output.rect.y * scale);
-            swapchain.present(renderer, &local, Color::BLACK)?;
+            swapchain.present(renderer, &local, Color::BLACK, region)?;
         }
+        presented.push(index);
     }
-    protocol.send_frame_callbacks_for(outputs);
+    protocol.send_frame_callbacks_for(&presented);
     Ok(())
+}
+
+/// Physical bounding box of all logical damage regions for one output.
+///
+/// The returned rectangle is conservative: it starts at the floored top-left
+/// and ends at the ceiled bottom-right, so fractional scaling never clips a
+/// damaged pixel. `None` means nothing on this output changed.
+fn damage_region(regions: &[Rect], output: Rect, scale: f32) -> Option<ash::vk::Rect2D> {
+    let mut left = f32::INFINITY;
+    let mut top = f32::INFINITY;
+    let mut right = f32::NEG_INFINITY;
+    let mut bottom = f32::NEG_INFINITY;
+    for region in regions {
+        let Some(visible) = output.intersection(*region) else {
+            continue;
+        };
+        left = left.min(visible.x);
+        top = top.min(visible.y);
+        right = right.max(visible.right());
+        bottom = bottom.max(visible.bottom());
+    }
+    if !left.is_finite() || !top.is_finite() || !right.is_finite() || !bottom.is_finite() {
+        return None;
+    }
+    if right <= left || bottom <= top {
+        return None;
+    }
+    let x = ((left - output.x) * scale).floor().max(0.0) as i32;
+    let y = ((top - output.y) * scale).floor().max(0.0) as i32;
+    let right = ((right - output.x) * scale).ceil().max(0.0) as i32;
+    let bottom = ((bottom - output.y) * scale).ceil().max(0.0) as i32;
+    let width = right - x;
+    let height = bottom - y;
+    if width <= 0 || height <= 0 {
+        return None;
+    }
+    Some(ash::vk::Rect2D {
+        offset: ash::vk::Offset2D { x, y },
+        extent: ash::vk::Extent2D {
+            width: width.unsigned_abs(),
+            height: height.unsigned_abs(),
+        },
+    })
 }
 
 /// Outputs whose logical rect intersects at least one damage region.
@@ -820,7 +885,7 @@ fn cursor_quads(x: f64, y: f64) -> [Rect; 2] {
 
 #[cfg(test)]
 mod tests {
-    use super::{cursor_damage, cursor_quads, damaged_output_indices};
+    use super::{cursor_damage, cursor_quads, damage_region, damaged_output_indices};
     use ouroboroswm_core::Rect;
 
     #[test]
@@ -846,6 +911,40 @@ mod tests {
         );
         assert!(damaged_output_indices(&outputs, &[]).is_empty());
         assert!(damaged_output_indices(&outputs, &[Rect::new(5000.0, 0.0, 10.0, 10.0)]).is_empty());
+    }
+
+    #[test]
+    fn damage_region_is_a_scaled_conservative_bbox() {
+        let output = Rect::new(100.0, 50.0, 800.0, 600.0);
+        let region = damage_region(&[Rect::new(150.0, 100.0, 20.0, 20.0)], output, 2.0)
+            .expect("damage intersects the output");
+        assert_eq!(region.offset.x, 100);
+        assert_eq!(region.offset.y, 100);
+        assert_eq!(region.extent.width, 40);
+        assert_eq!(region.extent.height, 40);
+        assert!(damage_region(&[Rect::new(0.0, 0.0, 10.0, 10.0)], output, 1.0).is_none());
+    }
+
+    #[test]
+    fn damage_region_unions_disjoint_regions() {
+        let output = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+        let region = damage_region(
+            &[
+                Rect::new(200.0, 100.0, 10.0, 10.0),
+                Rect::new(300.0, 200.0, 10.0, 10.0),
+            ],
+            output,
+            1.0,
+        )
+        .expect("both regions intersect the output");
+        assert_eq!(region.offset, ash::vk::Offset2D { x: 200, y: 100 });
+        assert_eq!(
+            region.extent,
+            ash::vk::Extent2D {
+                width: 110,
+                height: 110
+            }
+        );
     }
 
     #[test]

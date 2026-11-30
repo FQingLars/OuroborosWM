@@ -712,9 +712,19 @@ popup grab имеет приоритет. IME реализован: `zwp_text_in
   вызывай `present` безусловно по таймеру. Если damage не `full` и протокол не
   dirty, презентуются только выходы, пересекающиеся с damage-регионами
   (`damaged_output_indices`); неизменённые выходы пропускаются целиком.
-  Каждый показанный выход всё ещё перерисовывает всю сцену и полный swapchain
-  image — scissor/инкрементальный present не сделан. `OUROBOROSWM_FRAME_STATS=1`
-  печатает статистику раз в 120 кадров для замеров.
+  Каждый `Swapchain` владеет persistent composition image: полный кадр
+  очищает и рисует её целиком, частичный — только conservative bbox
+  damage-регионов (`damage_region` в physical-координатах выхода), после чего
+  composition копируется в acquired swapchain image. `record_scene_partial`
+  использует `LOAD_OP_LOAD` и scissor; копирование полного изображения
+  обязательно, потому что swapchain images ротируются и их старое содержимое
+  не гарантировано. `composition_valid=false` (первый кадр, resize,
+  hotplug/scale) и `damage.full`/`protocol.dirty()` форсируют полный кадр;
+  `invalidate_composition` сбрасывает её при пересоздании. Анимированный
+  full-screen материал всё равно даёт full damage на своих тиках, поэтому
+  scissor не экономит его шейдер. KMS `FB_DAMAGE_CLIPS`/scissor на прямом
+  scanout пока не сделаны. `OUROBOROSWM_FRAME_STATS=1` печатает статистику раз
+  в 120 кадров для замеров.
 - **Frame callbacks — только после успешного `present`.** `Protocol::
   send_frame_callbacks_for(outputs)` вручную обходит `with_surface_tree_downward`
   и вызывает `frame_callbacks.drain(..).done(time)` после `Ok(())` из

@@ -728,11 +728,13 @@ impl DrmApp {
             };
             match presenter.prepare(&mut gpu.renderer, protocol, desktop) {
                 Ok(Some(frame)) => present_scene(
-                    &gpu.swapchains,
+                    &mut gpu.swapchains,
                     &gpu.renderer,
                     protocol,
                     &frame.scene,
                     &frame.outputs,
+                    &frame.damage,
+                    frame.full,
                 ),
                 Ok(None) => Ok(()),
                 Err(error) => {

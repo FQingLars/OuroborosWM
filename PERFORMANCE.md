@@ -42,8 +42,8 @@ Live desktop, default UI, no client windows:
 | `static` (no desktop `on_frame`) | idle | **0.3%** | 3.5% | — | — |
 | `plain` (no animation, no material) | idle | 0.1% | 3.5% | — | — |
 
-All variants render the complete 123-command scene on every presented frame.
-No outputs were skipped in these runs.
+These runs predate the persistent composition image, so every presented frame
+redrew the whole scene. No outputs were skipped in these runs.
 
 Offscreen at exactly 2560x1600:
 
@@ -81,6 +81,21 @@ command buffer, but total CPU is slightly lower and GPU more than halved.
   polling/event-loop path, not rendering. It is the next CPU-side target.
 - Scissor/KMS partial updates would not help the animated wallpaper: a
   full-screen animated material damages the whole output every frame.
+
+## Persistent composition
+
+Every `Swapchain` now owns a full-size composition image. A full frame clears
+and redraws it; a partial frame (`scissor` + `LOAD_OP_LOAD`) rewrites only the
+conservative physical bounding box of the logical damage, then the whole
+composition image is copied into the acquired swapchain image. The copy is
+required because swapchain images rotate and their previous contents are not
+guaranteed. Cursor-only and small-commit frames therefore stop re-recording the
+entire command list; the animated wallpaper still produces full damage on its
+own 30 fps ticks, so its shader cost is unchanged.
+
+Resize, hotplug, scale changes, `damage.full`, and global `dirty` force a full
+composition. KMS direct scanout still goes through the same swapchain copy;
+`FB_DAMAGE_CLIPS`/KMS partial present is not implemented.
 
 ## Next optimization options
 

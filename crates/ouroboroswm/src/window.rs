@@ -236,11 +236,13 @@ impl App {
         if let Some(frame) = frame {
             window.pre_present_notify();
             match present_scene(
-                std::slice::from_ref(&gpu.swapchain),
+                std::slice::from_mut(&mut gpu.swapchain),
                 &gpu.renderer,
                 protocol,
                 &frame.scene,
                 &frame.outputs,
+                &frame.damage,
+                frame.full,
             ) {
                 Ok(()) => {}
                 Err(VulkanError::SwapchainOutOfDate) => {

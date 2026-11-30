@@ -41,11 +41,68 @@ pub(crate) fn record_scene<'a>(
     clear: Color,
     final_layout: vk::ImageLayout,
 ) -> Result<RecordedFrame<'a>, VulkanError> {
-    let device = context.device();
     let render_area = vk::Rect2D {
         offset: vk::Offset2D { x: 0, y: 0 },
         extent,
     };
+    record_frame(
+        context,
+        command_buffer,
+        image,
+        view,
+        extent,
+        batches,
+        Some(clear),
+        vk::ImageLayout::UNDEFINED,
+        final_layout,
+        render_area,
+    )
+}
+
+/// Records a partial update into an image that already holds the previous
+/// frame. Only `region` is written; pixels outside it are preserved. The caller
+/// must transition the image to `initial_layout` beforehand (or pass
+/// `TRANSFER_SRC_OPTIMAL` after a previous `record_scene`).
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_scene_partial<'a>(
+    context: &'a VulkanContext,
+    command_buffer: vk::CommandBuffer,
+    image: vk::Image,
+    view: vk::ImageView,
+    extent: vk::Extent2D,
+    batches: &[DrawBatch<'_>],
+    initial_layout: vk::ImageLayout,
+    final_layout: vk::ImageLayout,
+    region: vk::Rect2D,
+) -> Result<RecordedFrame<'a>, VulkanError> {
+    record_frame(
+        context,
+        command_buffer,
+        image,
+        view,
+        extent,
+        batches,
+        None,
+        initial_layout,
+        final_layout,
+        region,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_frame<'a>(
+    context: &'a VulkanContext,
+    command_buffer: vk::CommandBuffer,
+    image: vk::Image,
+    view: vk::ImageView,
+    extent: vk::Extent2D,
+    batches: &[DrawBatch<'_>],
+    clear: Option<Color>,
+    initial_layout: vk::ImageLayout,
+    final_layout: vk::ImageLayout,
+    render_area: vk::Rect2D,
+) -> Result<RecordedFrame<'a>, VulkanError> {
+    let device = context.device();
     let range = vk::ImageSubresourceRange {
         aspect_mask: vk::ImageAspectFlags::COLOR,
         base_mip_level: 0,
@@ -153,6 +210,7 @@ pub(crate) fn record_scene<'a>(
         &vertex_buffers,
         &index_buffers,
         clear,
+        initial_layout,
         final_layout,
         range,
         render_area,
@@ -181,61 +239,88 @@ fn record_inner(
     framebuffers: &[vk::Framebuffer],
     vertex_buffers: &[Option<HostBuffer<'_>>],
     index_buffers: &[Option<HostBuffer<'_>>],
-    clear: Color,
+    clear: Option<Color>,
+    initial_layout: vk::ImageLayout,
     final_layout: vk::ImageLayout,
     range: vk::ImageSubresourceRange,
     render_area: vk::Rect2D,
 ) -> Result<(), VulkanError> {
     let device = context.device();
-    let clear_value = vk::ClearColorValue {
+    let clear_value = clear.map(|clear| vk::ClearColorValue {
         float32: [clear.r, clear.g, clear.b, clear.a],
-    };
+    });
 
     // SAFETY: all handles are valid for this command buffer.
     unsafe {
-        let to_transfer_dst = vk::ImageMemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::empty())
-            .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-            .old_layout(vk::ImageLayout::UNDEFINED)
-            .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .image(image)
-            .subresource_range(range);
-        device.cmd_pipeline_barrier(
-            command_buffer,
-            vk::PipelineStageFlags::TOP_OF_PIPE,
-            vk::PipelineStageFlags::TRANSFER,
-            vk::DependencyFlags::empty(),
-            &[],
-            &[],
-            &[to_transfer_dst],
-        );
-        device.cmd_clear_color_image(
-            command_buffer,
-            image,
-            vk::ImageLayout::TRANSFER_DST_OPTIMAL,
-            &clear_value,
-            &[range],
-        );
-        let to_color_attachment = vk::ImageMemoryBarrier::default()
-            .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
-            .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
-            .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
-            .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
-            .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
-            .image(image)
-            .subresource_range(range);
-        device.cmd_pipeline_barrier(
-            command_buffer,
-            vk::PipelineStageFlags::TRANSFER,
-            vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
-            vk::DependencyFlags::empty(),
-            &[],
-            &[],
-            &[to_color_attachment],
-        );
+        let initial_access = match initial_layout {
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL => vk::AccessFlags::TRANSFER_READ,
+            vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL => vk::AccessFlags::COLOR_ATTACHMENT_WRITE,
+            _ => vk::AccessFlags::empty(),
+        };
+        if let Some(clear_value) = clear_value {
+            let to_transfer_dst = vk::ImageMemoryBarrier::default()
+                .src_access_mask(initial_access)
+                .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .old_layout(initial_layout)
+                .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image)
+                .subresource_range(range);
+            device.cmd_pipeline_barrier(
+                command_buffer,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[to_transfer_dst],
+            );
+            device.cmd_clear_color_image(
+                command_buffer,
+                image,
+                vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                &clear_value,
+                &[range],
+            );
+            let to_color_attachment = vk::ImageMemoryBarrier::default()
+                .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image)
+                .subresource_range(range);
+            device.cmd_pipeline_barrier(
+                command_buffer,
+                vk::PipelineStageFlags::TRANSFER,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[to_color_attachment],
+            );
+        } else {
+            let to_color_attachment = vk::ImageMemoryBarrier::default()
+                .src_access_mask(initial_access)
+                .dst_access_mask(vk::AccessFlags::COLOR_ATTACHMENT_WRITE)
+                .old_layout(initial_layout)
+                .new_layout(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)
+                .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                .image(image)
+                .subresource_range(range);
+            device.cmd_pipeline_barrier(
+                command_buffer,
+                vk::PipelineStageFlags::TOP_OF_PIPE,
+                vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT,
+                vk::DependencyFlags::empty(),
+                &[],
+                &[],
+                &[to_color_attachment],
+            );
+        }
 
         for (index, batch) in batches.iter().enumerate() {
             if index > 0 {

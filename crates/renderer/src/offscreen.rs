@@ -805,6 +805,115 @@ mod tests {
     }
 
     #[test]
+    fn partial_render_preserves_pixels_outside_the_damage_region() {
+        let Some(context) = context() else {
+            return;
+        };
+        let target = OffscreenTarget::new(&context, 32, 32, FORMAT).unwrap();
+        let pipeline = context.create_pipeline(&material(), FORMAT).unwrap();
+        let first = target
+            .render(&pipeline, Color::BLACK, &fullscreen([1.0, 0.0, 0.0, 1.0]))
+            .unwrap();
+        assert_rgba(first.pixel_rgba(4, 4).unwrap(), [255, 0, 0, 255], 1);
+
+        let batch = crate::offscreen::DrawBatch {
+            pipeline: pipeline.binding(),
+            descriptor_set: None,
+            // NDC (-0.5..=0, -0.5..=0) maps to the pixel rect (8,8)-(16,16).
+            vertices: quad([0.0, 0.0, 1.0, 1.0], -0.5, 0.0, -0.5, 0.0),
+            indices: None,
+            params: [0.0; 8],
+            push_constants: None,
+        };
+        let extent = vk::Extent3D {
+            width: 32,
+            height: 32,
+            depth: 1,
+        };
+        let readback =
+            crate::gpu::HostBuffer::new(&context, 32 * 32 * 4, vk::BufferUsageFlags::TRANSFER_DST)
+                .unwrap();
+        let device = context.device();
+        unsafe {
+            device
+                .reset_command_buffer(target.command_buffer, vk::CommandBufferResetFlags::empty())
+                .unwrap();
+            device
+                .reset_fences(std::slice::from_ref(&target.fence))
+                .unwrap();
+            device
+                .begin_command_buffer(
+                    target.command_buffer,
+                    &vk::CommandBufferBeginInfo::default()
+                        .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                )
+                .unwrap();
+        }
+        let recorded = crate::pass::record_scene_partial(
+            &context,
+            target.command_buffer,
+            target.image,
+            target.view,
+            vk::Extent2D {
+                width: 32,
+                height: 32,
+            },
+            &[batch],
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+            vk::Rect2D {
+                offset: vk::Offset2D { x: 8, y: 8 },
+                extent: vk::Extent2D {
+                    width: 8,
+                    height: 8,
+                },
+            },
+        )
+        .unwrap();
+        let region = vk::BufferImageCopy {
+            buffer_offset: 0,
+            buffer_row_length: 0,
+            buffer_image_height: 0,
+            image_subresource: vk::ImageSubresourceLayers {
+                aspect_mask: vk::ImageAspectFlags::COLOR,
+                mip_level: 0,
+                base_array_layer: 0,
+                layer_count: 1,
+            },
+            image_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+            image_extent: extent,
+        };
+        unsafe {
+            device.cmd_copy_image_to_buffer(
+                target.command_buffer,
+                target.image,
+                vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                readback.buffer,
+                &[region],
+            );
+            device.end_command_buffer(target.command_buffer).unwrap();
+            let submit = vk::SubmitInfo::default()
+                .command_buffers(std::slice::from_ref(&target.command_buffer));
+            device
+                .queue_submit(context.queue(), std::slice::from_ref(&submit), target.fence)
+                .unwrap();
+            device
+                .wait_for_fences(std::slice::from_ref(&target.fence), true, u64::MAX)
+                .unwrap();
+        }
+        drop(recorded);
+        let pixels = readback.read().unwrap();
+        let frame = crate::RenderedFrame {
+            width: 32,
+            height: 32,
+            format: FORMAT,
+            pixels,
+        };
+        assert_rgba(frame.pixel_rgba(4, 4).unwrap(), [255, 0, 0, 255], 1);
+        assert_rgba(frame.pixel_rgba(10, 10).unwrap(), [0, 0, 255, 255], 1);
+    }
+
+    #[test]
     fn rejects_zero_extent_and_unsupported_format() {
         let Some(context) = context() else {
             return;

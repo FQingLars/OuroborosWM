@@ -58,8 +58,11 @@
 ## Performance
 
 - Damage гейтит кадр и per-output present: при не-full damage презентуются
-  только пересекающиеся выходы. Сцена на каждом показанном выходе всё ещё
-  перерисовывается целиком; scissor/KMS partial update не сделаны.
+  только пересекающиеся выходы. Каждый `Swapchain` держит persistent
+  composition image: полный кадр перерисовывает её, частичный — только bbox
+  damage (scissor + `LOAD`), затем composition копируется в acquired
+  swapchain image. Полная перерисовка всё ещё нужна на `full`/`dirty`/resize/
+  hotplug; KMS `FB_DAMAGE_CLIPS` и scissor на прямом scanout не сделаны.
 - Не-cursor изменения (commit, конфиг, глобальный dirty) презентуют все выходы.
 - `OUROBOROSWM_FRAME_STATS=1` печатает frame stats раз в 120 кадров.
 - Нет профилирования frame time/аллокаций в CI; оптимизации — по замерам.
