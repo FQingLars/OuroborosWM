@@ -606,6 +606,43 @@ fn global_handlers_see_shift_and_window_attributes_and_return_sets() {
 }
 
 #[test]
+fn global_handler_results_parse_request_frame_and_animate() {
+    let source = r##"
+        function ui()
+            wm.global({
+                on_key_down = function(event)
+                    return {
+                        consume = true,
+                        request_frame = true,
+                        windows = { { id = 0, visible = false, animate = true } },
+                    }
+                end,
+            })
+        end
+    "##;
+    let config = UiConfig::load(source).unwrap();
+    let (mut tree, mut shell, root) = tree_and_shell();
+    let applied = config.apply(&mut tree, &mut shell, root).unwrap();
+    let names = names(&applied);
+
+    let outcome = applied.behavior.dispatch_global(
+        &tree,
+        shell.inspector(),
+        &names,
+        EventKind::KeyDown,
+        10.0,
+        10.0,
+        None,
+        Some(15),
+        KeyMods::default(),
+    );
+    assert!(outcome.consumed);
+    assert!(outcome.request_frame);
+    assert_eq!(outcome.windows.len(), 1);
+    assert!(outcome.windows[0].animate);
+}
+
+#[test]
 fn global_handlers_see_ctrl_and_super_modifiers() {
     let source = r##"
         function ui()

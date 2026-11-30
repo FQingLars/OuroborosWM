@@ -879,6 +879,7 @@ impl Demo {
         let mut renderer = SceneRenderer::new(&context, DEFAULT_FORMAT)?;
         self.workspace.ensure_materials(&mut renderer)?;
         self.workspace.ensure_images(&mut renderer)?;
+        self.workspace.finish_animations();
         let scene = self
             .workspace
             .scene(

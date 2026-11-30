@@ -268,6 +268,8 @@ pub struct WindowAction {
     pub focus: bool,
     pub raise: bool,
     pub close: bool,
+    /// Re-arm the object's `on_frame` handler for a Lua-driven transition.
+    pub animate: bool,
 }
 
 /// Result of dispatching one event.
@@ -289,6 +291,8 @@ pub struct BehaviorOutcome {
     pub windows: Vec<WindowAction>,
     /// Stop running this object's `on_frame` handler after this result.
     pub stop: bool,
+    /// Re-arm this object's `on_frame` handler for a Lua-driven transition.
+    pub request_frame: bool,
 }
 
 /// Per-object behavior metadata.
@@ -676,6 +680,7 @@ impl BehaviorRuntime {
                 outcome.close |= result.close;
                 outcome.capture |= result.capture;
                 outcome.windows.extend(result.windows);
+                outcome.request_frame |= result.request_frame;
                 outcome.stop = stop || result.stop;
                 if let Some(rect) = result.rect {
                     outcome.rect = Some(rect);
@@ -877,6 +882,7 @@ impl BehaviorRuntime {
                     outcome.close |= result.close;
                     outcome.capture |= result.capture;
                     outcome.windows.extend(result.windows);
+                    outcome.request_frame |= result.request_frame;
                     if let Some(rect) = result.rect {
                         outcome.rect = Some(rect);
                     }
@@ -1003,6 +1009,7 @@ impl BehaviorRuntime {
                 outcome.close |= result.close;
                 outcome.capture |= result.capture;
                 outcome.windows.extend(result.windows);
+                outcome.request_frame |= result.request_frame;
                 if let Some(rect) = result.rect {
                     outcome.rect = Some(rect);
                 }
@@ -1402,6 +1409,7 @@ struct HandlerResult {
     rect: Option<Rect>,
     windows: Vec<WindowAction>,
     stop: bool,
+    request_frame: bool,
 }
 
 fn parse_handler_result(object: ObjectId, value: Value) -> Result<HandlerResult, ConfigError> {
@@ -1419,6 +1427,7 @@ fn parse_handler_result(object: ObjectId, value: Value) -> Result<HandlerResult,
                 close: table.get::<Option<bool>>("close")?.unwrap_or(false),
                 capture: table.get::<Option<bool>>("capture")?.unwrap_or(false),
                 stop: table.get::<Option<bool>>("stop")?.unwrap_or(false),
+                request_frame: table.get::<Option<bool>>("request_frame")?.unwrap_or(false),
                 ..HandlerResult::default()
             };
             if let Some(set) = table.get::<Option<Table>>("set")? {
@@ -1491,6 +1500,7 @@ fn parse_window_actions(table: &Table) -> Result<Vec<WindowAction>, ConfigError>
             focus: item.get::<Option<bool>>("focus")?.unwrap_or(false),
             raise: item.get::<Option<bool>>("raise")?.unwrap_or(false),
             close: item.get::<Option<bool>>("close")?.unwrap_or(false),
+            animate: item.get::<Option<bool>>("animate")?.unwrap_or(false),
         });
     }
     Ok(actions)

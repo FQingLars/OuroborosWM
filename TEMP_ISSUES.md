@@ -73,10 +73,12 @@
   Действия session-menu и кнопок titlebar выполняются на release; hover/press
   есть. Свёрнутые окна остаются в taskbar (по `ctx.all_windows`) и
   восстанавливаются кликом.
-- Анимации есть только как механизм `on_frame` на объекте/типе; готовых
-  переходов для workspace switch/maximize/minimize/open-close в конфиге нет, их
-  нужно описывать в Lua. Анимации идут только в `--window`/`--drm` (в
-  `--compositor`/`--capture`/`--dump-frame` нет presentation loop).
+- Анимации открытия/закрытия/сворачивания/восстановления окон, maximize/fullscreen
+  pulse, workspace fade-in и открытие/закрытие лаунчера/меню питания описаны в
+  `default.lua` через `on_frame`/`request_frame`. Скрытие и закрытие откладываются
+  до конца fade, поэтому тесты, которые сразу проверяют `visible`/close, должны
+  прокрутить `tick_frame`. Анимации идут только в `--window`/`--drm`; offscreen
+  `--dump-frame`/`--capture` прогоняют очередь через `finish_animations()`.
 - Свёрнутые xdg-окна скрыты на уровне сцены и не получают frame callbacks.
   `visible=false` из Lua-действия шлёт advisory `xdg_toplevel` configure с
   `XDG_TOPLEVEL_STATE_SUSPENDED` (v6), но не unmap; клиент может продолжать

@@ -163,6 +163,13 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   отдельно для каждого объекта, поэтому 30 fps обои не сбивают 60 fps анимации
   окна. Ошибка или кривой результат снимает только этот объект с анимации.
   Глобальный `wm.global` не принимает `on_frame` — анимация принадлежит объекту.
+  Обработчик, который завершил анимацию, возвращает `false`/`{ stop = true }`
+  и больше не стоит в очереди кадров. Чтобы запустить её снова из события,
+  верни `request_frame = true` в outcome или `animate = true` в window action;
+  это снимает объект из `finished` и снова ставит в очередь. `frame_interval`
+  остаётся статическим, поэтому обои на 30 fps и окно на 60 fps не мешают друг
+  другу. `Workspace::finish_animations()` прогоняет очередь для offscreen
+  `--dump-frame`/`--capture`, где нет presentation loop.
 - **`wm.command`/`wm.exec` — только allowlist.** `wm.command(name, argv)`
   объявляет программу, `wm.exec(name)` запускает уже объявленную и возвращает
   pid. `argv` — непустая последовательность непустых строк; оболочки,

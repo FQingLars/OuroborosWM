@@ -248,6 +248,15 @@ fn opened_window(workspace: &mut super::Workspace) -> ObjectId {
     window
 }
 
+fn settle_animations(workspace: &mut super::Workspace) {
+    use std::time::{Duration, Instant};
+
+    let start = Instant::now();
+    for step in 0..60 {
+        workspace.tick_frame(start + Duration::from_millis(step * 20));
+    }
+}
+
 fn click_at(workspace: &mut super::Workspace, x: f64, y: f64) {
     for kind in [
         EventKind::PointerDown,
@@ -464,6 +473,7 @@ fn super_toggles_the_launcher_without_a_focused_window() {
             .dispatch_key(EventKind::KeyDown, 125, 0.0, 0.0, false, false)
             .unwrap()
     );
+    settle_animations(&mut workspace);
     assert!(!workspace.tree.object(launcher).unwrap().visible());
 }
 
@@ -498,6 +508,7 @@ fn menu_button_toggles_the_launcher_object() {
     workspace
         .dispatch_pointer(EventKind::Click, point.0, point.1, Some(1))
         .unwrap();
+    settle_animations(&mut workspace);
     assert!(!workspace.tree.object(launcher).unwrap().visible());
 }
 
@@ -771,6 +782,7 @@ fn super_opens_the_launcher_and_typing_filters_it() {
             .dispatch_key(EventKind::KeyDown, 1, 0.0, 0.0, false, false)
             .unwrap()
     );
+    settle_animations(&mut workspace);
     assert!(!workspace.tree.object(launcher).unwrap().visible());
     assert!(!workspace.tree.object(scrim).unwrap().visible());
 }
@@ -854,6 +866,7 @@ fn lua_titlebar_close_button_queues_a_close_request() {
     let window = opened_window(&mut workspace);
     let (x, y) = titlebar_control_center(&workspace, window, 10.0);
     click_at(&mut workspace, x, y);
+    settle_animations(&mut workspace);
     assert_eq!(workspace.take_close_requests(), vec![window]);
 }
 
@@ -863,6 +876,7 @@ fn lua_titlebar_minimize_button_hides_the_window() {
     let window = opened_window(&mut workspace);
     let (x, y) = titlebar_control_center(&workspace, window, 58.0);
     click_at(&mut workspace, x, y);
+    settle_animations(&mut workspace);
     assert!(!workspace.tree.object(window).unwrap().visible());
     assert_eq!(workspace.tree.focused(), Some(workspace.root));
 }
@@ -926,6 +940,7 @@ fn session_button_opens_the_menu_and_logout_queues_an_action() {
         workspace.take_session_actions(),
         vec![ouroboroswm_ui::SessionAction::Logout]
     );
+    settle_animations(&mut workspace);
     assert!(!workspace.tree.object(menu).unwrap().visible());
 }
 
@@ -959,6 +974,7 @@ fn escape_closes_the_session_menu() {
             .dispatch_key(EventKind::KeyDown, 1, 0.0, 0.0, false, false)
             .unwrap()
     );
+    settle_animations(&mut workspace);
     assert!(!workspace.tree.object(menu).unwrap().visible());
 }
 
@@ -990,6 +1006,7 @@ fn lua_minimize_and_cycle_restore_the_window() {
             .dispatch_key(EventKind::KeyDown, 67, 0.0, 0.0, true, false)
             .unwrap()
     );
+    settle_animations(&mut workspace);
     assert!(!workspace.tree.object(window).unwrap().visible());
     assert_eq!(
         workspace
@@ -1024,6 +1041,7 @@ fn lua_minimize_request_hides_the_window_through_the_default_policy() {
     let window = opened_window(&mut workspace);
 
     assert!(workspace.dispatch_window_minimize_request(window).unwrap());
+    settle_animations(&mut workspace);
     assert!(!workspace.tree.object(window).unwrap().visible());
     assert_eq!(
         workspace
@@ -1058,6 +1076,7 @@ fn lua_visibility_changes_are_queued_once_and_keep_the_last_value() {
             .dispatch_key(EventKind::KeyDown, 67, 0.0, 0.0, true, false)
             .unwrap()
     );
+    settle_animations(&mut workspace);
     assert!(!workspace.tree.object(window).unwrap().visible());
     assert!(
         workspace
@@ -1179,6 +1198,7 @@ fn lua_alt_f4_queues_a_close_request() {
             .dispatch_key(EventKind::KeyDown, 62, 0.0, 0.0, true, false)
             .unwrap()
     );
+    settle_animations(&mut workspace);
     assert_eq!(workspace.take_close_requests(), vec![window]);
 }
 
@@ -1237,6 +1257,7 @@ fn lua_window_open_places_focuses_and_queues_close() {
             .dispatch_key(EventKind::KeyDown, 62, 0.0, 0.0, true, false)
             .unwrap()
     );
+    settle_animations(&mut workspace);
     assert_eq!(workspace.take_close_requests(), vec![window]);
 }
 
@@ -2431,6 +2452,60 @@ fn ticker_phase(workspace: &Workspace, name: &str) -> f64 {
         .get("phase")
         .and_then(serde_json::Value::as_f64)
         .unwrap_or(-1.0)
+}
+
+#[test]
+fn request_frame_rearms_a_finished_window_animation() {
+    use std::time::{Duration, Instant};
+
+    let source = r##"
+        function ui()
+            wm.behavior("window", {
+                on_window_open = function(self, event)
+                    return {
+                        rect = { x = 0, y = 0, width = 100, height = 100 },
+                        request_frame = true,
+                        set = { opacity = 0 },
+                    }
+                end,
+                on_frame = function(self, event)
+                    local phase = (self.attributes.opacity or 0) + event.dt_ms
+                    if phase >= 30 then
+                        return { stop = true, set = { opacity = phase } }
+                    end
+                    return { set = { opacity = phase } }
+                end,
+            })
+        end
+        function layout(ctx) return {} end
+    "##;
+    let mut workspace = Workspace::with_layout(&desktop(), source).unwrap();
+    let window = opened_window(&mut workspace);
+    let phase = |workspace: &Workspace| {
+        workspace
+            .shell
+            .inspector()
+            .get_computed(window, "opacity")
+            .ok()
+            .and_then(|value| value.as_f64())
+            .unwrap_or(-1.0)
+    };
+
+    let start = Instant::now();
+    assert!(workspace.tick_frame(start));
+    assert_eq!(phase(&workspace), 0.0);
+    assert!(workspace.tick_frame(start + Duration::from_millis(20)));
+    assert_eq!(phase(&workspace), 20.0);
+    assert!(workspace.tick_frame(start + Duration::from_millis(50)));
+    assert_eq!(phase(&workspace), 50.0);
+    assert!(!workspace.animations_active(Instant::now()));
+
+    workspace.dispatch_window_open(window).unwrap();
+    assert!(workspace.animations_active(Instant::now()));
+    assert!(workspace.tick_frame(start + Duration::from_millis(60)));
+    assert_eq!(phase(&workspace), 0.0);
+    assert!(workspace.tick_frame(start + Duration::from_millis(80)));
+    assert_eq!(phase(&workspace), 20.0);
 }
 
 #[test]

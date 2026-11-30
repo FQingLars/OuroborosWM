@@ -13,6 +13,7 @@ pub(super) fn render_capture(
     let mut renderer = SceneRenderer::new(&context, DEFAULT_FORMAT)?;
     workspace.ensure_materials(&mut renderer)?;
     workspace.ensure_images(&mut renderer)?;
+    workspace.finish_animations();
     let texture =
         renderer
             .textures_mut()

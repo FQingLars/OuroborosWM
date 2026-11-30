@@ -267,6 +267,15 @@ function ui()
     local session_pressed = nil
     local wm_version = tostring(wm.version or "")
 
+    -- Transient animation state. Keys are `"window:<id>"`, `"launcher"` and
+    -- `"session"`; values never persist to user.json. Geometry stays final in
+    -- the tree, while draw applies a short fade/slide so clients are not
+    -- resized on every frame.
+    local animations = {}
+    local window_close_allowed = {}
+    local launcher_closing = false
+    local session_closing = false
+
     -- Built-in PNG icons and the wallpaper are embedded in the binary as
     -- `builtin:<name>` images, so the shipped config stays self-contained.
     wm.image("wallpaper", "builtin:wallpaper")
@@ -314,6 +323,99 @@ function ui()
         hex = tostring(hex or "#ffffff"):gsub("#", "")
         local value = math.floor(math.max(0, math.min(1, alpha)) * 255 + 0.5)
         return "#" .. hex:sub(1, 6) .. string.format("%02x", value)
+    end
+
+    -- Multiplies the alpha channel that is already present in a colour (or
+    -- adds one when the hex string is #rrggbb). Used to fade a whole draw
+    -- command list without touching every visual constant.
+    local function multiply_alpha(hex, factor)
+        hex = tostring(hex or "#ffffff"):gsub("#", "")
+        if #hex < 6 then
+            return "#ffffff"
+        end
+        local value = #hex >= 8 and tonumber(hex:sub(7, 8), 16) or 255
+        value = math.floor((value or 255) * math.max(0, math.min(1, factor)) + 0.5)
+        return "#" .. hex:sub(1, 6) .. string.format("%02x", value)
+    end
+
+    -- Animations are Lua-only policy: the tree keeps the final rectangle, so
+    -- xdg configure is sent once, and `draw` applies the transient fade/slide.
+    local function start_animation(key, duration, from_alpha, to_alpha, from_dy, to_dy, kind)
+        animations[key] = {
+            elapsed = 0,
+            duration = math.max(1, duration),
+            from_alpha = from_alpha,
+            to_alpha = to_alpha,
+            from_dy = from_dy,
+            to_dy = to_dy,
+            alpha = from_alpha,
+            dy = from_dy,
+            kind = kind,
+        }
+        return animations[key]
+    end
+
+    local function window_key(id)
+        return "window:" .. tostring(id)
+    end
+
+    local function start_window_animation(
+        id,
+        kind,
+        duration,
+        from_alpha,
+        to_alpha,
+        from_dy,
+        to_dy
+    )
+        return start_animation(
+            window_key(id),
+            duration,
+            from_alpha,
+            to_alpha,
+            from_dy,
+            to_dy,
+            kind
+        )
+    end
+
+    -- Advances an animation and returns `(anim, done)`. Callers stop their
+    -- `on_frame` handler when `done` is true; the engine re-arms it from the
+    -- next event that starts a transition.
+    local function step_animation(key, dt_ms)
+        local anim = animations[key]
+        if anim == nil then
+            return nil, true
+        end
+        anim.elapsed = anim.elapsed + math.max(0, tonumber(dt_ms) or 0)
+        local t = math.min(1, anim.elapsed / anim.duration)
+        local eased = 1 - (1 - t) * (1 - t) * (1 - t)
+        anim.alpha = anim.from_alpha + (anim.to_alpha - anim.from_alpha) * eased
+        anim.dy = anim.from_dy + (anim.to_dy - anim.from_dy) * eased
+        if t >= 1 then
+            return anim, true
+        end
+        return anim, false
+    end
+
+    local function transform_commands(cmds, anim)
+        if anim == nil then
+            return cmds
+        end
+        local alpha = math.max(0, math.min(1, anim.alpha or 1))
+        local dy = anim.dy or 0
+        for _, command in ipairs(cmds) do
+            if command.color ~= nil then
+                command.color = multiply_alpha(command.color, alpha)
+            end
+            if command.tint ~= nil then
+                command.tint = multiply_alpha(command.tint, alpha)
+            end
+            if dy ~= 0 and command.y ~= nil then
+                command.y = command.y + dy
+            end
+        end
+        return cmds
     end
 
     local function gradient_rects(x, y, width, height, top, bottom, z, steps)
@@ -617,13 +719,38 @@ function ui()
         launcher_pressed = nil
         launcher_query = ""
         launcher_index = 1
-        if launcher_open ~= open then
-            launcher_open = open
+        if open then
+            launcher_closing = false
+            if not launcher_open then
+                launcher_open = true
+                start_animation("launcher", 150, 0.0, 1.0, -8, 0)
+            end
             if launcher_id ~= nil then
-                windows[#windows + 1] = { id = launcher_id, visible = open }
+                windows[#windows + 1] = {
+                    id = launcher_id,
+                    visible = true,
+                    animate = true,
+                }
             end
             if launcher_scrim_id ~= nil then
-                windows[#windows + 1] = { id = launcher_scrim_id, visible = open }
+                windows[#windows + 1] = {
+                    id = launcher_scrim_id,
+                    visible = true,
+                    animate = true,
+                }
+            end
+        elseif launcher_open then
+            -- Keep the modal (and its scrim) visible until the fade-out ends;
+            -- `on_frame` applies the hide action. Input is already released
+            -- because `launcher_open` is false immediately.
+            launcher_open = false
+            launcher_closing = true
+            start_animation("launcher", 130, 1.0, 0.0, 0, 8)
+            if launcher_id ~= nil then
+                windows[#windows + 1] = { id = launcher_id, animate = true }
+            end
+            if launcher_scrim_id ~= nil then
+                windows[#windows + 1] = { id = launcher_scrim_id, animate = true }
             end
         end
         return windows
@@ -631,7 +758,7 @@ function ui()
 
     local function close_launcher(windows)
         windows = windows or {}
-        if launcher_open then
+        if launcher_open or launcher_closing then
             return set_launcher(windows, false)
         end
         launcher_hover = nil
@@ -645,7 +772,9 @@ function ui()
         session_pressed = nil
         if session_open and session_menu_id ~= nil then
             session_open = false
-            windows[#windows + 1] = { id = session_menu_id, visible = false }
+            session_closing = true
+            start_animation("session", 130, 1.0, 0.0, 0, 8)
+            windows[#windows + 1] = { id = session_menu_id, animate = true }
         end
         return windows
     end
@@ -671,9 +800,14 @@ function ui()
         current_workspace = target
         local actions = {}
         for _, window in ipairs(event.windows or {}) do
+            local show = window_workspace(window) == target and not window_minimized(window)
+            if show then
+                start_window_animation(window.id, "restore", 170, 0.0, 1.0, 10, 0)
+            end
             actions[#actions + 1] = {
                 id = window.id,
-                visible = window_workspace(window) == target and not window_minimized(window),
+                visible = show,
+                animate = show,
             }
         end
         local top = nil
@@ -684,7 +818,13 @@ function ui()
             end
         end
         if top then
-            actions[#actions + 1] = { id = top.id, visible = true, focus = true, raise = true }
+            actions[#actions + 1] = {
+                id = top.id,
+                visible = true,
+                focus = true,
+                raise = true,
+                animate = true,
+            }
         else
             -- Focus the root so a hidden client does not keep keyboard focus.
             actions[#actions + 1] = { id = 0, focus = true }
@@ -705,6 +845,7 @@ function ui()
             end
         end
         local target = list[index]
+        start_window_animation(target.id, "restore", 170, 0.0, 1.0, 10, 0)
         return {
             consume = true,
             windows = { {
@@ -712,6 +853,7 @@ function ui()
                 visible = true,
                 focus = true,
                 raise = true,
+                animate = true,
                 set = { minimized = false },
             } },
         }
@@ -723,7 +865,8 @@ function ui()
             return { consume = true }
         end
         local id = target.id
-        local action = { id = id, visible = true, focus = true, raise = true }
+        local action = { id = id, visible = true, focus = true, raise = true, animate = true }
+        start_window_animation(id, "snap", 120, 0.86, 1.0, 0, 0)
         if window_maximized(target) then
             local restored = parse_rect(window_attribute(target, "restore_rect", ""))
             if restored then
@@ -755,7 +898,9 @@ function ui()
             visible = true,
             focus = true,
             raise = true,
+            animate = true,
         }
+        start_window_animation(target.id, "snap", 120, 0.86, 1.0, 0, 0)
         if window_fullscreen(target) then
             local restored = parse_rect(window_attribute(target, "fullscreen_restore", ""))
             if restored then
@@ -789,11 +934,8 @@ function ui()
         if target == nil then
             return { consume = true }
         end
-        local actions = { {
-            id = target.id,
-            visible = false,
-            set = { minimized = true },
-        } }
+        start_window_animation(target.id, "minimize", 170, 1.0, 0.0, 0, 14)
+        local actions = { { id = target.id, animate = true } }
         local next_window = nil
         for _, window in ipairs(sorted_windows(event)) do
             if window.id ~= target.id and window.visible and not window_minimized(window) then
@@ -870,9 +1012,18 @@ function ui()
         end,
         on_click = function(self, event)
             local windows = close_launcher({})
-            session_open = not session_open
+            if session_open then
+                return { consume = true, windows = close_session_menu(windows) }
+            end
+            session_open = true
+            session_closing = false
+            start_animation("session", 150, 0.0, 1.0, -8, 0)
             if session_menu_id ~= nil then
-                windows[#windows + 1] = { id = session_menu_id, visible = session_open }
+                windows[#windows + 1] = {
+                    id = session_menu_id,
+                    visible = true,
+                    animate = true,
+                }
             end
             return { consume = true, windows = windows }
         end,
@@ -980,7 +1131,23 @@ function ui()
                 color = a.muted or "#7f849c",
                 z = 2,
             }
-            return cmds
+            return transform_commands(cmds, animations["session"])
+        end,
+        on_frame = function(self, event)
+            local _, done = step_animation("session", event.dt_ms)
+            if not done then
+                return true
+            end
+            animations["session"] = nil
+            if session_closing then
+                session_closing = false
+                local windows = {}
+                if session_menu_id ~= nil then
+                    windows[#windows + 1] = { id = session_menu_id, visible = false }
+                end
+                return { windows = windows, stop = true }
+            end
+            return false
         end,
         on_pointer_move = function(self, event)
             local x, y = event.local_x, event.local_y
@@ -1442,6 +1609,7 @@ function ui()
                 if x >= item.x and x < item.x + item.width then
                     taskbar_hover = item.id
                     session_hover = nil
+                    start_window_animation(item.id, "restore", 170, 0.0, 1.0, 10, 0)
                     return {
                         consume = true,
                         windows = close_overlays({ {
@@ -1449,6 +1617,7 @@ function ui()
                             visible = true,
                             focus = true,
                             raise = true,
+                            animate = true,
                             set = { minimized = false },
                         } }),
                     }
@@ -1729,7 +1898,26 @@ function ui()
                 color = a.hint_color or "#6c7086",
                 z = 2,
             }
-            return cmds
+            return transform_commands(cmds, animations["launcher"])
+        end,
+        on_frame = function(self, event)
+            local _, done = step_animation("launcher", event.dt_ms)
+            if not done then
+                return true
+            end
+            animations["launcher"] = nil
+            if launcher_closing then
+                launcher_closing = false
+                local windows = {}
+                if launcher_id ~= nil then
+                    windows[#windows + 1] = { id = launcher_id, visible = false }
+                end
+                if launcher_scrim_id ~= nil then
+                    windows[#windows + 1] = { id = launcher_scrim_id, visible = false }
+                end
+                return { windows = windows, stop = true }
+            end
+            return false
         end,
         on_pointer_move = function(self, event)
             local found = nil
@@ -1932,13 +2120,41 @@ function ui()
                 cmds[#cmds + 1] = { x = 0, y = 0, width = bw, height = h, color = color, z = 4 }
                 cmds[#cmds + 1] = { x = w - bw, y = 0, width = bw, height = h, color = color, z = 4 }
             end
-            return cmds
+            return transform_commands(cmds, animations[window_key(self.id)])
+        end,
+        on_frame = function(self, event)
+            local key = window_key(self.id)
+            local anim, done = step_animation(key, event.dt_ms)
+            if not done then
+                return true
+            end
+            animations[key] = nil
+            if anim ~= nil and anim.kind == "close" then
+                window_close_allowed[self.id] = true
+                return {
+                    windows = { { id = self.id, close = true } },
+                    stop = true,
+                }
+            end
+            if anim ~= nil and anim.kind == "minimize" then
+                return {
+                    windows = { {
+                        id = self.id,
+                        visible = false,
+                        set = { minimized = true },
+                    } },
+                    stop = true,
+                }
+            end
+            return { stop = true }
         end,
         on_window_open = function(self, event)
+            start_window_animation(self.id, "open", 160, 0.0, 1.0, 14, 0)
             return {
                 rect = place_window(event, self),
                 focus = true,
                 raise = true,
+                request_frame = true,
                 set = {
                     workspace = current_workspace,
                     minimized = false,
@@ -1947,7 +2163,7 @@ function ui()
                     restore_rect = "",
                     fullscreen_restore = "",
                 },
-                windows = { { id = self.id, visible = true } },
+                windows = { { id = self.id, visible = true, animate = true } },
             }
         end,
         on_window_restore = function(self, event)
@@ -1977,6 +2193,21 @@ function ui()
                     or { id = 0, focus = true }
             end
             return { windows = actions }
+        end,
+        -- Close is also animated in Lua. The first request is vetoed and
+        -- starts a fade; `on_frame` asks for the real close when the fade
+        -- finishes. `window_close_allowed` prevents the veto from looping.
+        on_window_close_request = function(self, event)
+            if window_close_allowed[self.id] then
+                return nil
+            end
+            local key = window_key(self.id)
+            local anim = animations[key]
+            if anim ~= nil and anim.kind == "close" then
+                return { consume = true }
+            end
+            start_window_animation(self.id, "close", 130, 1.0, 0.0, 0, 10)
+            return { consume = true, request_frame = true }
         end,
         -- Client-initiated minimize (e.g. X11 WM_CHANGE_STATE). Policy lives
         -- here, not in Rust: reuse the same action as Alt+F9 / titlebar.

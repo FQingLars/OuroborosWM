@@ -201,6 +201,20 @@ struct FrameClock {
     scanned: usize,
 }
 
+impl FrameClock {
+    /// Re-arms an object that previously finished its `on_frame` animation.
+    ///
+    /// Lua uses this for event-driven transitions (open/close/minimize): the
+    /// handler starts an animation and asks the engine for frames, then the
+    /// animation stops itself when it reaches the final value.
+    fn request(&mut self, object: ObjectId) {
+        self.finished.remove(&object);
+        self.active.insert(object);
+        self.next_due.insert(object, Instant::now());
+        self.last.remove(&object);
+    }
+}
+
 /// Longest delta handed to Lua after a pause, sleep or debugger stop. It keeps
 /// a one-shot animation from jumping to its end after the compositor resumes.
 const MAX_FRAME_DT_MS: f64 = 100.0;
@@ -758,6 +772,19 @@ impl Workspace {
         ran
     }
 
+    /// Runs any pending `on_frame` transitions to completion.
+    ///
+    /// Offscreen frontends (`--dump-frame`, `--capture`) have no presentation
+    /// loop, so a freshly opened window would otherwise render its first
+    /// animation frame (often fully transparent). This is intentionally a
+    /// fixed number of simulated ticks, not a real sleep.
+    pub fn finish_animations(&mut self) {
+        let start = Instant::now();
+        for step in 0..90 {
+            self.tick_frame(start + std::time::Duration::from_millis(step * 20));
+        }
+    }
+
     /// Whether a timer wants a frame right now.
     ///
     /// An unscanned tree reports `true` once so newly spawned timer objects are
@@ -1305,6 +1332,9 @@ impl Workspace {
         if outcome.close && !self.close_request_active {
             self.request_close(target)?;
         }
+        if outcome.request_frame {
+            self.frames.request(target);
+        }
         let relayout = !outcome.windows.is_empty();
         self.apply_window_actions(outcome.windows)?;
         if relayout
@@ -1322,6 +1352,9 @@ impl Workspace {
             let Some(object) = self.resolve_object(action.id) else {
                 continue;
             };
+            if action.animate {
+                self.frames.request(object);
+            }
             let mut configure_state_changed = false;
             for (property, value) in action.set {
                 if property == "maximized" || property == "fullscreen" {
