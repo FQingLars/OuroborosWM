@@ -10,6 +10,7 @@
 
 mod behavior;
 mod config;
+mod desktop;
 mod error;
 mod session;
 mod style;

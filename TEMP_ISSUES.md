@@ -74,12 +74,15 @@
 
 ## Window management / Lua
 
-- Лаунчер: шесть приложений в сетке, Super/меню открывают его, есть
-  substring-фильтр по label/command/argv, навигация стрелками/Tab/PageUp/
-  PageDown, Enter запускает, Backspace правит, Esc очищает/закрывает. Поиск
-  идёт по `event.text`, который композитор разрешает через xkb, поэтому
-  раскладка, Shift и compose учитываются; evdev-код остаётся только для
-  шорткатов. `launcher-scrim` блокирует клики вне модалки.
+- Лаунчер: Rofi-подобный вертикальный список из XDG `.desktop`-файлов
+  (`wm.apps`), fuzzy-subsequence по name/keywords/comment/command и frecency
+  из `launcher.json`. Super/меню открывают его, Enter/клик запускают через
+  `wm.launch_app`, для `Terminal=true` подставляется `config.launcher.terminal`.
+  Навигация стрелками/Tab/PageUp/PageDown/Home/End, Backspace правит, Esc
+  очищает/закрывает, скролл следует за выбором. Поиск идёт по `event.text` из
+  xkb, поэтому раскладка, Shift и compose учитываются. `launcher-scrim`
+  блокирует клики вне модалки. Нет полноценного icon-theme loader: иконка
+  выбирается эвристикой по icon/name/id, иначе рисуется буквенная плитка.
   Действия session-menu и кнопок titlebar выполняются на release; hover/press
   есть. Свёрнутые окна остаются в taskbar (по `ctx.all_windows`) и
   восстанавливаются кликом.

@@ -35,6 +35,11 @@ config = {
         window_mode = "floating",
         gap = 8,
     },
+    launcher = {
+        -- Prefix for entries with `Terminal=true`; the compositor never
+        -- guesses a terminal for you.
+        terminal = { "kitty", "-e" },
+    },
 }
 
 local function rect(object, x, y, width, height)
@@ -124,31 +129,18 @@ local function panel_slots(width)
     }
 end
 
--- Launcher allowlist. `wm.exec` can only run names declared here with
--- `wm.command`; there is no shell and no string interpolation. Edit the argv
--- lists for your system (common alternatives: alacritty/foot, nautilus/
--- dolphin/pcmanfm, chromium/firefox).
-local launcher_commands = {
-    { label = "Terminal", command = "terminal", argv = { "kitty" }, icon = "icon-terminal" },
-    { label = "Files", command = "files", argv = { "thunar" }, icon = "icon-files" },
-    { label = "Browser", command = "browser", argv = { "firefox" }, icon = "icon-browser" },
-    { label = "Editor", command = "editor", argv = { "kate" }, icon = "icon-files" },
-    { label = "Settings", command = "settings", argv = { "systemsettings" }, icon = "icon-files" },
-    { label = "Calculator", command = "calculator", argv = { "kcalc" }, icon = "icon-terminal" },
-}
-
--- Launcher modal geometry, shared by draw, hit-testing and layout. The card
--- is centered in the output instead of hanging under the menu button: at
--- 1920x1080 it becomes a 440x320 modal, and narrower outputs clamp it.
+-- Launcher metrics, shared by draw, hit-testing and keyboard scrolling. The
+-- list is a Rofi-style vertical stack; entries come from `wm.apps()` (XDG
+-- `.desktop` files), not from a hardcoded allowlist.
 local launcher_metrics = {
-    padding = 20,
-    width = 440,
-    height = 320,
-    gap = 16,
-    title_height = 58,
-    footer_height = 24,
-    item_height = 150,
-    icon_size = 36,
+    padding = 18,
+    width = 560,
+    height = 480,
+    gap = 2,
+    title_height = 62,
+    footer_height = 28,
+    item_height = 46,
+    icon_size = 24,
 }
 
 local function launcher_rect(width, height)
@@ -225,12 +217,6 @@ end
 -- object below is an ordinary tree node on the same API as client windows.
 -- `ui()` is called by the UI loader and never by the layout engine.
 function ui()
-    -- Launcher allowlist: the only programs `wm.exec` may start. Handlers pass
-    -- the declared name, never a string, so no shell or argv injection exists.
-    for _, entry in ipairs(launcher_commands) do
-        wm.command(entry.command, entry.argv)
-    end
-
     -- Wall-clock label for the panel clock. It lives in a Lua upvalue instead
     -- of an attribute so the one-second timer never writes user.json.
     local clock_label = "--:--"
@@ -238,6 +224,8 @@ function ui()
     -- Item geometry from the last taskbar/launcher draw, reused by hit tests.
     local taskbar_items = {}
     local launcher_items = {}
+    local launcher_apps = {}
+    local launcher_scroll = 0
     -- Hover state is shared between the widgets and the objects under them.
     -- Pointer-move events are the only hover signal the engine exposes (there
     -- is no pointer-leave), so every handler that can receive a move resets
@@ -671,21 +659,80 @@ function ui()
 
     -- Dismissal is an ordinary visibility action; both menus are scene
     -- objects, not Rust popups, so Lua owns when they are shown.
+    local function fuzzy_score(haystack, needle)
+        if needle == "" then
+            return 0
+        end
+        haystack = string.lower(tostring(haystack or ""))
+        local position = 1
+        local score = 0
+        local last = 0
+        for index = 1, #needle do
+            local character = needle:sub(index, index)
+            local found = string.find(haystack, character, position, true)
+            if found == nil then
+                return -1
+            end
+            local boundary = found == 1
+                or string.find(haystack:sub(found - 1, found - 1), "[%s%-_/%.]") ~= nil
+            score = score + (boundary and 9 or 2)
+            if last > 0 and found == last + 1 then
+                score = score + 4
+            end
+            last = found
+            position = found + 1
+        end
+        return score + math.max(0, 20 - math.floor(#haystack / 4))
+    end
+
+    local function launcher_load_apps()
+        local ok, list = pcall(wm.apps)
+        if ok and type(list) == "table" then
+            launcher_apps = list
+        else
+            launcher_apps = {}
+            if not ok then
+                wm.log("launcher: " .. tostring(list))
+            end
+        end
+    end
+
     local function launcher_filtered(query)
         query = string.lower(tostring(query or ""))
         local list = {}
-        for _, entry in ipairs(launcher_commands) do
-            if query == "" then
-                list[#list + 1] = entry
-            else
-                local haystack = string.lower(
-                    entry.label .. " " .. entry.command .. " " .. table.concat(entry.argv, " ")
-                )
-                if string.find(haystack, query, 1, true) ~= nil then
-                    list[#list + 1] = entry
-                end
+        for _, entry in ipairs(launcher_apps) do
+            local name = fuzzy_score(entry.name or "", query)
+            local keywords = fuzzy_score(
+                table.concat(entry.keywords or {}, " "),
+                query
+            )
+            local comment = fuzzy_score(entry.comment or "", query)
+            local command = fuzzy_score(
+                table.concat(entry.command or {}, " "),
+                query
+            )
+            local best = math.max(name * 5, keywords * 3, comment * 2, command)
+            if query == "" or best >= 0 then
+                local age_hours = math.min((entry.last_launch_age or 0) / 3600, 720)
+                local frecency = (entry.launch_count or 0) * 4
+                    + (720 - age_hours) / 180
+                list[#list + 1] = {
+                    entry = entry,
+                    score = math.max(best, 0) + frecency,
+                }
             end
         end
+        table.sort(list, function(left, right)
+            if left.score ~= right.score then
+                return left.score > right.score
+            end
+            local left_name = string.lower(left.entry.name or "")
+            local right_name = string.lower(right.entry.name or "")
+            if left_name ~= right_name then
+                return left_name < right_name
+            end
+            return tostring(left.entry.id) < tostring(right.entry.id)
+        end)
         return list
     end
 
@@ -702,15 +749,80 @@ function ui()
     end
 
     local function launch_launcher_entry(entry)
-        if entry == nil then
+        if entry == nil or entry.id == nil then
             return false
         end
-        local ok, error = pcall(wm.exec, entry.command)
+        local prefix = config.launcher and config.launcher.terminal or nil
+        local ok, error = pcall(wm.launch_app, entry.id, prefix)
         if not ok then
             -- Missing binaries are logged; the compositor stays up.
             wm.log("launcher: " .. tostring(error))
+        else
+            entry.launch_count = (entry.launch_count or 0) + 1
+            entry.last_launch_age = 0
         end
         return true
+    end
+
+    local function launcher_rows()
+        local height = launcher_rect(config.desktop.width, config.desktop.height).height
+        local visible = math.max(
+            1,
+            math.floor(
+                (height - launcher_metrics.title_height - launcher_metrics.footer_height)
+                    / launcher_metrics.item_height
+            )
+        )
+        visible = math.min(visible, 9)
+        return visible
+    end
+
+    -- Rofi-style icon fallback: the desktop file's icon name is not a
+    -- registered `wm.image`, so map common families to the embedded builtins
+    -- and draw a letter tile for everything else.
+    local function launcher_icon_name(app)
+        local haystack = string.lower(
+            tostring(app.icon or "")
+                .. " "
+                .. tostring(app.name or "")
+                .. " "
+                .. tostring(app.id or "")
+        )
+        local function has(needle)
+            return haystack:find(needle, 1, true) ~= nil
+        end
+        if has("terminal") or has("console") or has("kitty") or has("foot")
+            or has("alacritty") or has("xterm") then
+            return "icon-terminal"
+        end
+        if has("folder") or has("file") or has("thunar") or has("nautilus")
+            or has("dolphin") or has("files") then
+            return "icon-files"
+        end
+        if has("browser") or has("firefox") or has("chrom") or has("web") then
+            return "icon-browser"
+        end
+        return nil
+    end
+
+    local function clamp_launcher_scroll()
+        local count = #launcher_filtered(launcher_query)
+        local visible = launcher_rows()
+        if count <= visible then
+            launcher_scroll = 0
+        else
+            launcher_scroll = math.max(0, math.min(launcher_scroll, count - visible))
+        end
+    end
+
+    local function launcher_follow_selection()
+        local visible = launcher_rows()
+        if launcher_index <= launcher_scroll then
+            launcher_scroll = launcher_index - 1
+        elseif launcher_index > launcher_scroll + visible then
+            launcher_scroll = launcher_index - visible
+        end
+        clamp_launcher_scroll()
     end
 
     local function set_launcher(windows, open)
@@ -719,8 +831,10 @@ function ui()
         launcher_pressed = nil
         launcher_query = ""
         launcher_index = 1
+        launcher_scroll = 0
         if open then
             launcher_closing = false
+            launcher_load_apps()
             if not launcher_open then
                 launcher_open = true
                 start_animation("launcher", 150, 0.0, 1.0, -8, 0)
@@ -1662,7 +1776,7 @@ function ui()
 
     wm.type("launcher", {
         attributes = {
-            { name = "item_height", kind = "int", default = 150 },
+            { name = "item_height", kind = "int", default = 46 },
             { name = "padding", kind = "int", default = launcher_metrics.padding },
             { name = "font_size", kind = "float", default = 12 },
             { name = "background", kind = "color", default = "#202031" },
@@ -1680,8 +1794,6 @@ function ui()
             end
             local padding = a.padding or launcher_metrics.padding
             local size = a.font_size or 12
-            local entries = launcher_filtered(launcher_query)
-            local count = #entries
             local gap = launcher_metrics.gap
             local title_height = launcher_metrics.title_height
             local footer_height = launcher_metrics.footer_height
@@ -1741,8 +1853,11 @@ function ui()
                 color = a.foreground or "#cdd6f4",
                 z = 2,
             }
+            local entries = launcher_filtered(launcher_query)
+            local count = #entries
+            local total = #launcher_apps
             local count_label = launcher_query ~= ""
-                and string.format("%d / %d", count, #launcher_commands)
+                and string.format("%d / %d", count, total)
                 or string.format("%d apps", count)
             local count_size = 10
             cmds[#cmds + 1] = {
@@ -1754,130 +1869,130 @@ function ui()
                 z = 2,
             }
 
-            -- Three columns of equal cards. The grid is recomputed from the
-            -- live rect, so a narrow output shrinks the cards instead of
-            -- letting them escape the card.
+            -- Rofi-style vertical list. Scrolling is a viewport over the
+            -- filtered list; `launcher_scroll` is zero-based, selection is
+            -- one-based, and pointer hitboxes store the absolute index.
             local inner = math.max(0, width - padding * 2)
-            local columns = math.max(1, math.min(count, 3))
-            local rows = math.max(1, math.ceil(count / columns))
-            local card_width = math.max(1, (inner - gap * (columns - 1)) / columns)
-            local available = math.max(0, height - title_height - footer_height - padding)
-            local card_height = math.min(
-                a.item_height or launcher_metrics.item_height,
-                math.max(76, (available - gap * (rows - 1)) / rows)
-            )
-            local grid_height = rows * card_height + gap * (rows - 1)
-            local grid_width = columns * card_width + gap * (columns - 1)
-            local start_x = padding + math.max(0, (inner - grid_width) / 2)
-            local grid_y = title_height + math.max(0, (available - grid_height) / 2)
-            local icon_size = math.max(
-                18,
-                math.min(
-                    launcher_metrics.icon_size,
-                    card_width * 0.42,
-                    card_height * 0.38
-                )
-            )
+            local row_height = math.max(30, a.item_height or launcher_metrics.item_height)
+            local row_gap = gap
+            local visible = math.min(launcher_rows(), count)
+            local start_y = title_height + 4
+            if launcher_index < 1 then
+                launcher_index = 1
+            elseif count > 0 and launcher_index > count then
+                launcher_index = count
+            end
+            clamp_launcher_scroll()
             if count == 0 then
                 cmds[#cmds + 1] = {
                     text = "No matching apps",
                     x = padding,
-                    y = title_height + 16,
+                    y = title_height + 18,
                     size = 12,
                     color = a.hint_color or "#6c7086",
                     z = 2,
                 }
-            end
-            for index, entry in ipairs(entries) do
-                local column = (index - 1) % columns
-                local row = math.floor((index - 1) / columns)
-                local card_x = start_x + column * (card_width + gap)
-                local card_y = grid_y + row * (card_height + gap)
-                local hovered = launcher_hover == index
-                local selected = launcher_index == index
-                local pressed = launcher_pressed == index
-                local fill = "#2b2b40"
-                if pressed then
-                    fill = with_alpha(a.accent or "#89b4fa", 0.30)
-                elseif hovered or selected then
-                    fill = "#363653"
-                end
-                push_rounded(cmds, card_x, card_y, card_width, card_height, 8, fill, 1)
-                push_quad(
-                    cmds,
-                    card_x + 4,
-                    card_y,
-                    math.max(0, card_width - 8),
-                    1,
-                    (hovered or selected or pressed)
-                        and with_alpha(a.accent or "#89b4fa", 0.55)
-                        or "#ffffff12",
-                    2
-                )
-                if hovered or selected or pressed then
-                    push_quad(
+            else
+                for index = launcher_scroll + 1,
+                    math.min(count, launcher_scroll + visible) do
+                    local result = entries[index]
+                    local app = result.entry
+                    local row_y = start_y
+                        + (index - launcher_scroll - 1) * (row_height + row_gap)
+                    local hovered = launcher_hover == index
+                    local selected = launcher_index == index
+                    local pressed = launcher_pressed == index
+                    local fill = "#24243a"
+                    if pressed then
+                        fill = with_alpha(a.accent or "#89b4fa", 0.26)
+                    elseif selected then
+                        fill = "#363653"
+                    elseif hovered then
+                        fill = "#2f2f47"
+                    end
+                    push_rounded(cmds, padding, row_y, inner, row_height, 6, fill, 2)
+                    if selected or hovered or pressed then
+                        push_quad(
+                            cmds,
+                            padding,
+                            row_y + 4,
+                            2,
+                            math.max(0, row_height - 8),
+                            with_alpha(a.accent or "#89b4fa", pressed and 1.0 or 0.85),
+                            3
+                        )
+                    end
+
+                    local tile = math.min(28, math.max(20, row_height - 12))
+                    local tile_x = padding + 8
+                    local tile_y = row_y + (row_height - tile) / 2
+                    push_rounded(
                         cmds,
-                        card_x,
-                        card_y + card_height - 2,
-                        card_width,
-                        2,
-                        with_alpha(a.accent or "#89b4fa", pressed and 1.0 or 0.6),
-                        2
+                        tile_x,
+                        tile_y,
+                        tile,
+                        tile,
+                        5,
+                        selected and with_alpha(a.accent or "#89b4fa", 0.18)
+                            or "#ffffff12",
+                        3
                     )
-                end
-                -- Icon plate: a small rounded tile behind the PNG, so the
-                -- 24 px builtin icon does not float in an empty card.
-                local tile = math.min(card_width - 16, math.max(36, icon_size + 20))
-                local tile_x = card_x + (card_width - tile) / 2
-                local tile_y = card_y + 14
-                push_rounded(
-                    cmds,
-                    tile_x,
-                    tile_y,
-                    tile,
-                    tile,
-                    10,
-                    hovered and with_alpha(a.accent or "#89b4fa", 0.22) or "#ffffff17",
-                    2
-                )
-                push_quad(cmds, tile_x + 8, tile_y, math.max(0, tile - 16), 1, "#ffffff1f", 3)
-                if entry.icon ~= nil then
+                    local icon_name = launcher_icon_name(app)
+                    if icon_name ~= nil then
+                        local icon_size = tile - 6
+                        cmds[#cmds + 1] = {
+                            image = icon_name,
+                            x = tile_x + (tile - icon_size) / 2,
+                            y = tile_y + (tile - icon_size) / 2,
+                            width = icon_size,
+                            height = icon_size,
+                            z = 4,
+                        }
+                    else
+                        local letter = string.upper(string.sub(app.name or "?", 1, 1))
+                        cmds[#cmds + 1] = {
+                            text = letter,
+                            x = tile_x + (tile - approximate_text_width(letter, 13)) / 2,
+                            y = tile_y + math.max(0, (tile - 13) / 2 - 1),
+                            size = 13,
+                            color = a.accent or "#89b4fa",
+                            z = 4,
+                        }
+                    end
+
+                    local text_x = tile_x + tile + 10
+                    local text_width = math.max(1, padding + inner - text_x - 8)
+                    local name = fit_text(app.name or app.id or "?", text_width, size + 1)
                     cmds[#cmds + 1] = {
-                        image = entry.icon,
-                        x = card_x + (card_width - icon_size) / 2,
-                        y = tile_y + (tile - icon_size) / 2,
-                        width = icon_size,
-                        height = icon_size,
-                        z = 3,
+                        text = name,
+                        x = text_x,
+                        y = row_y + 7,
+                        size = size + 1,
+                        color = a.foreground or "#cdd6f4",
+                        z = 4,
+                    }
+                    local subtitle = app.comment
+                    if subtitle == nil or subtitle == "" then
+                        subtitle = table.concat(app.command or {}, " ")
+                    end
+                    subtitle = fit_text(subtitle or "", text_width, size - 3)
+                    cmds[#cmds + 1] = {
+                        text = subtitle,
+                        x = text_x,
+                        y = row_y + row_height - 15,
+                        size = math.max(8, size - 3),
+                        color = a.hint_color or "#6c7086",
+                        z = 4,
+                    }
+                    launcher_items[#launcher_items + 1] = {
+                        x = padding,
+                        y = row_y,
+                        width = inner,
+                        height = row_height,
+                        absolute = index,
+                        app = app,
                     }
                 end
-                local label_y = card_y + card_height - 38
-                local label = fit_text(entry.label, card_width - 12, size)
-                cmds[#cmds + 1] = {
-                    text = label,
-                    x = card_x + (card_width - approximate_text_width(label, size)) / 2,
-                    y = label_y,
-                    size = size,
-                    color = a.foreground or "#cdd6f4",
-                    z = 3,
-                }
-                local hint = fit_text(entry.argv[1] or "", card_width - 12, size - 2)
-                cmds[#cmds + 1] = {
-                    text = hint,
-                    x = card_x
-                        + (card_width - approximate_text_width(hint, size - 2)) / 2,
-                    y = label_y + size + 3,
-                    size = size - 2,
-                    color = a.hint_color or "#6c7086",
-                    z = 3,
-                }
-                launcher_items[#launcher_items + 1] = {
-                    x = card_x,
-                    y = card_y,
-                    width = card_width,
-                    height = card_height,
-                    command = entry.command,
-                }
             end
 
             -- Footer doubles as the search field and shortcut documentation.
@@ -1921,10 +2036,10 @@ function ui()
         end,
         on_pointer_move = function(self, event)
             local found = nil
-            for index, item in ipairs(launcher_items) do
+            for _, item in ipairs(launcher_items) do
                 if event.local_x >= item.x and event.local_x < item.x + item.width
                     and event.local_y >= item.y and event.local_y < item.y + item.height then
-                    found = index
+                    found = item.absolute
                     break
                 end
             end
@@ -1937,11 +2052,11 @@ function ui()
         end,
         on_pointer_down = function(self, event)
             launcher_pressed = nil
-            for index, item in ipairs(launcher_items) do
+            for _, item in ipairs(launcher_items) do
                 if event.local_x >= item.x and event.local_x < item.x + item.width
                     and event.local_y >= item.y and event.local_y < item.y + item.height then
-                    launcher_pressed = index
-                    launcher_index = index
+                    launcher_pressed = item.absolute
+                    launcher_index = item.absolute
                     break
                 end
             end
@@ -1951,16 +2066,15 @@ function ui()
             launcher_pressed = nil
             return { consume = true }
         end,
-        -- Launch on click, not on press: the card gets a visible pressed state
+        -- Launch on click, not on press: the row gets a visible pressed state
         -- and a drag off the item cancels the launch. Enter uses the same
         -- selected entry through `launcher_index`.
         on_click = function(self, event)
-            local entries = launcher_filtered(launcher_query)
             local launched = false
-            for index, item in ipairs(launcher_items) do
+            for _, item in ipairs(launcher_items) do
                 if event.local_x >= item.x and event.local_x < item.x + item.width
                     and event.local_y >= item.y and event.local_y < item.y + item.height then
-                    launched = launch_launcher_entry(entries[index])
+                    launched = launch_launcher_entry(item.app)
                     break
                 end
             end
@@ -2446,6 +2560,7 @@ function ui()
                     if launcher_query ~= "" then
                         launcher_query = ""
                         launcher_index = 1
+                        launcher_scroll = 0
                     else
                         return { consume = true, windows = close_launcher({}) }
                     end
@@ -2455,6 +2570,7 @@ function ui()
                     if #launcher_query > 0 then
                         launcher_query = launcher_query:sub(1, -2)
                         launcher_index = 1
+                        launcher_scroll = 0
                     end
                     return { consume = true }
                 end
@@ -2467,15 +2583,15 @@ function ui()
                 end
                 local count = clamp_launcher_index()
                 if count > 0 then
-                    local columns = math.min(count, 3)
+                    local page = math.max(1, launcher_rows())
                     if key == 103 then
-                        launcher_index = math.max(1, launcher_index - columns)
-                    elseif key == 108 then
-                        launcher_index = math.min(count, launcher_index + columns)
-                    elseif key == 105 then
                         launcher_index = math.max(1, launcher_index - 1)
-                    elseif key == 106 then
+                    elseif key == 108 then
                         launcher_index = math.min(count, launcher_index + 1)
+                    elseif key == 105 then
+                        launcher_index = math.max(1, launcher_index - page)
+                    elseif key == 106 then
+                        launcher_index = math.min(count, launcher_index + page)
                     elseif key == 15 then
                         launcher_index = event.shift
                             and math.max(1, launcher_index - 1)
@@ -2485,6 +2601,7 @@ function ui()
                     elseif key == 107 then
                         launcher_index = count
                     end
+                    launcher_follow_selection()
                 end
                 -- The compositor resolves `event.text` through xkb, so this
                 -- follows the active keyboard layout instead of a US evdev map.
@@ -2492,6 +2609,7 @@ function ui()
                 if text ~= nil and text ~= "" and #launcher_query < 64 then
                     launcher_query = launcher_query .. text
                     launcher_index = 1
+                    launcher_scroll = 0
                     clamp_launcher_index()
                 end
                 return { consume = true }

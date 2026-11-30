@@ -17,6 +17,7 @@ use crate::behavior::{
     BehaviorMap, BehaviorNode, BehaviorOverride, CommandTable, EventKind, UiMaterial,
     UiMaterialSpec, has_functions, parse_behavior, spawn_detached,
 };
+use crate::desktop::AppIndex;
 use crate::session::{SessionAction, SessionQueue};
 use crate::{BehaviorRuntime, StyleMeta, StyleRuntime, UiError};
 
@@ -324,6 +325,7 @@ impl UiConfig {
     /// Like [`UiConfig::load`], but enables `wm.material` to read `.spv`
     /// files below `asset_root`.
     pub fn load_with_assets(source: &str, asset_root: Option<PathBuf>) -> Result<Self, UiError> {
+        let history_path = asset_root.as_ref().map(|root| root.join("launcher.json"));
         let runtime = match asset_root {
             Some(root) => ConfigRuntime::with_asset_root(root)?,
             None => ConfigRuntime::new()?,
@@ -331,11 +333,13 @@ impl UiConfig {
         let state = Rc::new(RefCell::new(UiBuilder::default()));
         let commands = state.borrow().commands.clone();
         let session = SessionQueue::default();
+        let apps = Rc::new(RefCell::new(AppIndex::new(history_path)));
         install(
             &runtime,
             Rc::clone(&state),
             commands.clone(),
             session.clone(),
+            apps,
         )?;
         runtime.exec(source)?;
 
@@ -544,6 +548,7 @@ fn install(
     state: Rc<RefCell<UiBuilder>>,
     commands: CommandTable,
     session: SessionQueue,
+    apps: Rc<RefCell<AppIndex>>,
 ) -> Result<(), UiError> {
     let lua = runtime.lua();
     let wm: Table = lua.globals().get("wm")?;
@@ -705,6 +710,73 @@ fn install(
                 ))
             })?;
             spawn_detached(argv).map_err(lua_error)
+        })?,
+    )?;
+
+    // `.desktop` discovery is the rofi-compatible source: the config asks for
+    // the installed applications and launches them by id. Entries are scanned
+    // lazily on the first `wm.apps()` call; the history sidecar lives next to
+    // the config when an asset root is available.
+    let apps_list = Rc::clone(&apps);
+    wm.set(
+        "apps",
+        lua.create_function(move |lua, ()| {
+            let snapshots = apps_list.borrow().snapshot();
+            let table = lua.create_table()?;
+            for (index, snapshot) in snapshots.into_iter().enumerate() {
+                let app = snapshot.app;
+                let item = lua.create_table()?;
+                item.set("id", app.id)?;
+                item.set("name", app.name)?;
+                item.set("comment", app.comment)?;
+                if let Some(icon) = app.icon {
+                    item.set("icon", icon)?;
+                }
+                item.set("terminal", app.terminal)?;
+                item.set("launch_count", snapshot.launch_count)?;
+                item.set("last_launch_age", snapshot.last_launch_age)?;
+                let command = lua.create_table()?;
+                for (position, argument) in app.exec.iter().enumerate() {
+                    command.set(position + 1, argument.clone())?;
+                }
+                item.set("command", command)?;
+                let keywords = lua.create_table()?;
+                for (position, keyword) in app.keywords.iter().enumerate() {
+                    keywords.set(position + 1, keyword.clone())?;
+                }
+                item.set("keywords", keywords)?;
+                table.set(index + 1, item)?;
+            }
+            Ok(table)
+        })?,
+    )?;
+
+    let apps_launch = Rc::clone(&apps);
+    wm.set(
+        "launch_app",
+        lua.create_function(move |_, (id, prefix): (String, Option<Table>)| {
+            let app = apps_launch
+                .borrow()
+                .find(&id)
+                .ok_or_else(|| lua_error(format!("unknown application `{id}`")))?;
+            let mut prefix_argv = Vec::new();
+            if let Some(prefix) = prefix {
+                for argument in prefix.sequence_values::<String>() {
+                    let argument = argument?;
+                    if argument.is_empty() {
+                        return Err(lua_error("terminal prefix arguments must not be empty"));
+                    }
+                    prefix_argv.push(argument);
+                }
+            }
+            let mut argv = Vec::new();
+            if app.terminal {
+                argv.extend(prefix_argv);
+            }
+            argv.extend(app.exec);
+            let pid = spawn_detached(&argv).map_err(lua_error)?;
+            apps_launch.borrow().record(&id);
+            Ok(pid)
         })?,
     )?;
 

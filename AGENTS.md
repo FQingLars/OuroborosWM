@@ -170,15 +170,27 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   остаётся статическим, поэтому обои на 30 fps и окно на 60 fps не мешают друг
   другу. `Workspace::finish_animations()` прогоняет очередь для offscreen
   `--dump-frame`/`--capture`, где нет presentation loop.
-- **`wm.command`/`wm.exec` — только allowlist.** `wm.command(name, argv)`
-  объявляет программу, `wm.exec(name)` запускает уже объявленную и возвращает
-  pid. `argv` — непустая последовательность непустых строк; оболочки,
-  интерполяции и произвольного argv из обработчика нет. Дубликат имени —
-  ошибка загрузки, неизвестное имя/пустой argv — ошибка вызова (внутри
-  обработчика логируется, композитор не падает). Запуск detached: stdin =
-  null, stdout/stderr наследуются, отдельный reaper-поток ждёт `wait`, поэтому
-  event loop не блокируется. Декларации лежат в `BehaviorRuntime` и доступны
-  из `on_click`/`on_key_down`/`on_timer`.
+- **`wm.command`/`wm.exec` — allowlist для своих команд; лаунчер идёт через
+  `wm.apps`/`wm.launch_app`.** `wm.command(name, argv)` объявляет программу,
+  `wm.exec(name)` запускает уже объявленную и возвращает pid. `argv` — непустая
+  последовательность непустых строк; оболочки, интерполяции и произвольного
+  argv из обработчика нет. Дубликат имени — ошибка загрузки, неизвестное
+  имя/пустой argv — ошибка вызова (внутри обработчика логируется, композитор не
+  падает). `wm.apps()` сканирует XDG `.desktop` (`XDG_DATA_HOME` +
+  `XDG_DATA_DIRS`, рекурсивно, первый каталог побеждает), фильтрует
+  `NoDisplay`/`Hidden`/`Type!=Application`/`OnlyShowIn`/`TryExec`, читает
+  локализованные `Name[xx]`/`Comment[xx]` и возвращает `id/name/comment/icon/
+  command/terminal/keywords/launch_count/last_launch_age`. `wm.launch_app(id,
+  terminal_prefix?)` запускает только существующий id; для `Terminal=true`
+  префикс (по умолчанию `config.launcher.terminal = {"kitty","-e"}`)
+  подставляется перед `Exec`. `Exec` токенизируется без shell, field codes
+  `%f/%F/%u/%U` вырезаются, `%i/%c/%k` раскрываются. История — `launcher.json`
+  рядом с конфигом, `{version:1,apps:{id:{count,last}}}`, atomic rename.
+  `wm.exec` остаётся для хоткеев; лаунчер по умолчанию allowlist не использует.
+  Запуск detached: stdin = null, stdout/stderr наследуются, отдельный
+  reaper-поток ждёт `wait`, поэтому event loop не блокируется. Декларации
+  команд лежат в `BehaviorRuntime` и доступны из
+  `on_click`/`on_key_down`/`on_timer`.
 - **`wm.session` — фиксированный allowlist действий.** `wm.session(action)`
   принимает только `logout`, `reboot`, `poweroff`, `suspend`; argv, unit'ы и
   shell-строки из Lua не передаются. Неизвестное имя — ошибка вызова. Запрос
@@ -240,13 +252,17 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   `taskbar` строит элементы из `ctx.all_windows` (фильтр по workspace) и
   переиспользует rect'ы в `on_pointer_down`; minimized-окна остаются в списке,
   приглушены и клик возвращает их. `launcher` — обычный scene-объект
-  (`visible=false`), меню-кнопка или Super переключает его; карточки
-  раскладываются сеткой до трёх колонок, печатаемые клавиши фильтруют по
-  label/command/argv, стрелки/Tab/PageUp/PageDown двигают выбор, Enter
-  запускает, Backspace правит, Esc очищает/закрывает. Под карточкой лежит
-  отдельный `launcher-scrim` на весь output, поэтому клик вне модалки не
-  проходит в клиент, а закрывает её. Пункты вызывают только объявленные имена
-  `wm.exec`, ошибка запуска логируется. `floating_apps`/`floating_titles` и
+  (`visible=false`), меню-кнопка или Super переключает его. Это Rofi-подобный
+  вертикальный список 560×480: приложения из `wm.apps()` (XDG `.desktop`),
+  fuzzy-subsequence по name/keywords/comment/command + frecency из
+  `launch_count`/`last_launch_age`, прокрутка по `launcher_rows()`.
+  Enter/клик запускают `wm.launch_app(entry.id, config.launcher.terminal)`,
+  стрелки/Tab/PageUp/PageDown/Home/End двигают выбор и скроллят его в вид,
+  Backspace правит, Esc очищает/закрывает. Иконка — встроенный PNG по
+  icon/name/id (`icon-terminal|files|browser`), иначе буквенная плитка;
+  icon-theme loader не реализован. Под карточкой лежит отдельный
+  `launcher-scrim` на весь output, поэтому клик вне модалки не проходит в
+  клиент, а закрывает её. Ошибка запуска логируется. `floating_apps`/`floating_titles` и
   `place_window` — оконные правила: диалоги центрируются, остальные каскадом;
   Wayland отдаёт `app_id` после `window_open`, поэтому `on_window_restore`
   центрирует диалог, когда имя стало известно. `--init-config` пишет встроенный
