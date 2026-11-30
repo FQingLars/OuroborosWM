@@ -32,9 +32,7 @@ impl Protocol {
         if scancode == 125 || scancode == 126 {
             self.super_pressed = pressed;
         }
-        if !pressed && self.consumed_keys.remove(&scancode) {
-            return;
-        }
+        let released_consumed = !pressed && self.consumed_keys.remove(&scancode);
         // F12 stays global even while the inline editor is open.
         if pressed && scancode == 88 {
             match self
@@ -76,6 +74,11 @@ impl Protocol {
             );
             return;
         }
+        // Inspector/F12 keys are consumed before xkb sees them, so their
+        // releases must not be forwarded as orphan releases.
+        if released_consumed && !self.keyboard_pressed.contains(&scancode) {
+            return;
+        }
         if pressed {
             match self
                 .state
@@ -89,6 +92,38 @@ impl Protocol {
                 Ok(false) => {}
                 Err(error) => eprintln!("inspector key handling failed: {error}"),
             }
+        }
+        // Run xkb once for every key that reaches the WM so layout-aware text
+        // is available to Lua, then forward it manually when Lua declines it.
+        let state = if pressed {
+            KeyState::Pressed
+        } else {
+            KeyState::Released
+        };
+        let allow_text = pressed && !self.ctrl_pressed && !self.alt_pressed && !self.super_pressed;
+        let keyboard = self.state.keyboard.clone();
+        let Some((text, _mods_changed)) = keyboard.input_intercept(
+            KeyboardSource::MAIN,
+            &mut self.state,
+            Keycode::new(scancode + 8),
+            state,
+            |_, _, sym| {
+                if !allow_text {
+                    return None;
+                }
+                let code = smithay::input::keyboard::xkb::keysym_to_utf32(sym.modified_sym());
+                char::from_u32(code).filter(|character| !character.is_control())
+            },
+        ) else {
+            return;
+        };
+        if pressed {
+            self.keyboard_pressed.insert(scancode);
+        } else {
+            self.keyboard_pressed.remove(&scancode);
+        }
+        if released_consumed {
+            return;
         }
         let (cursor_x, cursor_y) = self.state.cursor;
         if !self.state.workspace.inspector_contains(cursor_x, cursor_y) {
@@ -108,6 +143,7 @@ impl Protocol {
                     ctrl: self.ctrl_pressed,
                     shift: self.shift_pressed,
                     super_key: self.super_pressed,
+                    text,
                 },
             ) {
                 Ok(true) => {
@@ -127,20 +163,16 @@ impl Protocol {
         if !pressed && self.lua_keys.remove(&scancode) {
             return;
         }
-        let state = if pressed {
-            KeyState::Pressed
-        } else {
-            KeyState::Released
-        };
         let serial = self.next_serial();
-        let keyboard = self.state.keyboard.clone();
-        let _: Option<()> = keyboard.input(
+        // `true` keeps client modifier state in sync even when a modifier press
+        // itself was consumed by Lua and never forwarded.
+        keyboard.input_forward(
             &mut self.state,
             Keycode::new(scancode + 8),
             state,
             serial,
             InputTime::now(),
-            |_, _, _| FilterResult::Forward,
+            true,
         );
         if pressed {
             self.repeat_key = Some(KeyRepeat {

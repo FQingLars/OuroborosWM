@@ -229,6 +229,7 @@ impl Protocol {
             config_modified,
             reloaded: false,
             consumed_keys: HashSet::new(),
+            keyboard_pressed: HashSet::new(),
             repeat_key: None,
             inspector_pressed: false,
             lua_pressed: None,

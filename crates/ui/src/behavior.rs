@@ -103,12 +103,17 @@ pub type CommandTable = Rc<RefCell<HashMap<String, Vec<String>>>>;
 ///
 /// `super_key` is exposed to Lua as `event.super`; the Rust field cannot be
 /// called `super` because that is a keyword.
+///
+/// `text` is the layout-aware character produced by the key press, as resolved
+/// by the compositor's xkb state. It is `None` for releases, modifiers,
+/// control characters and shortcuts that must not type into Lua text fields.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KeyMods {
     pub alt: bool,
     pub ctrl: bool,
     pub shift: bool,
     pub super_key: bool,
+    pub text: Option<char>,
 }
 
 /// Gesture family reported to `wm.global`'s `on_gesture`.
@@ -1197,6 +1202,7 @@ impl BehaviorRuntime {
         table.set("ctrl", mods.ctrl)?;
         table.set("shift", mods.shift)?;
         table.set("super", mods.super_key)?;
+        table.set("text", mods.text.map(|character| character.to_string()))?;
         if let Some(edges) = edges {
             table.set("edges", edges)?;
         }

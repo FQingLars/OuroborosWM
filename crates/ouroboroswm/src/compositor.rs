@@ -278,6 +278,8 @@ pub(crate) struct Protocol {
     config_modified: Option<SystemTime>,
     reloaded: bool,
     consumed_keys: HashSet<u32>,
+    /// Keys that entered xkb and therefore need a matching intercepted release.
+    keyboard_pressed: HashSet<u32>,
     /// A press was consumed by the inspector and its release must be swallowed.
     inspector_pressed: bool,
     /// Object that received a Lua `pointer_down` and must get the release/click.
@@ -510,6 +512,7 @@ impl Protocol {
         if let Some(host) = self.xwayland_host.as_mut() {
             host.poll(&mut self.state);
         }
+        self.drain_pending_client_drag();
         self.drain_window_requests();
     }
 

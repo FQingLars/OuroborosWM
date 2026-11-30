@@ -653,6 +653,55 @@ fn global_handlers_see_ctrl_and_super_modifiers() {
 }
 
 #[test]
+fn global_handlers_see_layout_aware_key_text() {
+    let source = r##"
+        function ui()
+            wm.global({
+                on_key_down = function(event)
+                    return { consume = event.text == "п" }
+                end,
+            })
+        end
+    "##;
+    let config = UiConfig::load(source).unwrap();
+    let (mut tree, mut shell, root) = tree_and_shell();
+    let applied = config.apply(&mut tree, &mut shell, root).unwrap();
+    let names = names(&applied);
+
+    let cyrillic = applied.behavior.dispatch_global(
+        &tree,
+        shell.inspector(),
+        &names,
+        EventKind::KeyDown,
+        10.0,
+        10.0,
+        None,
+        Some(33),
+        KeyMods {
+            text: Some('п'),
+            ..KeyMods::default()
+        },
+    );
+    assert!(cyrillic.consumed);
+
+    let latin = applied.behavior.dispatch_global(
+        &tree,
+        shell.inspector(),
+        &names,
+        EventKind::KeyDown,
+        10.0,
+        10.0,
+        None,
+        Some(33),
+        KeyMods {
+            text: Some('f'),
+            ..KeyMods::default()
+        },
+    );
+    assert!(!latin.consumed);
+}
+
+#[test]
 fn pointer_capture_and_screen_size_reach_lua_handlers() {
     let source = r##"
         function ui()

@@ -143,8 +143,12 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   (`true`) объекту при смене `tree.focus`; правки из него применяются обычным
   outcome, но вложенная смена фокуса не запускает вторую цепочку.
   В событии есть `x`/`y`, `local_x`/`local_y`, `screen {width,height}`,
-  `button`, `key`, `alt`, `ctrl`, `shift`, `super`, `windows`; не используй
-  `event.local` — `local` зарезервирован в Lua.
+  `button`, `key`, `alt`, `ctrl`, `shift`, `super`, `text`, `windows`; не
+  используй `event.local` — `local` зарезервирован в Lua. `event.text` — уже
+  разрешённый xkb-символ нажатия (с учётом активной раскладки и Shift), а не
+  evdev-код; он `nil` для release, модификаторов, control-символов и
+  Ctrl/Alt/Super-шорткатов. Для текстового ввода в Lua используй `event.text`,
+  не строй US-таблицу по `event.key`.
 - **`on_frame` — единственный путь анимаций.** Тип/объект объявляет
   `on_frame = function(self, event) ... end`; обработчик не всплывает и получает
   `event.dt_ms` — реальное время с предыдущего анимационного кадра, первый кадр
@@ -447,11 +451,12 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   maximized — исходный floating rect. Не добавляй отдельный Rust-путь для
   геометрии fullscreen.
 - **Клиентские `move`/`resize` — те же Lua-события.** `xdg_toplevel.move`/
-  `resize` диспатчатся напрямую окну как `on_window_move_request`/
-  `on_window_resize_request`; `event.edges` — `left/right/top/bottom` и
-  комбинации. Обработчик возвращает `{ capture = true }`, Rust ставит
-  `pointer_capture`; следующий release заканчивает drag. X11 EWMH
-  move/resize-запросы по-прежнему игнорируются — политика в Lua.
+  `resize` и X11 EWMH `move_request`/`resize_request` диспатчатся напрямую окну
+  как `on_window_move_request`/`on_window_resize_request`; `event.edges` —
+  `left/right/top/bottom` и комбинации. Обработчик возвращает
+  `{ capture = true }`, Rust ставит `pointer_capture`; следующий release
+  заканчивает drag. `poll_xwayland` сразу устанавливает capture, не дожидаясь
+  следующего Wayland-тика. Политика остаётся в Lua.
 - **`wl_surface.set_input_region` учитывается в hit-test.** `window_at`
   перебирает окна сверху вниз и берёт первое, чей input region содержит точку;
   пустой/вычтенный регион пропускает клик к окну ниже. Регион задан в

@@ -5,7 +5,7 @@ use super::{
 use crate::settings::Overrides;
 use ouroboroswm_core::{ObjectId, Rect};
 use ouroboroswm_inspect::AttributeKind;
-use ouroboroswm_ui::{EventKind, GestureInput, GestureKind, GesturePhase};
+use ouroboroswm_ui::{EventKind, GestureInput, GestureKind, GesturePhase, KeyMods};
 use serde_json::json;
 
 #[test]
@@ -728,11 +728,21 @@ fn super_opens_the_launcher_and_typing_filters_it() {
     assert!(workspace.tree.object(launcher).unwrap().visible());
     assert!(workspace.tree.object(scrim).unwrap().visible());
 
-    // "fire" => only the Browser card remains. Keys are raw evdev.
-    for key in [33, 23, 19, 18] {
+    // "fire" => only the Browser card remains. The text comes from xkb, not a
+    // US evdev table, so the actual key codes are irrelevant here.
+    for (key, character) in [(33, 'f'), (23, 'i'), (19, 'r'), (18, 'e')] {
         assert!(
             workspace
-                .dispatch_key(EventKind::KeyDown, key, 0.0, 0.0, false, false)
+                .dispatch_key_with_mods(
+                    EventKind::KeyDown,
+                    key,
+                    0.0,
+                    0.0,
+                    KeyMods {
+                        text: Some(character),
+                        ..KeyMods::default()
+                    },
+                )
                 .unwrap()
         );
     }

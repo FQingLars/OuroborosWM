@@ -867,16 +867,49 @@ impl XwmHandler for State {
     fn resize_request(
         &mut self,
         _xwm: XwmId,
-        _window: X11Surface,
+        window: X11Surface,
         _button: u32,
-        _resize_edge: smithay::xwayland::xwm::ResizeEdge,
+        resize_edge: smithay::xwayland::xwm::ResizeEdge,
     ) {
-        // Interactive move/resize policy lives in Lua (`wm.behavior("window")`),
-        // not in the X11 WM. EWMH moveresize requests are therefore ignored.
+        let Some(object) = self.xwayland.object_for_window(window.window_id()) else {
+            return;
+        };
+        if !self.workspace.tree.contains(object) {
+            return;
+        }
+        let (x, y) = self.cursor;
+        let edges = x11_resize_edges_name(resize_edge);
+        let focus_before = self.workspace.tree.focused();
+        match self
+            .workspace
+            .dispatch_window_resize_request(object, x, y, edges)
+        {
+            Ok(outcome) if outcome.capture => {
+                self.pending_client_drag = Some((object, focus_before));
+            }
+            Ok(_) => {}
+            Err(error) => eprintln!("lua window_resize_request failed: {error}"),
+        }
+        self.mark_dirty();
     }
 
-    fn move_request(&mut self, _xwm: XwmId, _window: X11Surface, _button: u32) {
-        // See `resize_request`: the compositor's Lua policy owns window moves.
+    fn move_request(&mut self, _xwm: XwmId, window: X11Surface, _button: u32) {
+        let Some(object) = self.xwayland.object_for_window(window.window_id()) else {
+            return;
+        };
+        if !self.workspace.tree.contains(object) {
+            return;
+        }
+        let (x, y) = self.cursor;
+        let focus_before = self.workspace.tree.focused();
+        match self.workspace.dispatch_window_move_request(object, x, y) {
+            Ok(outcome) if outcome.capture => {
+                self.pending_client_drag = Some((object, focus_before));
+            }
+            Ok(_) => {}
+            Err(error) => eprintln!("lua window_move_request failed: {error}"),
+        }
+        self.mark_dirty();
     }
 }
 
@@ -1084,6 +1117,20 @@ pub(crate) fn resize_request_rect(current: Rect, width: Option<u32>, height: Opt
     )
 }
 
+fn x11_resize_edges_name(edges: smithay::xwayland::xwm::ResizeEdge) -> &'static str {
+    use smithay::xwayland::xwm::ResizeEdge;
+    match edges {
+        ResizeEdge::Top => "top",
+        ResizeEdge::Bottom => "bottom",
+        ResizeEdge::Left => "left",
+        ResizeEdge::TopLeft => "top_left",
+        ResizeEdge::BottomLeft => "bottom_left",
+        ResizeEdge::Right => "right",
+        ResizeEdge::TopRight => "top_right",
+        ResizeEdge::BottomRight => "bottom_right",
+    }
+}
+
 pub(crate) fn rect_from_x11(geometry: Rectangle<i32, Logical>) -> Rect {
     Rect::new(
         geometry.loc.x as f32,
@@ -1124,7 +1171,7 @@ pub(crate) fn configure_surface(window: &X11Surface, rect: Rect) {
 mod tests {
     use super::{
         XWaylandState, app_id_from, initial_rect, persistence_name_from, rect_from_x11,
-        resize_request_rect, size_rect,
+        resize_request_rect, size_rect, x11_resize_edges_name,
     };
     use ouroboroswm_core::{ObjectId, Rect};
     use smithay::utils::{Logical, Point, Rectangle, Size};
@@ -1235,5 +1282,21 @@ mod tests {
         assert!(!state.object_windows().any(|(_, window)| window == 11));
         state.mark_failed();
         assert!(state.is_failed());
+    }
+
+    #[test]
+    fn x11_resize_edges_use_the_same_lua_names_as_xdg() {
+        use smithay::xwayland::xwm::ResizeEdge;
+        assert_eq!(x11_resize_edges_name(ResizeEdge::Top), "top");
+        assert_eq!(x11_resize_edges_name(ResizeEdge::Bottom), "bottom");
+        assert_eq!(x11_resize_edges_name(ResizeEdge::Left), "left");
+        assert_eq!(x11_resize_edges_name(ResizeEdge::Right), "right");
+        assert_eq!(x11_resize_edges_name(ResizeEdge::TopLeft), "top_left");
+        assert_eq!(x11_resize_edges_name(ResizeEdge::TopRight), "top_right");
+        assert_eq!(x11_resize_edges_name(ResizeEdge::BottomLeft), "bottom_left");
+        assert_eq!(
+            x11_resize_edges_name(ResizeEdge::BottomRight),
+            "bottom_right"
+        );
     }
 }

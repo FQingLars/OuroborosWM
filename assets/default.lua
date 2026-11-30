@@ -639,42 +639,6 @@ function ui()
         return windows
     end
 
-    -- Keys are raw evdev; this table is only the default config's search
-    -- policy. Missing characters simply do not extend the filter.
-    local launcher_key_text = {
-        [2] = "1", [3] = "2", [4] = "3", [5] = "4", [6] = "5",
-        [7] = "6", [8] = "7", [9] = "8", [10] = "9", [11] = "0",
-        [12] = "-", [13] = "=", [16] = "q", [17] = "w", [18] = "e",
-        [19] = "r", [20] = "t", [21] = "y", [22] = "u", [23] = "i",
-        [24] = "o", [25] = "p", [30] = "a", [31] = "s", [32] = "d",
-        [33] = "f", [34] = "g", [35] = "h", [36] = "j", [37] = "k",
-        [38] = "l", [39] = ";", [40] = "'", [41] = "`", [43] = "\\",
-        [44] = "z", [45] = "x", [46] = "c", [47] = "v", [48] = "b",
-        [49] = "n", [50] = "m", [51] = ",", [52] = ".", [53] = "/",
-        [57] = " ",
-    }
-    local launcher_key_text_shift = {
-        [2] = "!", [3] = "@", [4] = "#", [5] = "$", [6] = "%",
-        [7] = "^", [8] = "&", [9] = "*", [10] = "(", [11] = ")",
-        [12] = "_", [13] = "+", [39] = ":", [40] = "\"", [41] = "~",
-        [43] = "|", [51] = "<", [52] = ">", [53] = "?",
-    }
-
-    local function launcher_key_char(key, shift)
-        local shifted = shift and launcher_key_text_shift[key]
-        if shifted then
-            return shifted
-        end
-        local text = launcher_key_text[key]
-        if text == nil then
-            return nil
-        end
-        if shift then
-            return string.upper(text)
-        end
-        return text
-    end
-
     local function close_session_menu(windows)
         windows = windows or {}
         session_hover = nil
@@ -2291,8 +2255,10 @@ function ui()
                         launcher_index = count
                     end
                 end
-                local text = launcher_key_char(key, event.shift)
-                if text ~= nil and #launcher_query < 64 then
+                -- The compositor resolves `event.text` through xkb, so this
+                -- follows the active keyboard layout instead of a US evdev map.
+                local text = event.text
+                if text ~= nil and text ~= "" and #launcher_query < 64 then
                     launcher_query = launcher_query .. text
                     launcher_index = 1
                     clamp_launcher_index()
