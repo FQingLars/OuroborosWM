@@ -261,7 +261,7 @@ GPU-тесты `renderer` пропускаются, если нет Vulkan loade
 собираются офлайн (`glslc` + `spirv-val`), исходники и `.spv` лежат в
 `crates/renderer/tests/shaders/`, а встроенные материалы — в `assets/shaders/`.
 Архитектура и инварианты описаны в `AGENTS.md`, известные ограничения — в
-`TEMP_ISSUES.md`.
+`TEMP_ISSUES.md`, замеры производительности — в `PERFORMANCE.md`.
 
 ## Лицензия
 
