@@ -15,7 +15,7 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::error::Error;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -634,6 +634,14 @@ impl XWaylandHost {
                 }
             })?;
         Ok(())
+    }
+
+    /// File descriptor of the calloop that owns XWayland and X11 sources.
+    ///
+    /// The direct DRM frontend includes it in its idle `poll(2)` set so an X11
+    /// event wakes the compositor instead of waiting for the next timeout.
+    pub(crate) fn poll_fd(&self) -> Option<BorrowedFd<'_>> {
+        self.started.then(|| self.event_loop.as_fd())
     }
 
     /// Dispatches queued XWayland/X11 events without blocking the caller.

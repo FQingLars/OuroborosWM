@@ -725,6 +725,14 @@ popup grab имеет приоритет. IME реализован: `zwp_text_in
   scissor не экономит его шейдер. KMS `FB_DAMAGE_CLIPS`/scissor на прямом
   scanout пока не сделаны. `OUROBOROSWM_FRAME_STATS=1` печатает статистику раз
   в 120 кадров для замеров.
+- **DRM idle-loop блокируется в `poll(2)`.** `DrmApp::wait_for_events` собирает
+  fd Wayland display, libinput, udev, libseat-calloop и XWayland-calloop,
+  поэтому input/commit/X11/hotplug/VT будят цикл мгновенно. Таймаут — 16 ms,
+  только если `Presenter::needs_frame`; иначе ближайший `Workspace::
+  next_wakeup` (frame/timer/клавиатурный repeat) с потолком 250 ms для mtime
+  конфига и autosave. Не возвращай фиксированный `sleep(12ms)` — это снова
+  поднимет idle CPU. Winit-backend пока использует `WaitUntil(8ms)`, потому что
+  winit не умеет ждать чужие fd; его idle-путь — отдельная задача.
 - **Frame callbacks — только после успешного `present`.** `Protocol::
   send_frame_callbacks_for(outputs)` вручную обходит `with_surface_tree_downward`
   и вызывает `frame_callbacks.drain(..).done(time)` после `Ok(())` из

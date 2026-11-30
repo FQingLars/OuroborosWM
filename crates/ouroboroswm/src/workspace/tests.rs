@@ -2703,6 +2703,33 @@ fn timers_gate_frames_by_interval_and_first_tick_reports_the_interval() {
 }
 
 #[test]
+fn next_wakeup_reports_the_earliest_timer_deadline() {
+    use std::time::{Duration, Instant};
+
+    let source = timer_source(
+        1000,
+        r##"function(self, event)
+            return { set = { phase = (self.attributes.phase or 0) + 1 } }
+        end"##,
+    );
+    let mut workspace = Workspace::with_layout(&desktop(), &source).unwrap();
+    let start = Instant::now();
+    assert!(workspace.next_wakeup().is_none());
+
+    assert!(!workspace.tick_timers(start));
+    assert_eq!(
+        workspace.next_wakeup(),
+        Some(start + Duration::from_millis(1000))
+    );
+
+    workspace.tick_timers(start + Duration::from_millis(1000));
+    assert_eq!(
+        workspace.next_wakeup(),
+        Some(start + Duration::from_millis(2000))
+    );
+}
+
+#[test]
 fn timer_stop_disarms_the_object_until_reload() {
     use std::time::{Duration, Instant};
 

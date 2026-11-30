@@ -10,6 +10,7 @@
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::io;
+use std::os::fd::AsFd;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -34,6 +35,12 @@ use crate::settings::ConfigInput;
 use crate::workspace::DesktopConfig;
 
 const FRAME_INTERVAL: Duration = Duration::from_millis(16);
+/// Upper bound while a frame is due or an animation is running.
+const ACTIVE_WAIT: Duration = FRAME_INTERVAL;
+/// Upper bound on a completely idle desktop. Poll still wakes immediately on
+/// input, Wayland/X11 traffic, udev and session events; this only paces the
+/// config mtime check and autosave debounce.
+const IDLE_WAIT: Duration = Duration::from_millis(250);
 const RESUME_INTERVAL: Duration = Duration::from_millis(500);
 const HOTPLUG_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -455,14 +462,55 @@ impl DrmApp {
                 self.last_present = Instant::now();
                 self.present();
             }
-            // Input and protocol polling stay responsive while active, but an
-            // idle desktop should not wake up at 250 Hz just to find no damage.
-            let idle = !self.presenter.needs_frame(&self.protocol);
-            std::thread::sleep(Duration::from_millis(if idle { 12 } else { 4 }));
+            self.wait_for_events();
         }
 
         self.shutdown();
         Ok(())
+    }
+
+    /// Blocks until an input/protocol/session/udev source is ready or the next
+    /// animation/timer deadline passes.
+    ///
+    /// This is what keeps an idle desktop off the CPU. Previously the loop
+    /// slept 12 ms even when nothing was happening; now it blocks in `poll(2)`
+    /// and wakes immediately on a key, pointer, client commit, X11 event or
+    /// hotplug. The timeout only paces scheduled work, with a 250 ms ceiling so
+    /// config-file mtime polling and autosave still progress.
+    fn wait_for_events(&mut self) {
+        let timeout = self.idle_timeout();
+        let mut fds = Vec::with_capacity(5);
+        fds.push(self.protocol.poll_fd());
+        fds.push(self.input.as_fd());
+        if let Some(monitor) = &self.udev_monitor {
+            fds.push(monitor.as_fd());
+        }
+        if let Some(session_loop) = &self.session_loop {
+            fds.push(session_loop.as_fd());
+        }
+        if let Some(fd) = self.protocol.xwayland_poll_fd() {
+            fds.push(fd);
+        }
+        if let Err(error) = crate::idle::wait(timeout, &fds) {
+            // A bad fd must not kill the session; the next iteration can still
+            // make progress, and the error is visible in the log.
+            eprintln!("idle poll failed: {error}");
+            std::thread::sleep(timeout);
+        }
+    }
+
+    fn idle_timeout(&mut self) -> Duration {
+        if self.presenter.needs_frame(&self.protocol) {
+            return ACTIVE_WAIT;
+        }
+        let now = Instant::now();
+        match self.protocol.next_wakeup() {
+            Some(due) => due
+                .saturating_duration_since(now)
+                .max(Duration::from_millis(1))
+                .min(IDLE_WAIT),
+            None => IDLE_WAIT,
+        }
     }
 
     /// Drains queued udev events. Any add/remove/change under the `drm`

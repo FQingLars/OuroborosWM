@@ -63,6 +63,11 @@
   damage (scissor + `LOAD`), затем composition копируется в acquired
   swapchain image. Полная перерисовка всё ещё нужна на `full`/`dirty`/resize/
   hotplug; KMS `FB_DAMAGE_CLIPS` и scissor на прямом scanout не сделаны.
+- `--drm` в простое блокируется в `poll(2)` на Wayland/libinput/udev/session/
+  XWayland fd; таймаут — 16 ms только при готовом кадре, иначе ближайший
+  frame/timer/repeat, но не больше 250 ms. `--window` всё ещё использует
+  winit `WaitUntil(8ms)`, потому что winit не даёт ждать чужие fd; там idle CPU
+  выше.
 - Не-cursor изменения (commit, конфиг, глобальный dirty) презентуют все выходы.
 - `OUROBOROSWM_FRAME_STATS=1` печатает frame stats раз в 120 кадров.
 - Нет профилирования frame time/аллокаций в CI; оптимизации — по замерам.

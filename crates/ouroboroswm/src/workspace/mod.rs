@@ -801,6 +801,23 @@ impl Workspace {
                     .any(|entry| entry.next_due <= now))
     }
 
+    /// Earliest frame/timer deadline, if any.
+    ///
+    /// Idle frontends pass this to `poll(2)` so a 30 fps wallpaper wakes at
+    /// ~33 ms instead of busy-looping, while a 1 s clock wakes exactly once a
+    /// second. `None` means no scheduled work and the frontend may use its
+    /// periodic config/autosave bound.
+    #[must_use]
+    pub fn next_wakeup(&self) -> Option<Instant> {
+        let frames = self
+            .frames
+            .active
+            .iter()
+            .filter_map(|object| self.frames.next_due.get(object).copied());
+        let timers = self.timers.entries.values().map(|entry| entry.next_due);
+        frames.chain(timers).min()
+    }
+
     /// Arms newly seen `on_timer` targets and dispatches every timer that is
     /// due at `now`.
     ///

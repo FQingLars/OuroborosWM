@@ -4,6 +4,7 @@
 //! compositor already exposes (`key`, `pointer_motion`, `pointer_button`,
 //! `pointer_axis`). It never makes focus or grab decisions itself.
 
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::io::OwnedFd;
 use std::path::Path;
 
@@ -134,6 +135,12 @@ pub enum InputEvent {
 #[derive(Debug)]
 pub struct LibinputPump {
     context: Libinput,
+}
+
+impl AsFd for LibinputPump {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.context.as_fd()
+    }
 }
 
 impl LibinputPump {

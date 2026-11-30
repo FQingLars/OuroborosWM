@@ -7,6 +7,7 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
+use std::os::fd::{AsFd, BorrowedFd};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -502,6 +503,27 @@ impl Protocol {
     /// receive it as a frame push constant for wallpapers and effects.
     pub(crate) fn elapsed_seconds(&self) -> f32 {
         self.start.elapsed().as_secs_f32()
+    }
+
+    /// Earliest scheduled animation/timer/key-repeat wakeup.
+    pub(crate) fn next_wakeup(&self) -> Option<Instant> {
+        let repeat = self.repeat_key.map(|repeat| repeat.next_at);
+        self.state
+            .workspace
+            .next_wakeup()
+            .into_iter()
+            .chain(repeat)
+            .min()
+    }
+
+    /// Wayland server socket, for the DRM frontend's idle `poll(2)`.
+    pub(crate) fn poll_fd(&self) -> BorrowedFd<'_> {
+        self.display.as_fd()
+    }
+
+    /// XWayland calloop fd, once XWayland has started.
+    pub(crate) fn xwayland_poll_fd(&self) -> Option<BorrowedFd<'_>> {
+        self.xwayland_host.as_ref().and_then(|host| host.poll_fd())
     }
 
     pub(crate) fn start_xwayland(&mut self) -> Result<(), Box<dyn Error>> {

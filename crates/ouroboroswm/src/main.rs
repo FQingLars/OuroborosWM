@@ -8,6 +8,7 @@ use serde_json::Value;
 mod compositor;
 mod cursor;
 mod drm;
+mod idle;
 mod ipc;
 mod layer;
 mod presenter;

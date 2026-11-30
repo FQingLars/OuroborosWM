@@ -77,8 +77,9 @@ command buffer, but total CPU is slightly lower and GPU more than halved.
   of the 8.8%. The rest (~3%) is the full-scene composite and swapchain.
 - CPU is not the bottleneck. Scene preparation is under 1 ms on average;
   process CPU is ~10%, mostly the event loop and command recording.
-- The idle compositor still burns ~3.5% CPU with no animation. That is the
-  polling/event-loop path, not rendering. It is the next CPU-side target.
+- The measured ~3.5% idle CPU came from the winit frontend's 8 ms polling
+  loop, not from rendering. The DRM frontend now blocks in `poll(2)` instead
+  (see below).
 - Scissor/KMS partial updates would not help the animated wallpaper: a
   full-screen animated material damages the whole output every frame.
 
@@ -97,6 +98,20 @@ Resize, hotplug, scale changes, `damage.full`, and global `dirty` force a full
 composition. KMS direct scanout still goes through the same swapchain copy;
 `FB_DAMAGE_CLIPS`/KMS partial present is not implemented.
 
+## Idle loop
+
+`--drm` no longer sleeps for a fixed 12 ms. `DrmApp::wait_for_events` polls the
+Wayland display, libinput, udev, libseat and XWayland file descriptors, so
+input, client commits, X11 traffic, hotplug and VT switches wake the loop
+immediately. The timeout is 16 ms only when a frame is due; otherwise it is the
+nearest animation/timer/key-repeat deadline, capped at 250 ms for config mtime
+and autosave. An idle desktop therefore wakes a few times per second instead of
+80-250 times.
+
+`--window` still uses winit's `WaitUntil(8ms)`, because winit cannot wait on
+foreign file descriptors. That frontend needs a wake proxy or a calloop based
+main loop before it can reach the same idle cost.
+
 ## Next optimization options
 
 1. Half-resolution wallpaper target, upscaled to the output. Shader cost
@@ -105,8 +120,8 @@ composition. KMS direct scanout still goes through the same swapchain copy;
    the default config.
 2. 20-24 fps wallpaper instead of 30. Roughly linear: ~6-7% GPU.
 3. Stop the wallpaper when it is fully covered by opaque content.
-4. Reduce idle CPU with a calloop-style event loop instead of the fixed 8 ms
-   poll.
+4. Give the winit frontend a wake proxy for the Wayland/XWayland fds so it can
+   drop `WaitUntil(8ms)` as well.
 
 Do not add per-pixel scissor or KMS partial present for this workload without
 new measurements; it does not address the dominant cost.
