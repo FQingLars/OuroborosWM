@@ -1067,6 +1067,51 @@ impl Workspace {
         self.apply_outcome(target, outcome)
     }
 
+    /// Dispatches a touch event to the topmost Lua object.
+    ///
+    /// Touch uses the same declaration and bubbling rules as pointer events;
+    /// `BehaviorRuntime` reuses `on_pointer_*` when an object/config has no
+    /// touch-specific handler.
+    pub fn dispatch_touch(
+        &mut self,
+        kind: EventKind,
+        x: f64,
+        y: f64,
+        touch_id: i32,
+    ) -> Result<DispatchOutcome, Box<dyn Error>> {
+        let Some(target) = self.object_at(x, y) else {
+            return Ok(DispatchOutcome::default());
+        };
+        self.dispatch_touch_to(kind, target, x, y, touch_id)
+    }
+
+    /// Dispatches a touch event to one object, keeping the gesture pinned to
+    /// the target that received `touch_down` for move/up/cancel.
+    pub fn dispatch_touch_to(
+        &mut self,
+        kind: EventKind,
+        target: ObjectId,
+        x: f64,
+        y: f64,
+        touch_id: i32,
+    ) -> Result<DispatchOutcome, Box<dyn Error>> {
+        if !self.shell.inspector().is_bound(target) {
+            return Ok(DispatchOutcome::default());
+        }
+        let outcome = self.behavior.dispatch_touch(
+            &self.tree,
+            self.shell.inspector(),
+            Some(&self.styles),
+            &self.names,
+            kind,
+            target,
+            x,
+            y,
+            touch_id,
+        );
+        self.apply_outcome(target, outcome)
+    }
+
     /// Dispatches a key event to the global handler first, then to the focused
     /// object. Returns `true` when either handler consumed it.
     #[allow(dead_code)] // Compatibility wrapper; callers pass all modifiers via `dispatch_key_with_mods`.

@@ -562,6 +562,17 @@ popup grab имеет приоритет. IME реализован: `zwp_text_in
   `new_selection`/`send_selection` зеркалят владельца и переносят только
   текстовые MIME (`UTF8_STRING`, `TEXT`, `STRING`, `text/plain*`), включая X11
   INCR; не-текстовые selection'ы не рекламируются.
+- **Touch → Lua UI.** `EventKind` содержит `touch_down/move/up/cancel`, в
+  событии есть `event.touch_id`. Если у типа/объекта нет touch-обработчика,
+  `BehaviorRuntime` падает обратно на pointer-handler (`TouchDown→PointerDown`,
+  `TouchMove→PointerMove`, `TouchUp→PointerUp`), поэтому старые конфиги
+  работают без дублирования. `Protocol.touch_lua` прибивает слот к topmost
+  объекту: обработанный touch или non-window target не уходит клиенту;
+  необработанный touch по клиентскому окну идёт в Smithay. На `touch_up` без
+  capture и при том же объекте синтезируется `Click`, поэтому tap работает как
+  ЛКМ. Инспектор перехватывает touch через `handle_inspector_pointer` и
+  проглатывает всю последовательность. `touch_cancel` и hot reload чистят
+  `touch_lua`. DnD-иконка по-прежнему у `state.cursor`, не у пальца.
 - **Touchpad gestures — libinput в Lua `on_gesture` или клиенту.**
   `backend-drm` переводит libinput Swipe/Pinch/Hold в `InputEvent::Gesture`
   (`kind`, `phase`, `fingers`, `dx`, `dy`, `scale`, `rotation`, `cancelled`,

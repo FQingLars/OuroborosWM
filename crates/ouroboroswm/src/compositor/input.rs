@@ -593,6 +593,53 @@ impl Protocol {
     /// touch handle, so an active drag-and-drop grab keeps tracking it.
     pub(crate) fn touch_down(&mut self, slot: i32, x: f64, y: f64) {
         self.mark_dirty();
+        if self.state.workspace.inspector_contains(x, y) {
+            match self.state.workspace.handle_inspector_pointer(x, y) {
+                Ok(true) => {
+                    self.dismiss_popup_grab();
+                    self.touch_lua.insert(
+                        slot,
+                        TouchLua {
+                            target: self.state.workspace.root,
+                            capture: true,
+                            last: (x, y),
+                            inspector: true,
+                        },
+                    );
+                }
+                Ok(false) => {}
+                Err(error) => eprintln!("inspector touch handling failed: {error}"),
+            }
+            return;
+        }
+        let focus_before = self.state.workspace.tree.focused();
+        let target = self.state.workspace.object_at(x, y);
+        if let Some(target) = target {
+            let is_window = self.state.workspace.is_window_object(target);
+            match self
+                .state
+                .workspace
+                .dispatch_touch(EventKind::TouchDown, x, y, slot)
+            {
+                Ok(outcome) if outcome.handled() || !is_window => {
+                    self.touch_lua.insert(
+                        slot,
+                        TouchLua {
+                            target,
+                            capture: outcome.capture,
+                            last: (x, y),
+                            inspector: false,
+                        },
+                    );
+                    self.dismiss_popup_grab();
+                    self.drain_window_requests();
+                    self.sync_keyboard_focus_if_changed(focus_before);
+                    return;
+                }
+                Ok(_) => {}
+                Err(error) => eprintln!("lua touch_down failed: {error}"),
+            }
+        }
         let hit = self.state.touch_target_at(x, y);
         let serial = self.next_serial();
         if let Some((object, target, _)) = &hit
@@ -618,6 +665,31 @@ impl Protocol {
     /// is forwarded even when no client surface is under the point.
     pub(crate) fn touch_motion(&mut self, slot: i32, x: f64, y: f64) {
         self.mark_dirty();
+        if let Some(mut state) = self.touch_lua.get(&slot).copied() {
+            state.last = (x, y);
+            self.touch_lua.insert(slot, state);
+            if state.inspector {
+                return;
+            }
+            if !self.state.workspace.tree.contains(state.target) {
+                self.touch_lua.remove(&slot);
+            } else {
+                if let Err(error) = self.state.workspace.dispatch_touch_to(
+                    EventKind::TouchMove,
+                    state.target,
+                    x,
+                    y,
+                    slot,
+                ) {
+                    eprintln!("lua touch_move failed: {error}");
+                }
+                if self.state.workspace.is_window_object(state.target) {
+                    self.configure_window(state.target);
+                }
+                self.drain_window_requests();
+                return;
+            }
+        }
         let focus = self
             .state
             .touch_target_at(x, y)
@@ -634,6 +706,42 @@ impl Protocol {
     /// Lifts a touch point.
     pub(crate) fn touch_up(&mut self, slot: i32) {
         self.mark_dirty();
+        if let Some(state) = self.touch_lua.remove(&slot) {
+            if state.inspector {
+                return;
+            }
+            if !self.state.workspace.tree.contains(state.target) {
+                return;
+            }
+            let focus_before = self.state.workspace.tree.focused();
+            if let Err(error) = self.state.workspace.dispatch_touch_to(
+                EventKind::TouchUp,
+                state.target,
+                state.last.0,
+                state.last.1,
+                slot,
+            ) {
+                eprintln!("lua touch_up failed: {error}");
+            }
+            if !state.capture
+                && self.state.workspace.object_at(state.last.0, state.last.1) == Some(state.target)
+                && let Err(error) = self.state.workspace.dispatch_touch_to(
+                    EventKind::Click,
+                    state.target,
+                    state.last.0,
+                    state.last.1,
+                    slot,
+                )
+            {
+                eprintln!("lua touch click failed: {error}");
+            }
+            if self.state.workspace.is_window_object(state.target) {
+                self.configure_window(state.target);
+            }
+            self.drain_window_requests();
+            self.sync_keyboard_focus_if_changed(focus_before);
+            return;
+        }
         let event = TouchUpEvent {
             slot: touch_slot(slot),
             serial: self.next_serial(),
@@ -646,6 +754,21 @@ impl Protocol {
     /// Cancels every active touch point.
     pub(crate) fn touch_cancel(&mut self) {
         self.mark_dirty();
+        let slots: Vec<(i32, TouchLua)> = self.touch_lua.drain().collect();
+        for (slot, state) in slots {
+            if state.inspector || !self.state.workspace.tree.contains(state.target) {
+                continue;
+            }
+            if let Err(error) = self.state.workspace.dispatch_touch_to(
+                EventKind::TouchCancel,
+                state.target,
+                state.last.0,
+                state.last.1,
+                slot,
+            ) {
+                eprintln!("lua touch_cancel failed: {error}");
+            }
+        }
         let touch = self.state.touch.clone();
         touch.cancel(&mut self.state);
     }

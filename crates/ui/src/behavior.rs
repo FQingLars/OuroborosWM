@@ -29,6 +29,10 @@ pub enum EventKind {
     PointerDown,
     PointerUp,
     PointerMove,
+    TouchDown,
+    TouchMove,
+    TouchUp,
+    TouchCancel,
     KeyDown,
     KeyUp,
     WindowOpen,
@@ -51,6 +55,10 @@ impl EventKind {
             Self::PointerDown => "pointer_down",
             Self::PointerUp => "pointer_up",
             Self::PointerMove => "pointer_move",
+            Self::TouchDown => "touch_down",
+            Self::TouchMove => "touch_move",
+            Self::TouchUp => "touch_up",
+            Self::TouchCancel => "touch_cancel",
             Self::KeyDown => "key_down",
             Self::KeyUp => "key_up",
             Self::WindowOpen => "window_open",
@@ -73,6 +81,10 @@ impl EventKind {
             Self::PointerDown => "on_pointer_down",
             Self::PointerUp => "on_pointer_up",
             Self::PointerMove => "on_pointer_move",
+            Self::TouchDown => "on_touch_down",
+            Self::TouchMove => "on_touch_move",
+            Self::TouchUp => "on_touch_up",
+            Self::TouchCancel => "on_touch_cancel",
             Self::KeyDown => "on_key_down",
             Self::KeyUp => "on_key_up",
             Self::WindowOpen => "on_window_open",
@@ -85,6 +97,21 @@ impl EventKind {
             Self::Frame => "on_frame",
             Self::Timer => "on_timer",
             Self::Gesture => "on_gesture",
+        }
+    }
+
+    /// Pointer handler used when a config predates touch events.
+    ///
+    /// Touch is a first-class Lua event, but existing shell objects only
+    /// declare pointer handlers. Falling back per object keeps old configs
+    /// usable on touch screens without duplicating every handler.
+    #[must_use]
+    pub const fn pointer_fallback(self) -> Option<Self> {
+        match self {
+            Self::TouchDown => Some(Self::PointerDown),
+            Self::TouchMove => Some(Self::PointerMove),
+            Self::TouchUp => Some(Self::PointerUp),
+            _ => None,
         }
     }
 }
@@ -641,6 +668,7 @@ impl BehaviorRuntime {
             KeyMods::default(),
             None,
             None,
+            None,
         ) {
             Ok(table) => table,
             Err(error) => {
@@ -746,7 +774,43 @@ impl BehaviorRuntime {
         mods: KeyMods,
     ) -> BehaviorOutcome {
         self.dispatch_chain(
-            tree, inspector, styles, names, kind, target, x, y, button, key, mods, true, None,
+            tree, inspector, styles, names, kind, target, x, y, button, key, mods, true, None, None,
+        )
+    }
+
+    /// Dispatches one touch phase to the target object and its ancestors.
+    ///
+    /// `touch_id` is libinput's slot id (negative when untracked). Handlers
+    /// that only declare pointer events are reused as a compatibility fallback;
+    /// a config can opt into touch-specific behavior with `on_touch_*`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_touch(
+        &self,
+        tree: &ObjectTree,
+        inspector: &Inspector,
+        styles: Option<&StyleRuntime>,
+        names: &HashMap<ObjectId, String>,
+        kind: EventKind,
+        target: ObjectId,
+        x: f64,
+        y: f64,
+        touch_id: i32,
+    ) -> BehaviorOutcome {
+        self.dispatch_chain(
+            tree,
+            inspector,
+            styles,
+            names,
+            kind,
+            target,
+            x,
+            y,
+            None,
+            None,
+            KeyMods::default(),
+            true,
+            None,
+            Some(touch_id),
         )
     }
 
@@ -781,6 +845,7 @@ impl BehaviorRuntime {
             KeyMods::default(),
             false,
             edges,
+            None,
         )
     }
 
@@ -806,6 +871,7 @@ impl BehaviorRuntime {
     ) -> BehaviorOutcome {
         self.dispatch_chain(
             tree, inspector, styles, names, kind, target, x, y, button, key, mods, false, None,
+            None,
         )
     }
 
@@ -825,6 +891,7 @@ impl BehaviorRuntime {
         mods: KeyMods,
         bubble: bool,
         edges: Option<&str>,
+        touch: Option<i32>,
     ) -> BehaviorOutcome {
         let mut outcome = BehaviorOutcome::default();
         let Some(runtime) = &self.runtime else {
@@ -856,7 +923,7 @@ impl BehaviorRuntime {
             };
             let event = match self.event_table(
                 runtime, tree, inspector, names, kind, target, id, x, y, button, key, mods, None,
-                edges,
+                edges, touch,
             ) {
                 Ok(table) => table,
                 Err(error) => {
@@ -986,7 +1053,7 @@ impl BehaviorRuntime {
         };
         let event = match self.event_table(
             runtime, tree, inspector, names, kind, target, target, x, y, button, key, mods,
-            gesture, None,
+            gesture, None, None,
         ) {
             Ok(table) => table,
             Err(error) => {
@@ -1080,6 +1147,18 @@ impl BehaviorRuntime {
     }
 
     fn handler_for(
+        &self,
+        inspector: &Inspector,
+        id: ObjectId,
+        kind: EventKind,
+    ) -> Option<Function> {
+        self.handler_for_kind(inspector, id, kind).or_else(|| {
+            kind.pointer_fallback()
+                .and_then(|fallback| self.handler_for_kind(inspector, id, fallback))
+        })
+    }
+
+    fn handler_for_kind(
         &self,
         inspector: &Inspector,
         id: ObjectId,
@@ -1198,6 +1277,7 @@ impl BehaviorRuntime {
         mods: KeyMods,
         gesture: Option<&GestureInput>,
         edges: Option<&str>,
+        touch: Option<i32>,
     ) -> Result<Table, ConfigError> {
         let table = runtime.lua().create_table()?;
         table.set("kind", kind.name())?;
@@ -1210,6 +1290,9 @@ impl BehaviorRuntime {
         table.set("shift", mods.shift)?;
         table.set("super", mods.super_key)?;
         table.set("text", mods.text.map(|character| character.to_string()))?;
+        if let Some(touch) = touch {
+            table.set("touch_id", touch)?;
+        }
         if let Some(edges) = edges {
             table.set("edges", edges)?;
         }
@@ -1756,6 +1839,10 @@ pub(crate) fn parse_behavior(
         EventKind::PointerDown,
         EventKind::PointerUp,
         EventKind::PointerMove,
+        EventKind::TouchDown,
+        EventKind::TouchMove,
+        EventKind::TouchUp,
+        EventKind::TouchCancel,
         EventKind::KeyDown,
         EventKind::KeyUp,
         EventKind::WindowOpen,

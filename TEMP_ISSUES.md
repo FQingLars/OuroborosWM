@@ -7,8 +7,10 @@
 
 - Touch-DnD работает, но иконка drag'а рисуется у `state.cursor`, а не у пальца;
   `TouchHandle::grab_start_data()` отдаёт первый контакт жеста, поэтому
-  multi-finger drag следует за первым слотом. Touch не синтезирует Lua
-  `pointer_down`/`click`: панель, workspace-bar и инспектор остаются pointer-only.
+  multi-finger drag следует за первым слотом. Touch идёт в Lua как
+  `on_touch_*` с fallback на pointer-обработчики и tap→`click`, поэтому панель,
+  workspace-bar, лаунчер и инспектор работают пальцем; отдельные touch-жесты
+  (кроме глобального `on_gesture`) пока не определены.
 - X11↔Wayland clipboard-мост поддерживает только текст; смерть Wayland-источника
   обнаруживается при следующем X11-чтении, а не сразу. X11-selection, уже
   существовавшая до старта XWM, не запрашивается (Smithay не даёт getter);

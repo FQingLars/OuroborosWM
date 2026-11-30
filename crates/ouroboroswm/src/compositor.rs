@@ -261,6 +261,17 @@ struct KeyRepeat {
     interval: Duration,
 }
 
+/// Lua-owned touch gesture state for one libinput slot.
+#[derive(Clone, Copy, Debug)]
+struct TouchLua {
+    target: ObjectId,
+    capture: bool,
+    last: (f64, f64),
+    /// The touch was claimed by the inspector overlay, so it must not be
+    /// replayed as scene events or forwarded to a client underneath.
+    inspector: bool,
+}
+
 /// Smithay display, listening socket and WM state shared by the headless and
 /// windowed frontends.
 pub(crate) struct Protocol {
@@ -286,6 +297,8 @@ pub(crate) struct Protocol {
     lua_pressed: Option<ObjectId>,
     /// Object that requested `capture` and must get move/up until release.
     pointer_capture: Option<ObjectId>,
+    /// Touch slots whose gesture is owned by Lua instead of a client.
+    touch_lua: HashMap<i32, TouchLua>,
     /// Keys whose `key_down` was consumed by Lua; their release stays local.
     lua_keys: HashSet<u32>,
     /// Last forwarded key that should auto-repeat while held.

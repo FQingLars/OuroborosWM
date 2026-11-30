@@ -130,6 +130,8 @@ impl Protocol {
         // closure is gone, and forwarding the rest to Smithay would inject a
         // begin-less sequence. Drop the route; the next begin starts clean.
         self.gesture_route = GestureRoute::Idle;
+        // Touch slots point at old ObjectIds; a new tree cannot resume them.
+        self.touch_lua.clear();
         self.config_modified = Some(modified);
         self.reloaded = true;
         // Restored windows get fresh object ids and the persisted `visible`

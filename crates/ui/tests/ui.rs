@@ -1249,6 +1249,68 @@ fn unknown_builtin_material_fails_at_load() {
 }
 
 #[test]
+fn touch_handlers_see_the_slot_and_pointer_handlers_are_a_fallback() {
+    let source = r##"
+        function ui()
+            wm.type("pad", {
+                attributes = { { name = "tone", kind = "string", default = "idle" } },
+                on_touch_down = function(self, event)
+                    return { consume = true, set = { tone = "touch:" .. event.touch_id } }
+                end,
+            })
+            wm.type("legacy", {
+                attributes = { { name = "tone", kind = "string", default = "idle" } },
+                on_pointer_down = function(self, event)
+                    return { consume = true, set = { tone = "pointer" } }
+                end,
+            })
+            wm.spawn("pad", nil, { name = "pad", rect = { x = 0, y = 0, width = 40, height = 20 } })
+            wm.spawn("legacy", nil, { name = "legacy", rect = { x = 50, y = 0, width = 40, height = 20 } })
+        end
+    "##;
+    let config = UiConfig::load(source).unwrap();
+    let (mut tree, mut shell, root) = tree_and_shell();
+    let applied = config.apply(&mut tree, &mut shell, root).unwrap();
+    let names = names(&applied);
+    let pad = applied.by_name["pad"];
+    let legacy = applied.by_name["legacy"];
+
+    let direct = applied.behavior.dispatch_touch(
+        &tree,
+        shell.inspector(),
+        Some(&applied.styles),
+        &names,
+        EventKind::TouchDown,
+        pad,
+        5.0,
+        5.0,
+        7,
+    );
+    assert!(direct.consumed);
+    assert_eq!(
+        direct.mutations,
+        vec![(pad, "tone".to_owned(), json!("touch:7"))]
+    );
+
+    let fallback = applied.behavior.dispatch_touch(
+        &tree,
+        shell.inspector(),
+        Some(&applied.styles),
+        &names,
+        EventKind::TouchDown,
+        legacy,
+        55.0,
+        5.0,
+        0,
+    );
+    assert!(fallback.consumed);
+    assert_eq!(
+        fallback.mutations,
+        vec![(legacy, "tone".to_owned(), json!("pointer"))]
+    );
+}
+
+#[test]
 fn global_on_frame_is_rejected_in_favor_of_object_handlers() {
     let source = r#"
         function ui()

@@ -445,6 +445,126 @@ fn pointer_click_on_lua_menu_toggles_the_launcher() {
 }
 
 #[test]
+fn touch_tap_on_lua_menu_toggles_the_launcher() {
+    let desktop = DesktopConfig {
+        name: "test".to_owned(),
+        width: 640.0,
+        height: 480.0,
+        panel_height: 32.0,
+        background: "#000000".to_owned(),
+        panel_background: "#111111".to_owned(),
+        panel_foreground: "#ffffff".to_owned(),
+        focus_border: "#89b4fa".to_owned(),
+        focus_width: 2.0,
+        scale: 1.0,
+        output_scales: std::collections::BTreeMap::new(),
+        wallpaper: None,
+    };
+    let mut protocol = Protocol::new(&desktop, false).unwrap();
+    let menu = protocol
+        .state
+        .workspace
+        .tree
+        .preorder()
+        .into_iter()
+        .find(|id| protocol.state.workspace.object_name(*id) == Some("menu"))
+        .expect("default UI has a menu button");
+    let launcher = protocol
+        .state
+        .workspace
+        .tree
+        .preorder()
+        .into_iter()
+        .find(|id| protocol.state.workspace.object_name(*id) == Some("launcher"))
+        .expect("default UI has a launcher object");
+    let rect = protocol.state.workspace.tree.object(menu).unwrap().rect();
+    let x = f64::from(rect.x + rect.width / 2.0);
+    let y = f64::from(rect.y + rect.height / 2.0);
+
+    protocol.touch_down(0, x, y);
+    protocol.touch_up(0);
+    assert!(
+        protocol
+            .state
+            .workspace
+            .tree
+            .object(launcher)
+            .unwrap()
+            .visible()
+    );
+
+    protocol.touch_down(0, x, y);
+    protocol.touch_up(0);
+    let start = std::time::Instant::now();
+    for step in 0..60 {
+        protocol
+            .state
+            .workspace
+            .tick_frame(start + std::time::Duration::from_millis(step * 20));
+    }
+    assert!(
+        !protocol
+            .state
+            .workspace
+            .tree
+            .object(launcher)
+            .unwrap()
+            .visible()
+    );
+}
+
+#[test]
+fn touch_inside_the_inspector_is_swallowed() {
+    let desktop = DesktopConfig {
+        name: "test".to_owned(),
+        width: 640.0,
+        height: 480.0,
+        panel_height: 32.0,
+        background: "#000000".to_owned(),
+        panel_background: "#111111".to_owned(),
+        panel_foreground: "#ffffff".to_owned(),
+        focus_border: "#89b4fa".to_owned(),
+        focus_width: 2.0,
+        scale: 1.0,
+        output_scales: std::collections::BTreeMap::new(),
+        wallpaper: None,
+    };
+    let mut protocol = Protocol::new(&desktop, false).unwrap();
+    assert!(
+        protocol
+            .state
+            .workspace
+            .handle_inspector_key(88, false)
+            .unwrap()
+    );
+    let inspector = protocol
+        .state
+        .workspace
+        .tree
+        .preorder()
+        .into_iter()
+        .find(|id| protocol.state.workspace.object_name(*id) == Some("inspector"))
+        .expect("default UI has an inspector");
+    let rect = protocol
+        .state
+        .workspace
+        .tree
+        .object(inspector)
+        .unwrap()
+        .rect();
+    let x = f64::from(rect.x + rect.width / 2.0);
+    let y = f64::from(rect.y + rect.height / 2.0);
+
+    protocol.touch_down(0, x, y);
+    assert_eq!(protocol.touch_lua.len(), 1);
+    assert!(protocol.touch_lua.get(&0).unwrap().inspector);
+    protocol.touch_motion(0, x + 8.0, y + 8.0);
+    protocol.touch_up(0);
+    assert!(protocol.touch_lua.is_empty());
+    assert!(protocol.state.workspace.inspector_visible());
+}
+
+#[test]
 fn copies_argb_rows_with_padding() {
     // 2x2, stride 12 (4 bytes of padding per row), BGRA bytes.
     let mut buffer = Vec::new();

@@ -234,6 +234,7 @@ impl Protocol {
             inspector_pressed: false,
             lua_pressed: None,
             pointer_capture: None,
+            touch_lua: std::collections::HashMap::new(),
             lua_keys: HashSet::new(),
             alt_pressed: false,
             ctrl_pressed: false,
