@@ -298,7 +298,18 @@ impl VulkanContext {
         &self,
         set_layouts: &[vk::DescriptorSetLayout],
     ) -> Result<vk::PipelineLayout, VulkanError> {
-        let info = vk::PipelineLayoutCreateInfo::default().set_layouts(set_layouts);
+        // Every pipeline gets the same 16-byte frame block: time in seconds,
+        // physical width/height, one reserved float. Built-in shaders ignore
+        // it; custom materials can read it with a matching `push_constant`
+        // block. Keeping the range on every layout avoids a second pipeline
+        // cache just for material variants.
+        let frame = vk::PushConstantRange::default()
+            .stage_flags(vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT)
+            .offset(0)
+            .size(16);
+        let info = vk::PipelineLayoutCreateInfo::default()
+            .set_layouts(set_layouts)
+            .push_constant_ranges(std::slice::from_ref(&frame));
         // SAFETY: all referenced layouts outlive the created pipeline layout.
         unsafe { self.device.create_pipeline_layout(&info, None) }
             .map_err(VulkanError::PipelineLayout)

@@ -281,6 +281,7 @@ impl Presenter {
         self.upload_dnd_icon(renderer, protocol);
         self.upload_cursor_surface(renderer, protocol);
         self.ensure_cursor(renderer, desktop.scale, &protocol.state.cursor_status);
+        renderer.set_frame_time(protocol.elapsed_seconds());
         let mut scene = self.build_scene(renderer, protocol, desktop)?;
         self.add_dnd_icon(&mut scene, renderer, protocol, desktop);
         self.add_cursor(&mut scene, renderer, protocol, desktop);

@@ -6,6 +6,7 @@
 //! commands with identical pipeline/descriptor state; custom indexed geometry is
 //! promoted into the same vertex/index stream as quads.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 
 use ash::vk;
@@ -30,6 +31,10 @@ pub struct SceneRenderer<'a> {
     text: TextRenderer<'a>,
     materials: MaterialRegistry,
     custom: HashMap<MaterialId, CustomMaterial<'a>>,
+    /// Seconds since the compositor started, forwarded to every batch as the
+    /// first push-constant float. `Cell` keeps `batches(&self)` cheap while
+    /// letting the presenter advance animations every frame.
+    frame_time: Cell<f32>,
 }
 
 /// Pipelines for one registered material. `text` carries the glyph-atlas
@@ -63,7 +68,24 @@ impl<'a> SceneRenderer<'a> {
             text: TextRenderer::new(context, format)?,
             materials,
             custom: HashMap::new(),
+            frame_time: Cell::new(0.0),
         })
+    }
+
+    /// Sets the frame clock used by animated custom materials. The value is
+    /// forwarded as the first push-constant float of every draw batch.
+    pub fn set_frame_time(&self, seconds: f32) {
+        self.frame_time
+            .set(if seconds.is_finite() && seconds >= 0.0 {
+                seconds
+            } else {
+                0.0
+            });
+    }
+
+    #[must_use]
+    pub fn frame_time(&self) -> f32 {
+        self.frame_time.get()
     }
 
     /// Registers a custom SPIR-V material and builds its pipelines for the
@@ -214,6 +236,7 @@ impl<'a> SceneRenderer<'a> {
                             descriptor_set: None,
                             vertices,
                             indices: None,
+                            push_constants: None,
                         }),
                     }
                 }
@@ -240,6 +263,7 @@ impl<'a> SceneRenderer<'a> {
                             descriptor_set: Some(descriptor_set),
                             vertices,
                             indices: None,
+                            push_constants: None,
                         }),
                     }
                 }
@@ -279,6 +303,7 @@ impl<'a> SceneRenderer<'a> {
                             descriptor_set: Some(descriptor_set),
                             vertices,
                             indices: None,
+                            push_constants: None,
                         }),
                     }
                 }
@@ -307,10 +332,15 @@ impl<'a> SceneRenderer<'a> {
                             descriptor_set: None,
                             vertices,
                             indices: Some(indices),
+                            push_constants: None,
                         }),
                     }
                 }
             }
+        }
+        let frame = frame_push_constants(self.frame_time.get(), width, height);
+        for batch in &mut batches {
+            batch.push_constants = Some(frame);
         }
         Ok(batches)
     }
@@ -336,6 +366,18 @@ impl<'a> SceneRenderer<'a> {
                 .ok_or(VulkanError::UnknownMaterial(material))
         }
     }
+}
+
+/// Packs the 16-byte frame block shared by all pipelines: seconds, physical
+/// width, physical height, then one reserved float. Shaders read this with a
+/// matching `layout(push_constant)` block; built-in pipelines ignore it.
+fn frame_push_constants(time: f32, width: u32, height: u32) -> [u8; 16] {
+    let mut bytes = [0u8; 16];
+    bytes[0..4].copy_from_slice(&time.to_le_bytes());
+    bytes[4..8].copy_from_slice(&(width as f32).to_le_bytes());
+    bytes[8..12].copy_from_slice(&(height as f32).to_le_bytes());
+    bytes[12..16].copy_from_slice(&0.0f32.to_le_bytes());
+    bytes
 }
 
 /// Converts a custom command's logical pixel geometry into clip space and
@@ -462,6 +504,8 @@ mod tests {
 
     const CUSTOM_VERTEX_SPV: &[u8] = include_bytes!("../tests/shaders/custom.vert.spv");
     const CUSTOM_FRAGMENT_SPV: &[u8] = include_bytes!("../tests/shaders/custom.frag.spv");
+    const SEA_VERTEX_SPV: &[u8] = include_bytes!("../../../assets/shaders/sea.vert.spv");
+    const SEA_FRAGMENT_SPV: &[u8] = include_bytes!("../../../assets/shaders/sea.frag.spv");
 
     fn context() -> Option<VulkanContext> {
         match VulkanContext::new() {
@@ -1195,6 +1239,44 @@ mod tests {
         let frame = renderer.render(&target, &scene, Color::BLACK).unwrap();
         assert_rgba(frame.pixel_rgba(2, 2).unwrap(), [30, 10, 20, 255], 1);
         assert_rgba(frame.pixel_rgba(12, 12).unwrap(), [200, 100, 50, 255], 1);
+    }
+
+    #[test]
+    fn animated_material_reads_the_frame_clock_push_constant() {
+        let Some(context) = context() else {
+            return;
+        };
+        let target = OffscreenTarget::new(&context, 32, 32, FORMAT).unwrap();
+        let mut renderer = SceneRenderer::new(&context, FORMAT).unwrap();
+        let sea = renderer
+            .register_material(SEA_VERTEX_SPV, SEA_FRAGMENT_SPV, "main", "main")
+            .unwrap();
+        let mut scene = Scene::new();
+        scene.push(DrawCommand::Quad {
+            rect: Rect::new(0.0, 0.0, 32.0, 32.0),
+            color: Color::WHITE,
+            material: sea,
+            z: 0,
+        });
+
+        renderer.set_frame_time(0.0);
+        assert_eq!(renderer.frame_time(), 0.0);
+        let first = renderer
+            .render(&target, &scene, Color::BLACK)
+            .unwrap()
+            .pixel_rgba(16, 16)
+            .unwrap();
+
+        renderer.set_frame_time(2.5);
+        let second = renderer
+            .render(&target, &scene, Color::BLACK)
+            .unwrap()
+            .pixel_rgba(16, 16)
+            .unwrap();
+        assert_ne!(
+            first, second,
+            "the sea shader must animate from the frame push constant"
+        );
     }
 
     #[test]

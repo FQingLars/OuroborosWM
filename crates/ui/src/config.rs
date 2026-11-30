@@ -353,8 +353,8 @@ impl UiConfig {
         for spec in &builder.materials {
             materials.push(UiMaterial {
                 name: spec.name.clone(),
-                vertex_spv: runtime.read_asset_bytes(&spec.vertex_path)?,
-                fragment_spv: runtime.read_asset_bytes(&spec.fragment_path)?,
+                vertex_spv: material_bytes(&runtime, &spec.vertex_path)?,
+                fragment_spv: material_bytes(&runtime, &spec.fragment_path)?,
                 vertex_entry: spec.vertex_entry.clone(),
                 fragment_entry: spec.fragment_entry.clone(),
             });
@@ -976,4 +976,25 @@ fn merge_behavior(base: &mut BehaviorOverride, overlay: BehaviorOverride) {
 
 fn lua_error(message: impl Into<String>) -> mlua::Error {
     mlua::Error::RuntimeError(message.into())
+}
+
+/// Reads a `.spv` path through the sandboxed asset whitelist, or resolves a
+/// shader embedded in the binary as `builtin:<name>`.
+fn material_bytes(runtime: &ConfigRuntime, path: &str) -> Result<Vec<u8>, UiError> {
+    if let Some(name) = path.strip_prefix("builtin:") {
+        return builtin_material(name).map(<[u8]>::to_vec).ok_or_else(|| {
+            UiError::Invalid(format!("unknown builtin material shader `builtin:{name}`"))
+        });
+    }
+    Ok(runtime.read_asset_bytes(path)?)
+}
+
+/// Shaders embedded so the default config can use a material without copying
+/// external files next to `init.lua`.
+fn builtin_material(name: &str) -> Option<&'static [u8]> {
+    match name {
+        "sea.vert" => Some(include_bytes!("../../../assets/shaders/sea.vert.spv")),
+        "sea.frag" => Some(include_bytes!("../../../assets/shaders/sea.frag.spv")),
+        _ => None,
+    }
 }

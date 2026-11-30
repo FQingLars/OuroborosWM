@@ -247,8 +247,14 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   Ошибка или неизвестный материал изолируются до объекта (fallback на обычный
   `push_object`); кастомный материал на тексте не поддерживается.
 - **`wm.material` — только `.spv`.** Байты читаются через asset-whitelist
-  (корень — каталог конфига), GLSL в рантайме не компилируется. Регистрация идёт
-  один раз в `Workspace::ensure_materials`; ошибка материала не роняет кадр.
+  (корень — каталог конфига) либо `builtin:<name>` (`builtin:sea.vert|frag`
+  встроены в бинарь), GLSL в рантайме не компилируется. Регистрация идёт один
+  раз в `Workspace::ensure_materials`; ошибка материала не роняет кадр.
+  Кастомный шейдер получает 16-байтовый push-constant блок
+  `{ float time; float width; float height; float reserved; }` (секунды и
+  physical-размер target) во всех батчах; built-in пайплайны его игнорируют.
+  Анимированный материал сам кадры не запрашивает: объект должен держать
+  `on_frame`, иначе presenter остановит idle-кадры и картинка замрёт.
 - **`wm.image` — PNG через тот же asset-whitelist.** `wm.image(name, path)`
   объявляется в `ui()`; `path` читается через whitelist, а `builtin:<name>`
   берёт встроенный ассет (`builtin:wallpaper` из `assets/wallpaper.png`,
@@ -693,7 +699,9 @@ popup grab имеет приоритет. IME реализован: `zwp_text_in
   init.lua` (или `OUROBOROSWM_CONFIG`), при отсутствии берётся встроенный
   `assets/default.lua`. mtime опрашивается в event loop; при перезагрузке
   клиентские поверхности восстанавливаются по типу/имени/атрибутам, поэтому
-  окна не теряются, а `pending`-кадры сбрасываются.
+  окна не теряются, а `pending`-кадры сбрасываются. Следится только mtime
+  базового Lua-файла: правки `.spv`/PNG-ассетов сами reload не вызывают —
+  коснись конфига или перезапусти сессию.
 - **Autosave — отдельный `user.json`.** Правки инспектора пишутся по имени
   объекта в sidecar рядом с конфигом (temp + rename, debounce в `settings.rs`),
   а не в Lua и не в computed. Имя нужно для персистентности: безымянные объекты

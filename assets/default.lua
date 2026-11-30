@@ -270,6 +270,13 @@ function ui()
     -- Built-in PNG icons and the wallpaper are embedded in the binary as
     -- `builtin:<name>` images, so the shipped config stays self-contained.
     wm.image("wallpaper", "builtin:wallpaper")
+    -- Animated SPIR-V wallpaper: two Voronoi layers warped by slow swells.
+    -- `builtin:` reads the shader embedded in the binary, so the default
+    -- config needs no files next to init.lua.
+    wm.material("sea", {
+        vertex = "builtin:sea.vert",
+        fragment = "builtin:sea.frag",
+    })
     wm.image("icon-terminal", "builtin:icon-terminal")
     wm.image("icon-files", "builtin:icon-files")
     wm.image("icon-browser", "builtin:icon-browser")
@@ -2418,6 +2425,17 @@ function ui()
             local w = math.max(0, ctx.width or self.rect.width)
             local h = math.max(0, ctx.height or self.rect.height)
             local cmds = {}
+            -- Full-output animated sea. The fallback color keeps the desktop
+            -- readable if the material failed to register (e.g. no Vulkan).
+            cmds[#cmds + 1] = {
+                x = 0,
+                y = 0,
+                width = w,
+                height = h,
+                color = "#0b1c24",
+                material = "sea",
+                z = 0,
+            }
             -- Stepped vignette: separate bands (no overlap) with a quadratic
             -- falloff, so the edge reads as a smooth darkening instead of the
             -- hard seam two large translucent rectangles would leave. No
@@ -2456,6 +2474,13 @@ function ui()
             launcher_hover = nil
             session_hover = nil
             return { consume = true }
+        end,
+        -- The sea shader reads time from the renderer push constant, but the
+        -- presenter still needs a reason to draw every frame. Returning true
+        -- keeps this one object in the animation set; the engine skips no
+        -- frames while the live wallpaper is visible.
+        on_frame = function(self, event)
+            return true
         end,
     })
 

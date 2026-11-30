@@ -483,6 +483,12 @@ impl Protocol {
     ///
     /// A missing `Xwayland` binary is reported to the caller rather than
     /// failing the compositor: X11 support is additive to the Wayland session.
+    /// Seconds since this protocol instance started. Custom SPIR-V materials
+    /// receive it as a frame push constant for wallpapers and effects.
+    pub(crate) fn elapsed_seconds(&self) -> f32 {
+        self.start.elapsed().as_secs_f32()
+    }
+
     pub(crate) fn start_xwayland(&mut self) -> Result<(), Box<dyn Error>> {
         if self.state.xwayland.is_failed() {
             return Ok(());

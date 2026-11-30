@@ -269,6 +269,15 @@ fn record_inner(
                 vk::PipelineBindPoint::GRAPHICS,
                 batch.pipeline.pipeline,
             );
+            if let Some(push_constants) = batch.push_constants {
+                device.cmd_push_constants(
+                    command_buffer,
+                    batch.pipeline.layout,
+                    vk::ShaderStageFlags::VERTEX | vk::ShaderStageFlags::FRAGMENT,
+                    0,
+                    &push_constants,
+                );
+            }
             if let Some(descriptor_set) = batch.descriptor_set {
                 device.cmd_bind_descriptor_sets(
                     command_buffer,

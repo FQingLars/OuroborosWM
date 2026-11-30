@@ -1128,6 +1128,39 @@ fn window_resize_requests_reach_lua_with_edges_and_do_not_bubble() {
 }
 
 #[test]
+fn builtin_material_shaders_are_embedded_and_validated() {
+    let source = r#"
+        function ui()
+            wm.material("sea", {
+                vertex = "builtin:sea.vert",
+                fragment = "builtin:sea.frag",
+            })
+        end
+    "#;
+    let config = UiConfig::load(source).unwrap();
+    let material = &config.materials()[0];
+    assert_eq!(material.name, "sea");
+    assert_eq!(material.vertex_spv.get(..4), Some([3, 2, 35, 7].as_slice()));
+    assert_eq!(
+        material.fragment_spv.get(..4),
+        Some([3, 2, 35, 7].as_slice())
+    );
+}
+
+#[test]
+fn unknown_builtin_material_fails_at_load() {
+    let source = r#"
+        function ui()
+            wm.material("missing", {
+                vertex = "builtin:nope.vert",
+                fragment = "builtin:nope.frag",
+            })
+        end
+    "#;
+    assert!(UiConfig::load(source).is_err());
+}
+
+#[test]
 fn global_on_frame_is_rejected_in_favor_of_object_handlers() {
     let source = r#"
         function ui()
