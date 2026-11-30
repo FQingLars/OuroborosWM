@@ -84,11 +84,148 @@ pub(super) fn take_shm_update(surface: &WlSurface) -> Option<ShmUpdate> {
     }
 }
 
+/// Copies the attached buffer without consuming or releasing it.
+///
+/// Used for roleless surfaces that may later become the pointer cursor. A
+/// normal role gets the buffer processed by `on_commit_buffer_handler` as usual.
+fn peek_shm_update(surface: &WlSurface) -> Option<ShmUpdate> {
+    enum Assignment {
+        Buffer(wl_buffer::WlBuffer),
+        Removed,
+    }
+    let assignment = with_states(surface, |states| {
+        match states
+            .cached_state
+            .get::<SurfaceAttributes>()
+            .current()
+            .buffer
+            .as_ref()
+        {
+            Some(BufferAssignment::NewBuffer(buffer)) => Some(Assignment::Buffer(buffer.clone())),
+            Some(BufferAssignment::Removed) => Some(Assignment::Removed),
+            None => None,
+        }
+    });
+    match assignment? {
+        Assignment::Buffer(buffer) => match with_buffer_contents(&buffer, copy_shm) {
+            Ok(Ok(copied)) => Some(ShmUpdate::Frame(copied)),
+            Ok(Err(error)) => {
+                eprintln!("cannot copy cursor candidate: {error}");
+                None
+            }
+            Err(error) => {
+                eprintln!("cannot access cursor candidate: {error}");
+                None
+            }
+        },
+        Assignment::Removed => Some(ShmUpdate::Removed),
+    }
+}
+
 /// Convenience wrapper for surfaces (the DnD icon) that only care about pixels.
 pub(super) fn take_shm_frame(surface: &WlSurface) -> Option<CopiedShm> {
     match take_shm_update(surface)? {
         ShmUpdate::Frame(copied) => Some(copied),
         ShmUpdate::Removed => None,
+    }
+}
+
+/// A client-provided cursor image (`wl_pointer.set_cursor`).
+///
+/// Dimensions and hotspot are stored in physical buffer pixels so the
+/// presenter can reuse the same `width/scale - hotspot/scale` math as themed
+/// XCursor images.
+pub(crate) struct CursorFrame {
+    pub(crate) surface: WlSurface,
+    pub(crate) width: u32,
+    pub(crate) height: u32,
+    pub(crate) format: vk::Format,
+    pub(crate) pixels: Vec<u8>,
+    pub(crate) hotspot_x: f32,
+    pub(crate) hotspot_y: f32,
+    pub(crate) scale: f32,
+}
+
+impl CursorFrame {
+    fn with_logical_hotspot(mut self, surface: &WlSurface) -> Self {
+        let (x, y) = cursor_hotspot(surface);
+        self.hotspot_x = x * self.scale;
+        self.hotspot_y = y * self.scale;
+        self
+    }
+}
+
+fn cursor_buffer_scale(surface: &WlSurface) -> f32 {
+    let scale = with_states(surface, |states| {
+        states
+            .cached_state
+            .get::<SurfaceAttributes>()
+            .current()
+            .buffer_scale
+    });
+    f32::from(i16::try_from(scale.max(1)).unwrap_or(1))
+}
+
+/// Hotspot in logical surface coordinates, as stored by Smithay's
+/// `wl_pointer.set_cursor` implementation.
+pub(super) fn cursor_hotspot(surface: &WlSurface) -> (f32, f32) {
+    with_states(surface, |states| {
+        states
+            .data_map
+            .get::<CursorImageSurfaceData>()
+            .and_then(|data| data.lock().ok())
+            .map_or((0.0, 0.0), |data| {
+                (data.hotspot.x.max(0) as f32, data.hotspot.y.max(0) as f32)
+            })
+    })
+}
+
+/// Copies the committed cursor surface buffer into `State`.
+///
+/// `current` distinguishes the surface currently selected by
+/// `wl_pointer.set_cursor` from a roleless surface that may become the cursor
+/// in the next `set_cursor` request. Clients commonly commit the cursor buffer
+/// before calling `set_cursor`, so the latter is kept in a small cache until the
+/// role is assigned.
+pub(super) fn capture_cursor_surface(state: &mut State, surface: &WlSurface, current: bool) {
+    let scale = cursor_buffer_scale(surface);
+    // A roleless surface may still become a normal window/subsurface later, so
+    // only peek at its buffer. The selected cursor surface is owned by the
+    // cursor role and can be consumed like any other compositor buffer.
+    let update = if current {
+        take_shm_update(surface)
+    } else {
+        peek_shm_update(surface)
+    };
+    match update {
+        Some(ShmUpdate::Frame(copied)) => {
+            let frame = CursorFrame {
+                surface: surface.clone(),
+                width: copied.width,
+                height: copied.height,
+                format: copied.format,
+                pixels: copied.pixels,
+                hotspot_x: 0.0,
+                hotspot_y: 0.0,
+                scale,
+            }
+            .with_logical_hotspot(surface);
+            if current {
+                state.cursor_surface_frame = Some(frame);
+            } else {
+                state.cursor_candidates.insert(surface.clone(), frame);
+            }
+            state.mark_dirty();
+        }
+        Some(ShmUpdate::Removed) => {
+            if current {
+                state.cursor_surface_frame = None;
+            } else {
+                state.cursor_candidates.remove(surface);
+            }
+            state.mark_dirty();
+        }
+        None => {}
     }
 }
 

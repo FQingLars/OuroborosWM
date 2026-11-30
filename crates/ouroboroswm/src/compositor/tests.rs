@@ -7,6 +7,8 @@ use super::{
 use crate::workspace::{DesktopConfig, Workspace};
 use ash::vk;
 use ouroboroswm_core::Rect;
+use smithay::input::SeatHandler;
+use smithay::input::pointer::{CursorIcon, CursorImageStatus};
 use smithay::reexports::wayland_server::protocol::wl_shm;
 use smithay::utils::{Logical, Point, Rectangle, Size};
 use smithay::wayland::compositor::{RectangleKind, RegionAttributes};
@@ -49,6 +51,43 @@ fn output_protocols_copy_client_shm_buffers() {
 
     let headless = Protocol::new(&desktop, false).unwrap();
     assert!(!headless.state.copy_shm);
+}
+
+#[test]
+fn cursor_image_tracks_hidden_and_named_status() {
+    let desktop = DesktopConfig {
+        name: "test".to_owned(),
+        width: 640.0,
+        height: 480.0,
+        panel_height: 32.0,
+        background: "#000000".to_owned(),
+        panel_background: "#111111".to_owned(),
+        panel_foreground: "#ffffff".to_owned(),
+        focus_border: "#89b4fa".to_owned(),
+        focus_width: 2.0,
+        scale: 1.0,
+        output_scales: std::collections::BTreeMap::new(),
+        wallpaper: None,
+    };
+    let mut protocol = Protocol::new(&desktop, true).unwrap();
+    let seat = protocol.state.seat.clone();
+
+    protocol
+        .state
+        .cursor_image(&seat, CursorImageStatus::Hidden);
+    assert!(matches!(
+        protocol.state.cursor_status,
+        CursorImageStatus::Hidden
+    ));
+
+    protocol
+        .state
+        .cursor_image(&seat, CursorImageStatus::Named(CursorIcon::Text));
+    assert_eq!(
+        protocol.state.cursor_status,
+        CursorImageStatus::Named(CursorIcon::Text)
+    );
+    assert!(protocol.state.dirty);
 }
 
 fn output(name: &str, position: (i32, i32), width: i32, height: i32) -> OutputInfo {

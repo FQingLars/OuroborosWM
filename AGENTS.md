@@ -488,16 +488,22 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   всплытия), а политику задаёт Lua через обычный outcome; `assets/default.lua`
   переиспользует `minimize_window`, поэтому Alt+F9, кнопка titlebar и запрос
   клиента сходятся в одно действие.
-- **Курсор — оверлей композитора из XCursor-темы.** `crates/ouroboroswm/src/cursor.rs`
-  читает `XCURSOR_THEME`/`XCURSOR_SIZE`, грузит `left_ptr` и выбирает кадр под
-  scale; если тема не содержит иконку (например, системный `default` — только
-  `index.theme`), перебирает `Adwaita`, `breeze_cursors`, `breeze`. `Presenter`
-  рисует текстуру с учётом hotspot на `z = i32::MAX`; точка клика — это
-  `state.cursor`, то есть сам hotspot, а не центр/габарит спрайта. Если ни одна
-  тема не загрузилась, остаются две заглушки-квада. Системный курсор скрыт через
+- **Курсор — XCursor-тема или клиентская поверхность.** `State.cursor_status`
+  хранит последний `CursorImageStatus` из `wl_pointer.set_cursor`:
+  `Hidden`, `Named(icon)` или `Surface(wl_surface)`. `cursor.rs` грузит
+  `XCURSOR_THEME`/`XCURSOR_SIZE`, пробует `icon.name()` и `alt_names()` (плюс
+  fallback на `left_ptr`), а при отсутствии темы — `Adwaita`, `breeze_cursors`,
+  `breeze`. Клиентская cursor-поверхность копируется в `CursorFrame` до
+  `on_commit_buffer_handler`; буфер, закоммиченный до `set_cursor`, лежит в
+  `cursor_candidates` и подхватывается при назначении роли. `Presenter` рисует
+  либо themed-текстуру, либо текстуру клиента (`buffer_scale` + hotspot) на
+  `z = i32::MAX`; `Hidden` убирает курсор. Точка клика — `state.cursor`, то есть
+  hotspot, а не центр спрайта. Поддерживается только shm-буфер курсора;
+  `buffer_scale`/hotspot учитываются, но анимационные кадры XCursor
+  (несколько `Image.delay`) не проигрываются. Если ничего не загрузилось,
+  остаются две заглушки-квада. Системный курсор скрыт через
   `window.set_cursor_visible(false)`, видимость переключают
-  `CursorEntered`/`CursorLeft` (`App.cursor_visible`). Анимированные курсоры и
-  смена формы по контексту пока не реализованы.
+  `CursorEntered`/`CursorLeft` (`App.cursor_visible`).
 - **Popup — обычный объект сцены.** `new_popup` находит родителя через
   `get_parent_surface` + `windows`, строит rect из `positioner.get_geometry()`
   относительно родителя, вызывает `Shell::spawn_popup`, кладёт z =

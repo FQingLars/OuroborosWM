@@ -79,9 +79,9 @@ cargo run -p ouroboroswm -- --init-config --force
 `--dump-frame` не имеют цикла презентации: таймеры, анимации и часы там не
 тикают, это ожидаемо.
 
-Курсор берётся из XCursor-темы (`XCURSOR_THEME`, `XCURSOR_SIZE`); при
-отсутствии темы остаётся заглушка. Frame stats включаются
-`OUROBOROSWM_FRAME_STATS=1`.
+Курсор берётся из XCursor-темы (`XCURSOR_THEME`, `XCURSOR_SIZE`) или из
+клиентской `wl_pointer.set_cursor` поверхности; при отсутствии обоих остаётся
+заглушка. Frame stats включаются `OUROBOROSWM_FRAME_STATS=1`.
 
 ### Установка как Wayland-сессия
 

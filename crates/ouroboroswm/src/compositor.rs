@@ -18,9 +18,10 @@ use smithay::backend::input::{Axis, AxisSource, ButtonState, InputTime, KeyState
 use smithay::backend::renderer::utils::on_commit_buffer_handler;
 use smithay::input::keyboard::{FilterResult, KeyboardHandle, KeyboardSource, Keycode, XkbConfig};
 use smithay::input::pointer::{
-    AxisFrame, ButtonEvent, CursorImageStatus, GestureHoldBeginEvent, GestureHoldEndEvent,
-    GesturePinchBeginEvent, GesturePinchEndEvent, GesturePinchUpdateEvent, GestureSwipeBeginEvent,
-    GestureSwipeEndEvent, GestureSwipeUpdateEvent, MotionEvent, PointerHandle,
+    AxisFrame, ButtonEvent, CursorImageStatus, CursorImageSurfaceData, GestureHoldBeginEvent,
+    GestureHoldEndEvent, GesturePinchBeginEvent, GesturePinchEndEvent, GesturePinchUpdateEvent,
+    GestureSwipeBeginEvent, GestureSwipeEndEvent, GestureSwipeUpdateEvent, MotionEvent,
+    PointerHandle,
 };
 use smithay::input::touch::{
     DownEvent as TouchDownEvent, MotionEvent as TouchMotionEvent, TouchHandle,
@@ -620,6 +621,15 @@ pub(crate) struct State {
     pub(crate) pending_removals: HashSet<WlSurface>,
     copy_shm: bool,
     pub(crate) cursor: (f64, f64),
+    /// Latest cursor requested by the focused client through
+    /// `wl_pointer.set_cursor` / `wp_cursor_shape_v1`.
+    pub(crate) cursor_status: CursorImageStatus,
+    /// Latest copied buffer for the currently selected cursor surface.
+    pub(crate) cursor_surface_frame: Option<CursorFrame>,
+    /// Buffers committed by roleless surfaces. Clients usually commit the
+    /// cursor image before calling `set_cursor`, so the frame is kept here
+    /// until Smithay assigns the cursor role.
+    cursor_candidates: HashMap<WlSurface, CursorFrame>,
     popup_grab: Option<PopupGrab>,
     constraints: HashMap<WlSurface, PointerConstraintRecord>,
     text_input_focus: FocusState<WlSurface>,

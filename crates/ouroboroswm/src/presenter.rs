@@ -13,6 +13,7 @@ use ouroboroswm_renderer::{
     Color, DamageTracker, DrawCommand, Scene, SceneRenderer, Swapchain, TextureId, VulkanContext,
     VulkanError,
 };
+use smithay::input::pointer::{CursorIcon, CursorImageStatus};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 
 use crate::compositor::Protocol;
@@ -71,6 +72,7 @@ struct CursorMeta {
     height: u32,
     hotspot_x: f32,
     hotspot_y: f32,
+    scale: f32,
 }
 
 pub(crate) struct Presenter {
@@ -78,10 +80,14 @@ pub(crate) struct Presenter {
     /// toplevel itself and every subsurface of its tree.
     textures: HashMap<WlSurface, TextureId>,
     dnd_texture: Option<TextureId>,
-    cursor_texture: Option<TextureId>,
-    cursor_meta: Option<CursorMeta>,
-    cursor_scale: f64,
-    cursor_failed: bool,
+    cursor_named_texture: Option<TextureId>,
+    cursor_named_meta: Option<CursorMeta>,
+    cursor_named_scale: f64,
+    cursor_named_icon: Option<CursorIcon>,
+    cursor_named_failed: Option<CursorIcon>,
+    cursor_client_texture: Option<TextureId>,
+    cursor_client_meta: Option<CursorMeta>,
+    cursor_client_surface: Option<WlSurface>,
     cursor_visible: bool,
     damage: DamageTracker,
     last_cursor: Option<(f64, f64)>,
@@ -97,10 +103,14 @@ impl Default for Presenter {
         Self {
             textures: HashMap::new(),
             dnd_texture: None,
-            cursor_texture: None,
-            cursor_meta: None,
-            cursor_scale: 0.0,
-            cursor_failed: false,
+            cursor_named_texture: None,
+            cursor_named_meta: None,
+            cursor_named_scale: 0.0,
+            cursor_named_icon: None,
+            cursor_named_failed: None,
+            cursor_client_texture: None,
+            cursor_client_meta: None,
+            cursor_client_surface: None,
             cursor_visible: false,
             damage: DamageTracker::new(),
             last_cursor: None,
@@ -121,10 +131,14 @@ impl Presenter {
     pub(crate) fn clear_textures(&mut self) {
         self.textures.clear();
         self.dnd_texture = None;
-        self.cursor_texture = None;
-        self.cursor_meta = None;
-        self.cursor_scale = 0.0;
-        self.cursor_failed = false;
+        self.cursor_named_texture = None;
+        self.cursor_named_meta = None;
+        self.cursor_named_scale = 0.0;
+        self.cursor_named_icon = None;
+        self.cursor_named_failed = None;
+        self.cursor_client_texture = None;
+        self.cursor_client_meta = None;
+        self.cursor_client_surface = None;
     }
 
     /// Invalidates every GPU handle after the renderer was recreated.
@@ -152,7 +166,7 @@ impl Presenter {
     /// change the presented desktop, so captures are serviced on idle output.
     pub(crate) fn needs_frame(&mut self, protocol: &Protocol) -> bool {
         let now = Instant::now();
-        self.note_cursor(protocol.state.cursor);
+        self.note_cursor(protocol.state.cursor, &protocol.state.cursor_status);
         self.force
             || protocol.dirty()
             || !self.damage.is_empty()
@@ -161,8 +175,9 @@ impl Presenter {
             || protocol.state.screencopy.has_ready()
     }
 
-    fn note_cursor(&mut self, cursor: (f64, f64)) {
+    fn note_cursor(&mut self, cursor: (f64, f64), status: &CursorImageStatus) {
         let current = if self.cursor_visible
+            && !matches!(status, CursorImageStatus::Hidden)
             && cursor.0.is_finite()
             && cursor.1.is_finite()
             && cursor.0 >= 0.0
@@ -175,19 +190,33 @@ impl Presenter {
         if current == self.last_cursor {
             return;
         }
-        let image = self.cursor_meta.map(|meta| {
+        let image = self.cursor_meta(status).map(|meta| {
             (
                 meta.width,
                 meta.height,
                 meta.hotspot_x,
                 meta.hotspot_y,
-                self.cursor_scale,
+                f64::from(meta.scale),
             )
         });
         for rect in cursor_damage(self.last_cursor, current, image) {
             self.damage.add(rect);
         }
         self.last_cursor = current;
+    }
+
+    fn cursor_meta(&self, status: &CursorImageStatus) -> Option<CursorMeta> {
+        match status {
+            CursorImageStatus::Named(icon) if self.cursor_named_icon == Some(*icon) => {
+                self.cursor_named_meta
+            }
+            CursorImageStatus::Surface(surface)
+                if self.cursor_client_surface.as_ref() == Some(surface) =>
+            {
+                self.cursor_client_meta
+            }
+            _ => None,
+        }
     }
 
     /// Uploads pending shm frames and builds the composed scene for `desktop`.
@@ -208,7 +237,8 @@ impl Presenter {
         if protocol.state.workspace.tick_timers(now) {
             protocol.state.mark_dirty();
         }
-        self.note_cursor(protocol.state.cursor);
+        let status = protocol.state.cursor_status.clone();
+        self.note_cursor(protocol.state.cursor, &status);
         if !self.force
             && !protocol.dirty()
             && self.damage.is_empty()
@@ -249,7 +279,8 @@ impl Presenter {
 
         self.upload_pending(renderer, protocol);
         self.upload_dnd_icon(renderer, protocol);
-        self.ensure_cursor(renderer, desktop.scale);
+        self.upload_cursor_surface(renderer, protocol);
+        self.ensure_cursor(renderer, desktop.scale, &protocol.state.cursor_status);
         let mut scene = self.build_scene(renderer, protocol, desktop)?;
         self.add_dnd_icon(&mut scene, renderer, protocol, desktop);
         self.add_cursor(&mut scene, renderer, protocol, desktop);
@@ -439,21 +470,37 @@ impl Presenter {
 
     /// Loads and uploads the themed cursor for `scale`, or marks it failed so
     /// the placeholder quads are used without a retry every frame.
-    fn ensure_cursor(&mut self, renderer: &mut SceneRenderer<'_>, scale: f64) {
-        if self.cursor_failed {
+    fn ensure_cursor(
+        &mut self,
+        renderer: &mut SceneRenderer<'_>,
+        scale: f64,
+        status: &CursorImageStatus,
+    ) {
+        let CursorImageStatus::Named(icon) = status else {
             return;
-        }
+        };
+        let icon = *icon;
         let scale = if scale.is_finite() && scale > 0.0 {
             scale
         } else {
             1.0
         };
-        if self.cursor_texture.is_some() && (self.cursor_scale - scale).abs() < 0.001 {
+        if self.cursor_named_icon == Some(icon)
+            && self.cursor_named_texture.is_some()
+            && (self.cursor_named_scale - scale).abs() < 0.001
+        {
             return;
         }
-        let Some(image) = cursor::load_cursor(scale) else {
-            eprintln!("cannot load XCursor theme; using placeholder cursor");
-            self.cursor_failed = true;
+        if self.cursor_named_failed == Some(icon) {
+            return;
+        }
+        let Some(image) = cursor::load_cursor_icon(scale, icon) else {
+            eprintln!("cannot load cursor icon {icon:?}; using placeholder cursor");
+            self.cursor_named_failed = Some(icon);
+            self.cursor_named_icon = None;
+            if let Some(old) = self.cursor_named_texture.take() {
+                renderer.textures_mut().remove(old);
+            }
             return;
         };
         match renderer.textures_mut().upload(
@@ -463,21 +510,56 @@ impl Presenter {
             &image.pixels,
         ) {
             Ok(texture) => {
-                if let Some(old) = self.cursor_texture.replace(texture) {
+                if let Some(old) = self.cursor_named_texture.replace(texture) {
                     renderer.textures_mut().remove(old);
                 }
-                self.cursor_meta = Some(CursorMeta {
+                self.cursor_named_meta = Some(CursorMeta {
                     width: image.width,
                     height: image.height,
                     hotspot_x: image.hotspot_x,
                     hotspot_y: image.hotspot_y,
+                    scale: image.scale as f32,
                 });
-                self.cursor_scale = image.scale;
+                self.cursor_named_scale = image.scale;
+                self.cursor_named_icon = Some(icon);
             }
             Err(error) => {
                 eprintln!("cannot upload cursor image: {error}");
-                self.cursor_failed = true;
+                self.cursor_named_failed = Some(icon);
+                self.cursor_named_icon = None;
             }
+        }
+    }
+
+    /// Uploads a buffer committed by the current client cursor surface.
+    fn upload_cursor_surface(&mut self, renderer: &mut SceneRenderer<'_>, protocol: &mut Protocol) {
+        let Some(frame) = protocol.state.cursor_surface_frame.take() else {
+            return;
+        };
+        let CursorImageStatus::Surface(surface) = &protocol.state.cursor_status else {
+            return;
+        };
+        if surface != &frame.surface {
+            return;
+        }
+        match renderer
+            .textures_mut()
+            .upload(frame.width, frame.height, frame.format, &frame.pixels)
+        {
+            Ok(texture) => {
+                if let Some(old) = self.cursor_client_texture.replace(texture) {
+                    renderer.textures_mut().remove(old);
+                }
+                self.cursor_client_meta = Some(CursorMeta {
+                    width: frame.width,
+                    height: frame.height,
+                    hotspot_x: frame.hotspot_x,
+                    hotspot_y: frame.hotspot_y,
+                    scale: frame.scale,
+                });
+                self.cursor_client_surface = Some(frame.surface);
+            }
+            Err(error) => eprintln!("cannot upload client cursor: {error}"),
         }
     }
 
@@ -489,7 +571,9 @@ impl Presenter {
         protocol: &Protocol,
         desktop: &DesktopConfig,
     ) {
-        if !self.cursor_visible {
+        if !self.cursor_visible
+            || matches!(&protocol.state.cursor_status, CursorImageStatus::Hidden)
+        {
             return;
         }
         let (x, y) = protocol.state.cursor;
@@ -502,8 +586,14 @@ impl Presenter {
         {
             return;
         }
-        if let (Some(texture), Some(meta)) = (self.cursor_texture, self.cursor_meta) {
-            let scale = self.cursor_scale.max(f64::EPSILON) as f32;
+        let meta = self.cursor_meta(&protocol.state.cursor_status);
+        let texture = match &protocol.state.cursor_status {
+            CursorImageStatus::Named(_) => self.cursor_named_texture,
+            CursorImageStatus::Surface(_) => self.cursor_client_texture,
+            CursorImageStatus::Hidden => None,
+        };
+        if let (Some(texture), Some(meta)) = (texture, meta) {
+            let scale = meta.scale.max(f32::EPSILON);
             scene.push(DrawCommand::Texture {
                 source: None,
                 rect: Rect::new(
@@ -568,7 +658,8 @@ impl Presenter {
                 return;
             }
         };
-        self.ensure_cursor(renderer, desktop.scale);
+        self.upload_cursor_surface(renderer, protocol);
+        self.ensure_cursor(renderer, desktop.scale, &protocol.state.cursor_status);
         let with_cursor =
             if self.cursor_visible && pending.iter().any(|request| request.overlay_cursor) {
                 let mut scene = plain.clone();

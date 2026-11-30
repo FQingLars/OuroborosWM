@@ -45,6 +45,16 @@ impl CompositorHandler for State {
             capture_buffer(self, surface, object);
         }
         capture_dnd_icon(self, surface);
+        if self.copy_shm {
+            let current_cursor = matches!(
+                &self.cursor_status,
+                CursorImageStatus::Surface(cursor) if cursor == surface
+            );
+            let roleless = with_states(surface, |states| states.role.is_none());
+            if current_cursor || roleless {
+                capture_cursor_surface(self, surface, current_cursor);
+            }
+        }
         on_commit_buffer_handler::<Self>(surface);
         // Smithay invokes this handler only after the surface's cached state
         // was applied: immediately for a desync subsurface, together with the
@@ -112,6 +122,11 @@ impl CompositorHandler for State {
         // Smithay drops constraint data with the surface; drop our parallel
         // bookkeeping (including the frozen lock position) with it.
         self.constraints.remove(surface);
+        self.cursor_candidates.remove(surface);
+        if matches!(&self.cursor_status, CursorImageStatus::Surface(cursor) if cursor == surface) {
+            self.cursor_status = CursorImageStatus::default_named();
+            self.cursor_surface_frame = None;
+        }
         // Subsurface records are keyed by the child surface and must not
         // survive it; descendants of a destroyed parent are dropped too.
         self.forget_subsurface(surface);
@@ -561,7 +576,30 @@ impl SeatHandler for State {
         self.text_input_focus.sync(surface);
     }
 
-    fn cursor_image(&mut self, _seat: &Seat<Self>, _image: CursorImageStatus) {}
+    fn cursor_image(&mut self, _seat: &Seat<Self>, image: CursorImageStatus) {
+        if let CursorImageStatus::Surface(surface) = &image {
+            let (hotspot_x, hotspot_y) = cursor_hotspot(surface);
+            let frame = self
+                .cursor_candidates
+                .remove(surface)
+                .or_else(|| {
+                    self.cursor_surface_frame
+                        .take()
+                        .filter(|frame| &frame.surface == surface)
+                })
+                .map(|mut frame| {
+                    frame.hotspot_x = hotspot_x * frame.scale;
+                    frame.hotspot_y = hotspot_y * frame.scale;
+                    frame
+                });
+            self.cursor_surface_frame = frame;
+        }
+        // Keep the last client-surface frame: clients commonly reuse the same
+        // cursor surface and do not recommit its buffer when the pointer
+        // switches back to it. It is dropped on surface destruction.
+        self.cursor_status = image;
+        self.mark_dirty();
+    }
 }
 
 impl TextInputActivation for State {}

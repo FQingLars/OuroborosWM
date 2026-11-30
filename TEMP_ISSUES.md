@@ -32,7 +32,9 @@
   как примитива нет, «rounded-ish» в `default.lua` собран inset-полосами и
   акцентами. `opacity` generic-объекта не масштабирует текст и
   `background_image`, только `background`/градиент/рамку.
-- Курсор: статический `left_ptr` из XCursor-темы; нет анимированных кадров и смены формы по контексту.
+- Курсор: поддержаны XCursor-темы и клиентские `wl_pointer.set_cursor`
+  поверхности (shm, hotspot, buffer_scale); анимационные кадры XCursor не
+  проигрываются, dmabuf-курсоры не поддерживаются.
 - Нет HDR и multi-GPU.
 - Нет тестов реального scanout на нескольких GPU/коннекторах.
 
