@@ -186,12 +186,14 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   перевзводится до hot reload; `timer_interval` на `wm.global` запрещён.
   В `--compositor`/`--capture`/`--dump-frame` цикла презентации нет, таймеры
   не тикают.
-- **`draw(self, ctx)` видит `ctx.windows`.** Формат совпадает с
-  `event.windows` (`id`, `type`, `name`, `title`, `app_id`, `z`, `visible`,
-  `focused`, `rect`, `attributes`), но в `draw` попадают только видимые
-  клиентские окна: скрытые/свёрнутые не перечисляются. `event.windows`
-  по-прежнему отдаёт все окна с `visible`, потому что политике нужен полный
-  список. Снапшот строится только для объектов, у которых есть `draw`.
+- **`draw(self, ctx)` видит `ctx.windows` и `ctx.all_windows`.** Формат
+  совпадает с `event.windows` (`id`, `type`, `name`, `title`, `app_id`, `z`,
+  `visible`, `focused`, `rect`, `attributes`). `ctx.windows` — только видимые
+  клиентские окна (декоративный chrome не должен рекламировать скрытое);
+  `ctx.all_windows` — полный политический снапшот, включая minimized/hidden,
+  чтобы taskbar мог восстановить окно. `event.windows` всегда отдаёт полный
+  список с `visible`. Снапшот строится только для объектов, у которых есть
+  `draw`.
 - **`wm.global` — оконные хоткеи вне фокуса.** Глобальный `on_key_down` получает
   тот же `event` (включая `event.windows` — снапшот клиентских окон с
   `id`/`visible`/`z`/`focused`/`rect`/`attributes`) и возвращает `windows = {
@@ -216,13 +218,16 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   `wm.session` с фиксированным именем. Версия OuroborosWM рисуется в футере меню,
   отдельного `version-chip` на рабочем столе нет. Оба меню закрываются по `Esc`,
   клику по панели/окну/рабочему столу, и не открываются одновременно.
-  `taskbar` строит элементы
-  из `ctx.windows` в `draw` и переиспользует их rect'ы в `on_pointer_down`.
-  `launcher` — обычный scene-объект (`visible=false`), меню-кнопка или Super
-  переключает его через `windows`-действие; карточки раскладываются сеткой до
-  трёх колонок с переносом строк, пункты вызывают только объявленные имена
-  `wm.exec`, ошибка запуска логируется. Поиска и клавиатурной навигации по
-  карточкам пока нет. `floating_apps`/`floating_titles` и
+  `taskbar` строит элементы из `ctx.all_windows` (фильтр по workspace) и
+  переиспользует rect'ы в `on_pointer_down`; minimized-окна остаются в списке,
+  приглушены и клик возвращает их. `launcher` — обычный scene-объект
+  (`visible=false`), меню-кнопка или Super переключает его; карточки
+  раскладываются сеткой до трёх колонок, печатаемые клавиши фильтруют по
+  label/command/argv, стрелки/Tab/PageUp/PageDown двигают выбор, Enter
+  запускает, Backspace правит, Esc очищает/закрывает. Под карточкой лежит
+  отдельный `launcher-scrim` на весь output, поэтому клик вне модалки не
+  проходит в клиент, а закрывает её. Пункты вызывают только объявленные имена
+  `wm.exec`, ошибка запуска логируется. `floating_apps`/`floating_titles` и
   `place_window` — оконные правила: диалоги центрируются, остальные каскадом;
   Wayland отдаёт `app_id` после `window_open`, поэтому `on_window_restore`
   центрирует диалог, когда имя стало известно. `--init-config` пишет встроенный
@@ -351,7 +356,10 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   Заголовок центрируется по вертикали и обрезается `fit_text` до `x` первого
   контрола. Полоса градиента заканчивается ровно на `title_height`; не добавляй
   полупрозрачные hairline-квады поперёк заголовка и не рассинхронизируй
-  нарисованный rect с hitbox'ом.
+  нарисованный rect с hitbox'ом. Hover/press-подсветка хранится в Lua
+  (`window_button_hover`/`window_button_pressed`); действие выполняется на
+  `on_click`, а `on_pointer_down` только вооружает кнопку, поэтому увод
+  курсора отменяет клик.
 - **Ввод идёт через winit → evdev.** `window.rs::map_key` переводит
   `PhysicalKey::Code` в Linux-сканкоды, `map_button` — в `BTN_*`; неизвестные
   клавиши/кнопки игнорируются. Не привязывайся к `KeyCode` в compositor.
@@ -424,8 +432,9 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   клиентских окон. Обычная рамка — `border_color`/`border_width`, фокусная —
   `focus_border`/`focus_width` из стиля. Кнопки titlebar (minimize/maximize/
   close) — те же Lua-команды `draw`; их прямоугольники считает
-  `window_buttons(self)`, а `on_pointer_down` проверяет их до drag/resize и
-  возвращает соответствующие `windows`-действия. Не переноси эту геометрию в Rust.
+  `window_buttons(self)`, а `on_pointer_down` проверяет их до drag/resize.
+  Нажатие только запоминает кнопку; `windows`-действие уходит из `on_click`
+  после release на той же кнопке. Не переноси эту геометрию в Rust.
   `Alt+F4`/`Alt+Tab`/`Alt+1..9`/`Alt+F9`/`Alt+F10` не хардкодятся в Rust:
   дефолтный `wm.global` возвращает `windows`-действия, а
   `Protocol::drain_window_requests` шлёт `xdg_toplevel.close` через
@@ -440,9 +449,12 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   `Activated|Suspended` вместе не уходят, а окно, потерявшее фокус, тоже
   получает configure из `sync_keyboard_focus_if_changed`. Это advisory: окно не
   unmapped, размер не обнуляется, роль не уничтожается и не закрывается.
-  `State::configured_windows` сравнивает `(size, visible, activated)`, поэтому
-  смена видимости при том же размере всё равно шлёт configure, а повтор
+  `State::configured_windows` сравнивает `(size, visible, activated, maximized)`,
+  поэтому смена видимости при том же размере всё равно шлёт configure, а повтор
   неизменного состояния — нет; pointer-drag сбрасывает запись точечно.
+  `WindowConfigure::with_maximized` читает computed-атрибут `maximized` и
+  выставляет `xdg_toplevel::State::Maximized`; атрибут применяется и при
+  неизменном rect, чтобы клиент увидел состояние.
   X11-объекты вместо configure-состояний получают `X11Surface::set_hidden`,
   когда `is_hidden()` разошёлся с видимостью. После hot reload
   `resync_window_configures` чистит кэш и пересылает состояние всем окнам,

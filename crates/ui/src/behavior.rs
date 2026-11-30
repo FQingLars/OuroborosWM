@@ -959,14 +959,23 @@ impl BehaviorRuntime {
                 Ok(table)
             })
             .ok()?;
-        // Draw-visible windows only: a hidden/minimized window must not leak
-        // into custom chrome that lists clients. `event.windows` keeps every
-        // window and exposes `visible`, because policy handlers need that.
+        // `ctx.windows` lists only windows the scene currently shows, so a
+        // hidden/minimized client never leaks into decorative chrome.
+        // `ctx.all_windows` is the policy view: same rows, but it also
+        // includes hidden and minimized windows so a taskbar can offer a
+        // restore action. `event.windows` has always exposed the full list.
         let windows = match windows_table(runtime, tree, inspector, names, true) {
             Ok(windows) => windows,
             Err(error) => return Some(Err(error.to_string())),
         };
         if let Err(error) = ctx.set("windows", windows) {
+            return Some(Err(error.to_string()));
+        }
+        let all_windows = match windows_table(runtime, tree, inspector, names, false) {
+            Ok(windows) => windows,
+            Err(error) => return Some(Err(error.to_string())),
+        };
+        if let Err(error) = ctx.set("all_windows", all_windows) {
             return Some(Err(error.to_string()));
         }
 

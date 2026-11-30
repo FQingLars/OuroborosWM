@@ -248,6 +248,15 @@ function ui()
     local launcher_pressed = nil
     local launcher_open = false
     local launcher_id = nil
+    local launcher_scrim_id = nil
+    -- Keyboard navigation state. Cards are filtered by a plain substring of
+    -- label/command, and `launcher_index` points into the filtered list.
+    local launcher_index = 1
+    local launcher_query = ""
+    -- Titlebar control feedback. The geometry still comes from
+    -- `window_buttons`; these only remember which control is hovered/pressed.
+    local window_button_hover = nil
+    local window_button_pressed = nil
 
     -- Session menu: visibility and hover are Lua policy, like the launcher.
     -- `session_menu_id` is assigned after the scene is spawned; handlers guard
@@ -255,6 +264,7 @@ function ui()
     local session_open = false
     local session_menu_id = nil
     local session_hover = nil
+    local session_pressed = nil
     local wm_version = tostring(wm.version or "")
 
     -- Built-in PNG icons and the wallpaper are embedded in the binary as
@@ -479,6 +489,16 @@ function ui()
         }
     end
 
+    local function window_button_at(self, x, y)
+        for _, button in ipairs(window_buttons(self)) do
+            if x >= button.x and x < button.x + button.width
+                and y >= button.y and y < button.y + button.height then
+                return button
+            end
+        end
+        return nil
+    end
+
     -- Controls are drawn as primitives instead of font glyphs: a hyphen, a
     -- square outline and a two-stroke cross keep the same optical weight and
     -- baseline regardless of the font's hyphen/x metrics.
@@ -536,20 +556,116 @@ function ui()
 
     -- Dismissal is an ordinary visibility action; both menus are scene
     -- objects, not Rust popups, so Lua owns when they are shown.
-    local function close_launcher(windows)
+    local function launcher_filtered(query)
+        query = string.lower(tostring(query or ""))
+        local list = {}
+        for _, entry in ipairs(launcher_commands) do
+            if query == "" then
+                list[#list + 1] = entry
+            else
+                local haystack = string.lower(
+                    entry.label .. " " .. entry.command .. " " .. table.concat(entry.argv, " ")
+                )
+                if string.find(haystack, query, 1, true) ~= nil then
+                    list[#list + 1] = entry
+                end
+            end
+        end
+        return list
+    end
+
+    local function clamp_launcher_index()
+        local count = #launcher_filtered(launcher_query)
+        if count == 0 then
+            launcher_index = 0
+        elseif launcher_index < 1 then
+            launcher_index = 1
+        elseif launcher_index > count then
+            launcher_index = count
+        end
+        return count
+    end
+
+    local function launch_launcher_entry(entry)
+        if entry == nil then
+            return false
+        end
+        local ok, error = pcall(wm.exec, entry.command)
+        if not ok then
+            -- Missing binaries are logged; the compositor stays up.
+            wm.log("launcher: " .. tostring(error))
+        end
+        return true
+    end
+
+    local function set_launcher(windows, open)
         windows = windows or {}
         launcher_hover = nil
         launcher_pressed = nil
-        if launcher_open and launcher_id ~= nil then
-            launcher_open = false
-            windows[#windows + 1] = { id = launcher_id, visible = false }
+        launcher_query = ""
+        launcher_index = 1
+        if launcher_open ~= open then
+            launcher_open = open
+            if launcher_id ~= nil then
+                windows[#windows + 1] = { id = launcher_id, visible = open }
+            end
+            if launcher_scrim_id ~= nil then
+                windows[#windows + 1] = { id = launcher_scrim_id, visible = open }
+            end
         end
         return windows
+    end
+
+    local function close_launcher(windows)
+        windows = windows or {}
+        if launcher_open then
+            return set_launcher(windows, false)
+        end
+        launcher_hover = nil
+        launcher_pressed = nil
+        return windows
+    end
+
+    -- Keys are raw evdev; this table is only the default config's search
+    -- policy. Missing characters simply do not extend the filter.
+    local launcher_key_text = {
+        [2] = "1", [3] = "2", [4] = "3", [5] = "4", [6] = "5",
+        [7] = "6", [8] = "7", [9] = "8", [10] = "9", [11] = "0",
+        [12] = "-", [13] = "=", [16] = "q", [17] = "w", [18] = "e",
+        [19] = "r", [20] = "t", [21] = "y", [22] = "u", [23] = "i",
+        [24] = "o", [25] = "p", [30] = "a", [31] = "s", [32] = "d",
+        [33] = "f", [34] = "g", [35] = "h", [36] = "j", [37] = "k",
+        [38] = "l", [39] = ";", [40] = "'", [41] = "`", [43] = "\\",
+        [44] = "z", [45] = "x", [46] = "c", [47] = "v", [48] = "b",
+        [49] = "n", [50] = "m", [51] = ",", [52] = ".", [53] = "/",
+        [57] = " ",
+    }
+    local launcher_key_text_shift = {
+        [2] = "!", [3] = "@", [4] = "#", [5] = "$", [6] = "%",
+        [7] = "^", [8] = "&", [9] = "*", [10] = "(", [11] = ")",
+        [12] = "_", [13] = "+", [39] = ":", [40] = "\"", [41] = "~",
+        [43] = "|", [51] = "<", [52] = ">", [53] = "?",
+    }
+
+    local function launcher_key_char(key, shift)
+        local shifted = shift and launcher_key_text_shift[key]
+        if shifted then
+            return shifted
+        end
+        local text = launcher_key_text[key]
+        if text == nil then
+            return nil
+        end
+        if shift then
+            return string.upper(text)
+        end
+        return text
     end
 
     local function close_session_menu(windows)
         windows = windows or {}
         session_hover = nil
+        session_pressed = nil
         if session_open and session_menu_id ~= nil then
             session_open = false
             windows[#windows + 1] = { id = session_menu_id, visible = false }
@@ -804,7 +920,9 @@ function ui()
                 suspend = "#89b4fa",
             }
             for index, row in ipairs(session_rows(self)) do
-                if session_hover == index then
+                if session_pressed == index then
+                    push_pill(cmds, row.x, row.y, row.width, row.height, "#ffffff1c", 1)
+                elseif session_hover == index then
                     push_pill(cmds, row.x, row.y, row.width, row.height, "#ffffff10", 1)
                 end
                 local dot = dot_colors[row.entry.action] or (a.accent or "#89b4fa")
@@ -860,15 +978,43 @@ function ui()
         end,
         on_pointer_down = function(self, event)
             local x, y = event.local_x, event.local_y
-            for _, row in ipairs(session_rows(self)) do
+            session_pressed = nil
+            for index, row in ipairs(session_rows(self)) do
                 if x >= row.x and x < row.x + row.width
                     and y >= row.y and y < row.y + row.height then
-                    session_hover = nil
-                    wm.session(row.entry.action)
-                    return { consume = true, windows = close_session_menu({}) }
+                    session_pressed = index
+                    session_hover = index
+                    break
                 end
             end
             return { consume = true }
+        end,
+        on_pointer_up = function(self, event)
+            -- Keep `session_pressed` for `on_click`; it is the release that
+            -- decides whether the action still applies. A release outside the
+            -- object produces no click, and the next press overwrites it.
+            return { consume = true }
+        end,
+        -- Power actions fire on release, and only when the release is still on
+        -- the row that was pressed. A drag away cancels the action.
+        on_click = function(self, event)
+            local x, y = event.local_x, event.local_y
+            local pressed = session_pressed
+            session_pressed = nil
+            if pressed == nil then
+                return { consume = true }
+            end
+            local rows = session_rows(self)
+            local row = rows[pressed]
+            if row == nil then
+                return { consume = true }
+            end
+            if x < row.x or x >= row.x + row.width or y < row.y or y >= row.y + row.height then
+                return { consume = true }
+            end
+            session_hover = nil
+            wm.session(row.entry.action)
+            return { consume = true, windows = close_session_menu({}) }
         end,
     })
 
@@ -1165,9 +1311,14 @@ function ui()
             if width < 24 then
                 return {}
             end
+            -- `ctx.all_windows` includes minimized/hidden clients; the taskbar
+            -- is the restore path, so it filters by workspace instead of by
+            -- draw visibility. Older configs without `all_windows` fall back.
             local windows = {}
-            for _, window in ipairs(ctx.windows or {}) do
-                windows[#windows + 1] = window
+            for _, window in ipairs(ctx.all_windows or ctx.windows or {}) do
+                if window_workspace(window) == current_workspace then
+                    windows[#windows + 1] = window
+                end
             end
             if #windows == 0 then
                 return {}
@@ -1193,9 +1344,16 @@ function ui()
                 local cell = math.min(item_width, width - x)
                 if cell > 4 then
                     local active = window.focused == true
+                    local minimized = window_minimized(window)
                     local hovered = taskbar_hover == window.id
-                    local fill = active and (a.active_background or "#313248")
-                        or (hovered and "#2a2a3e" or (a.background or "#202031"))
+                    local fill
+                    if active then
+                        fill = a.active_background or "#313248"
+                    elseif minimized then
+                        fill = hovered and "#242436" or "#1b1b2a"
+                    else
+                        fill = hovered and "#2a2a3e" or (a.background or "#202031")
+                    end
                     push_pill(cmds, x, pill_y, cell, pill_height, fill, 0)
                     if active then
                         push_quad(cmds, x + 4, pill_y, math.max(0, cell - 8), 1, "#ffffff1f", 1)
@@ -1216,7 +1374,15 @@ function ui()
                         local dot = math.min(6, math.max(3, cell / 12))
                         local dot_x = x + 10
                         local dot_y = pill_y + (pill_height - dot) / 2
-                        push_quad(cmds, dot_x, dot_y, dot, dot, active and accent or "#8a8a9e", 2)
+                        push_quad(
+                            cmds,
+                            dot_x,
+                            dot_y,
+                            dot,
+                            dot,
+                            active and accent or (minimized and "#5c5c70" or "#8a8a9e"),
+                            2
+                        )
                     end
                     if cell >= 44 then
                         local dot = math.min(6, math.max(3, cell / 12))
@@ -1225,7 +1391,9 @@ function ui()
                             x = x + 10 + dot + 8,
                             y = math.max(0, pill_y + (pill_height - size) / 2),
                             size = size,
-                            color = active and (a.foreground or "#cdd6f4") or "#a6adc8",
+                            color = active
+                                and (a.foreground or "#cdd6f4")
+                                or (minimized and "#8a8a9e" or "#a6adc8"),
                             z = 2,
                         }
                     end
@@ -1287,6 +1455,24 @@ function ui()
     -- menu is closed never runs again, and keeping it alive would pin the
     -- compositor at 60 fps while idle. The modal therefore appears atomically;
     -- the static card is tuned to carry the transition instead.
+    -- Full-output hit catcher under the launcher card. The visual scrim is
+    -- drawn by the launcher itself, but a click outside the card must land on
+    -- this object instead of a client behind the modal.
+    wm.type("launcher-scrim", {
+        draw = function(self)
+            return {}
+        end,
+        on_pointer_down = function(self, event)
+            return { consume = true }
+        end,
+        on_pointer_up = function(self, event)
+            return { consume = true }
+        end,
+        on_click = function(self, event)
+            return { consume = true, windows = close_launcher({}) }
+        end,
+    })
+
     wm.type("launcher", {
         attributes = {
             { name = "item_height", kind = "int", default = 150 },
@@ -1307,7 +1493,8 @@ function ui()
             end
             local padding = a.padding or launcher_metrics.padding
             local size = a.font_size or 12
-            local count = #launcher_commands
+            local entries = launcher_filtered(launcher_query)
+            local count = #entries
             local gap = launcher_metrics.gap
             local title_height = launcher_metrics.title_height
             local footer_height = launcher_metrics.footer_height
@@ -1367,7 +1554,9 @@ function ui()
                 color = a.foreground or "#cdd6f4",
                 z = 2,
             }
-            local count_label = string.format("%d apps", count)
+            local count_label = launcher_query ~= ""
+                and string.format("%d / %d", count, #launcher_commands)
+                or string.format("%d apps", count)
             local count_size = 10
             cmds[#cmds + 1] = {
                 text = count_label,
@@ -1382,7 +1571,7 @@ function ui()
             -- live rect, so a narrow output shrinks the cards instead of
             -- letting them escape the card.
             local inner = math.max(0, width - padding * 2)
-            local columns = math.min(count, 3)
+            local columns = math.max(1, math.min(count, 3))
             local rows = math.max(1, math.ceil(count / columns))
             local card_width = math.max(1, (inner - gap * (columns - 1)) / columns)
             local available = math.max(0, height - title_height - footer_height - padding)
@@ -1402,17 +1591,28 @@ function ui()
                     card_height * 0.38
                 )
             )
-            for index, entry in ipairs(launcher_commands) do
+            if count == 0 then
+                cmds[#cmds + 1] = {
+                    text = "No matching apps",
+                    x = padding,
+                    y = title_height + 16,
+                    size = 12,
+                    color = a.hint_color or "#6c7086",
+                    z = 2,
+                }
+            end
+            for index, entry in ipairs(entries) do
                 local column = (index - 1) % columns
                 local row = math.floor((index - 1) / columns)
                 local card_x = start_x + column * (card_width + gap)
                 local card_y = grid_y + row * (card_height + gap)
                 local hovered = launcher_hover == index
+                local selected = launcher_index == index
                 local pressed = launcher_pressed == index
                 local fill = "#2b2b40"
                 if pressed then
                     fill = with_alpha(a.accent or "#89b4fa", 0.30)
-                elseif hovered then
+                elseif hovered or selected then
                     fill = "#363653"
                 end
                 push_rounded(cmds, card_x, card_y, card_width, card_height, 8, fill, 1)
@@ -1422,10 +1622,12 @@ function ui()
                     card_y,
                     math.max(0, card_width - 8),
                     1,
-                    hovered and with_alpha(a.accent or "#89b4fa", 0.55) or "#ffffff12",
+                    (hovered or selected or pressed)
+                        and with_alpha(a.accent or "#89b4fa", 0.55)
+                        or "#ffffff12",
                     2
                 )
-                if hovered or pressed then
+                if hovered or selected or pressed then
                     push_quad(
                         cmds,
                         card_x,
@@ -1491,10 +1693,18 @@ function ui()
                 }
             end
 
-            -- Footer hint. It doubles as documentation for the Esc shortcut,
-            -- which lives in `wm.global` rather than this handler.
+            -- Footer doubles as the search field and shortcut documentation.
+            -- Typing is handled by `wm.global`; the launcher itself only
+            -- renders the current query.
+            local footer_text
+            if launcher_query ~= "" then
+                footer_text = "Search: " .. launcher_query
+                    .. "  ·  Enter opens  ·  Esc clears"
+            else
+                footer_text = "Type to search  ·  arrows move  ·  Enter opens"
+            end
             cmds[#cmds + 1] = {
-                text = "Click an app  ·  Esc closes",
+                text = fit_text(footer_text, width - padding * 2, 9),
                 x = padding,
                 y = height - footer_height + 6,
                 size = 9,
@@ -1513,6 +1723,9 @@ function ui()
                 end
             end
             launcher_hover = found
+            if found ~= nil then
+                launcher_index = found
+            end
             taskbar_hover = nil
             return { consume = true }
         end,
@@ -1522,6 +1735,7 @@ function ui()
                 if event.local_x >= item.x and event.local_x < item.x + item.width
                     and event.local_y >= item.y and event.local_y < item.y + item.height then
                     launcher_pressed = index
+                    launcher_index = index
                     break
                 end
             end
@@ -1532,19 +1746,15 @@ function ui()
             return { consume = true }
         end,
         -- Launch on click, not on press: the card gets a visible pressed state
-        -- and a drag off the item cancels the launch (the engine only sends
-        -- `click` when the release happens over the same object).
+        -- and a drag off the item cancels the launch. Enter uses the same
+        -- selected entry through `launcher_index`.
         on_click = function(self, event)
+            local entries = launcher_filtered(launcher_query)
             local launched = false
-            for _, item in ipairs(launcher_items) do
+            for index, item in ipairs(launcher_items) do
                 if event.local_x >= item.x and event.local_x < item.x + item.width
                     and event.local_y >= item.y and event.local_y < item.y + item.height then
-                    local ok, error = pcall(wm.exec, item.command)
-                    if not ok then
-                        -- Missing binaries are logged; the compositor stays up.
-                        wm.log("launcher: " .. tostring(error))
-                    end
-                    launched = true
+                    launched = launch_launcher_entry(entries[index])
                     break
                 end
             end
@@ -1553,9 +1763,7 @@ function ui()
                 -- Clicks on the title/padding keep the modal open.
                 return { consume = true }
             end
-            launcher_hover = nil
-            launcher_open = false
-            return { consume = true, windows = { { id = self.id, visible = false } } }
+            return { consume = true, windows = close_launcher({}) }
         end,
     })
 
@@ -1660,9 +1868,22 @@ function ui()
                 for _, button in ipairs(buttons) do
                     -- Ghost plates: the close control gets a translucent red
                     -- plate so it is discoverable, the other two a faint
-                    -- neutral one. Unfocused windows stay quiet.
-                    if focused then
+                    -- neutral one. Hover/press feedback is Lua state filled by
+                    -- `on_pointer_move`/`on_pointer_down`; the geometry still
+                    -- comes from `window_buttons`, so draw and hitbox agree.
+                    local hovered = window_button_hover ~= nil
+                        and window_button_hover.id == self.id
+                        and window_button_hover.kind == button.kind
+                    local pressed = window_button_pressed ~= nil
+                        and window_button_pressed.id == self.id
+                        and window_button_pressed.kind == button.kind
+                    if focused or hovered or pressed then
                         local plate = button.kind == "close" and "#f38ba82e" or "#ffffff10"
+                        if pressed then
+                            plate = button.kind == "close" and "#f38ba866" or "#ffffff2e"
+                        elseif hovered then
+                            plate = button.kind == "close" and "#f38ba84a" or "#ffffff1f"
+                        end
                         push_pill(
                             cmds,
                             button.x,
@@ -1673,7 +1894,11 @@ function ui()
                             5
                         )
                     end
-                    push_window_icon(cmds, button, icon_colors[button.kind], 6)
+                    local icon_color = icon_colors[button.kind]
+                    if hovered or pressed then
+                        icon_color = button.kind == "close" and "#ffb4c8" or "#ffffff"
+                    end
+                    push_window_icon(cmds, button, icon_color, 6)
                 end
             end
             local color = a.border_color or "#45475a"
@@ -1750,21 +1975,15 @@ function ui()
             local bottom = y >= r.height - grip
             local title = math.max(0, math.min(a.title_height or 24, r.height))
 
-            for _, button in ipairs(window_buttons(self)) do
-                if x >= button.x and x < button.x + button.width
-                    and y >= button.y and y < button.y + button.height then
-                    window_drag = nil
-                    if button.kind == "minimize" then
-                        return dismiss_launcher(minimize_window(event, self))
-                    elseif button.kind == "maximize" then
-                        return dismiss_launcher(toggle_maximize(event, self))
-                    end
-                    return dismiss_launcher({
-                        consume = true,
-                        windows = { { id = self.id, close = true } },
-                    })
-                end
+            local button = window_button_at(self, x, y)
+            if button ~= nil then
+                window_drag = nil
+                -- Press only arms the control; the action fires on
+                -- `on_click` so a drag off the button cancels it.
+                window_button_pressed = { id = self.id, kind = button.kind }
+                return dismiss_launcher({ consume = true, focus = true, raise = true })
             end
+            window_button_pressed = nil
 
             if left or right or bottom then
                 window_drag = {
@@ -1811,6 +2030,12 @@ function ui()
                 taskbar_hover = nil
                 launcher_hover = nil
                 session_hover = nil
+                window_button_hover = nil
+                local button = window_button_at(self, event.local_x, event.local_y)
+                if button ~= nil then
+                    window_button_hover = { id = self.id, kind = button.kind }
+                    return { consume = true }
+                end
                 return false
             end
             local r = d.rect
@@ -1839,9 +2064,40 @@ function ui()
         on_pointer_up = function(self, event)
             if window_drag ~= nil and window_drag.id == self.id then
                 window_drag = nil
+                window_button_pressed = nil
+                return { consume = true }
+            end
+            if window_button_pressed ~= nil and window_button_pressed.id == self.id then
+                local button = window_button_at(self, event.local_x, event.local_y)
+                if button == nil or button.kind ~= window_button_pressed.kind then
+                    window_button_pressed = nil
+                end
                 return { consume = true }
             end
             return false
+        end,
+        -- Titlebar controls act on release. `window_button_pressed` was armed
+        -- by `on_pointer_down`; the engine only sends `click` when the release
+        -- stayed on this object, and the hit check rejects a drag off the icon.
+        on_click = function(self, event)
+            local pressed = window_button_pressed
+            window_button_pressed = nil
+            if pressed == nil or pressed.id ~= self.id then
+                return false
+            end
+            local button = window_button_at(self, event.local_x, event.local_y)
+            if button == nil or button.kind ~= pressed.kind then
+                return { consume = true }
+            end
+            if button.kind == "minimize" then
+                return dismiss_launcher(minimize_window(event, self))
+            elseif button.kind == "maximize" then
+                return dismiss_launcher(toggle_maximize(event, self))
+            end
+            return dismiss_launcher({
+                consume = true,
+                windows = { { id = self.id, close = true } },
+            })
         end,
     })
 
@@ -1882,19 +2138,68 @@ function ui()
             local key = event.key
             -- Escape dismisses any open overlay even with no modifier. It is
             -- consumed only while a dropdown/menu is open.
-            if key == 1 and (launcher_open or session_open) then
+            if key == 1 and session_open then
                 return { consume = true, windows = close_overlays({}) }
             end
             -- Super (left/right) toggles the application launcher.
             if key == 125 or key == 126 then
                 local windows = close_session_menu({})
-                launcher_open = not launcher_open
-                launcher_hover = nil
-                launcher_pressed = nil
-                if launcher_id ~= nil then
-                    windows[#windows + 1] = { id = launcher_id, visible = launcher_open }
+                return { consume = true, windows = set_launcher(windows, not launcher_open) }
+            end
+            -- While the launcher is open it owns the keyboard: typing filters,
+            -- arrows move the selection, Enter launches and Backspace edits.
+            if launcher_open then
+                if key == 1 then
+                    if launcher_query ~= "" then
+                        launcher_query = ""
+                        launcher_index = 1
+                    else
+                        return { consume = true, windows = close_launcher({}) }
+                    end
+                    return { consume = true }
                 end
-                return { consume = true, windows = windows }
+                if key == 14 then
+                    if #launcher_query > 0 then
+                        launcher_query = launcher_query:sub(1, -2)
+                        launcher_index = 1
+                    end
+                    return { consume = true }
+                end
+                if key == 28 or key == 96 then
+                    local entry = launcher_filtered(launcher_query)[launcher_index]
+                    if launch_launcher_entry(entry) then
+                        return { consume = true, windows = close_launcher({}) }
+                    end
+                    return { consume = true }
+                end
+                local count = clamp_launcher_index()
+                if count > 0 then
+                    local columns = math.min(count, 3)
+                    if key == 103 then
+                        launcher_index = math.max(1, launcher_index - columns)
+                    elseif key == 108 then
+                        launcher_index = math.min(count, launcher_index + columns)
+                    elseif key == 105 then
+                        launcher_index = math.max(1, launcher_index - 1)
+                    elseif key == 106 then
+                        launcher_index = math.min(count, launcher_index + 1)
+                    elseif key == 15 then
+                        launcher_index = event.shift
+                            and math.max(1, launcher_index - 1)
+                            or math.min(count, launcher_index + 1)
+                    elseif key == 102 then
+                        launcher_index = 1
+                    elseif key == 107 then
+                        launcher_index = count
+                    end
+                end
+                local text = launcher_key_char(key, event.shift)
+                if text ~= nil and #launcher_query < 64 then
+                    launcher_query = launcher_query .. text
+                    launcher_index = 1
+                    clamp_launcher_index()
+                end
+                return { consume = true }
             end
             if not event.alt then
                 return false
@@ -2172,11 +2477,7 @@ function ui()
         -- Opening it closes the session dropdown and vice versa.
         on_click = function(self, event)
             local windows = close_session_menu({})
-            launcher_open = not launcher_open
-            if launcher_id ~= nil then
-                windows[#windows + 1] = { id = launcher_id, visible = launcher_open }
-            end
-            return { consume = true, windows = windows }
+            return { consume = true, windows = set_launcher(windows, not launcher_open) }
         end,
     })
 
@@ -2215,6 +2516,13 @@ function ui()
             foreground = "#cdd6f4",
             accent = config.focus.border,
         },
+    })
+
+    launcher_scrim_id = wm.spawn("launcher-scrim", nil, {
+        name = "launcher-scrim",
+        z = 1499,
+        visible = false,
+        rect = { x = 0, y = 0, width = config.desktop.width, height = config.desktop.height },
     })
 
     launcher_id = wm.spawn("launcher", nil, {

@@ -335,6 +335,15 @@ function ui()
                     color = "#ffffff",
                 }
             end
+            for _, window in ipairs(ctx.all_windows or {}) do
+                commands[#commands + 1] = {
+                    text = "all:" .. (window.title or "") .. "|" .. (window.app_id or ""),
+                    x = 0,
+                    y = 14,
+                    size = 12,
+                    color = "#ffffff",
+                }
+            end
             return commands
         end,
     })
@@ -395,13 +404,17 @@ fn draw_context_sees_visible_windows_with_title_and_app_id() {
 
     assert_eq!(
         probe_texts(&applied, &tree, &shell, probe),
-        vec!["Kitty|kitty".to_owned()]
+        vec!["Kitty|kitty".to_owned(), "all:Kitty|kitty".to_owned()]
     );
 
-    // Hidden and minimized windows are excluded from the draw snapshot: a
-    // custom chrome list must not advertise a window the scene does not show.
+    // `ctx.windows` is draw-visible only, while `ctx.all_windows` keeps the
+    // policy snapshot: a taskbar must still be able to restore a minimized
+    // window that the scene is not currently drawing.
     tree.set_visible(window, false).unwrap();
-    assert!(probe_texts(&applied, &tree, &shell, probe).is_empty());
+    assert_eq!(
+        probe_texts(&applied, &tree, &shell, probe),
+        vec!["all:Kitty|kitty".to_owned()]
+    );
 }
 
 const GESTURE_SOURCE: &str = r##"

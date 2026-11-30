@@ -22,6 +22,7 @@ pub(crate) struct WindowConfigure {
     pub size: (i32, i32),
     pub visible: bool,
     pub activated: bool,
+    pub maximized: bool,
 }
 
 impl WindowConfigure {
@@ -30,7 +31,18 @@ impl WindowConfigure {
             size,
             visible,
             activated,
+            maximized: false,
         }
+    }
+
+    /// Marks the window as maximized in the xdg configure state.
+    ///
+    /// Lua still owns what "maximized" means geometrically; this only mirrors
+    /// the `maximized` attribute so clients can drop shadows/rounding and show
+    /// their own maximized decorations correctly.
+    pub(crate) const fn with_maximized(mut self, maximized: bool) -> Self {
+        self.maximized = maximized;
+        self
     }
 
     /// Whether the window is shown and focused, i.e. `Activated`.
@@ -59,6 +71,7 @@ pub(crate) fn apply_toplevel_configure(state: &mut ToplevelState, desired: Windo
     ));
     set_state(state, xdg_toplevel::State::Activated, desired.activated());
     set_state(state, xdg_toplevel::State::Suspended, desired.suspended());
+    set_state(state, xdg_toplevel::State::Maximized, desired.maximized);
 }
 
 fn set_state(state: &mut ToplevelState, kind: xdg_toplevel::State, enabled: bool) {
@@ -102,7 +115,8 @@ impl Protocol {
             ),
             visible,
             activated,
-        );
+        )
+        .with_maximized(self.state.workspace.window_maximized(object));
 
         if let Some(surface) = self.state.xwayland.surface_for_object(object).cloned() {
             // X11 has no configure-state set: visibility maps to
@@ -189,6 +203,14 @@ mod tests {
         let state = states(WindowConfigure::new((800, 600), true, true));
         assert!(state.states.contains(xdg_toplevel::State::Activated));
         assert!(!state.states.contains(xdg_toplevel::State::Suspended));
+    }
+
+    #[test]
+    fn maximized_is_mirrored_into_the_toplevel_state() {
+        let state = states(WindowConfigure::new((1920, 1080), true, true).with_maximized(true));
+        assert!(state.states.contains(xdg_toplevel::State::Maximized));
+        let restored = states(WindowConfigure::new((800, 600), true, true));
+        assert!(!restored.states.contains(xdg_toplevel::State::Maximized));
     }
 
     #[test]

@@ -110,7 +110,7 @@ fn rejects_bad_types_and_forward_parents() {
 #[test]
 fn default_config_declares_the_shell_ui() {
     let config = UiConfig::load(include_str!("../../../assets/default.lua")).unwrap();
-    assert_eq!(config.nodes.len(), 10);
+    assert_eq!(config.nodes.len(), 11);
 
     let (mut tree, mut shell, root) = tree_and_shell();
     let applied = config.apply(&mut tree, &mut shell, root).unwrap();
@@ -120,6 +120,7 @@ fn default_config_declares_the_shell_ui() {
     assert!(applied.by_name.contains_key("taskbar"));
     assert!(applied.by_name.contains_key("clock"));
     assert!(applied.by_name.contains_key("launcher"));
+    assert!(applied.by_name.contains_key("launcher-scrim"));
     assert!(applied.by_name.contains_key("session"));
     assert!(applied.by_name.contains_key("session-menu"));
     assert!(

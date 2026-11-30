@@ -790,6 +790,20 @@ impl Workspace {
         ))
     }
 
+    /// Whether Lua marked the window as maximized.
+    ///
+    /// This is read from the computed schema so the xdg configure can mirror
+    /// the policy state. The actual maximized geometry still comes from Lua.
+    #[must_use]
+    pub(crate) fn window_maximized(&self, id: ObjectId) -> bool {
+        self.shell
+            .inspector()
+            .get_computed(id, "maximized")
+            .ok()
+            .and_then(|value| value.as_bool())
+            .unwrap_or(false)
+    }
+
     /// Resolves a Lua-supplied id: declaration keys win, then real objects.
     ///
     /// `wm.spawn` returns a 1-based declaration key, while `event.windows`
@@ -1086,7 +1100,11 @@ impl Workspace {
             let Some(object) = self.resolve_object(action.id) else {
                 continue;
             };
+            let mut configure_state_changed = false;
             for (property, value) in action.set {
+                if property == "maximized" {
+                    configure_state_changed = true;
+                }
                 self.set_style_attribute(object, &property, value)?;
             }
             if let Some(visible) = action.visible {
@@ -1101,6 +1119,10 @@ impl Workspace {
             }
             if let Some(rect) = action.rect {
                 self.tree.set_rect(object, rect)?;
+                self.note_resize(object);
+            } else if configure_state_changed {
+                // A maximized-attribute change must reach the client even when
+                // Lua kept the same geometry (for example a screen-sized app).
                 self.note_resize(object);
             }
             if action.focus && action.raise && object != self.root {

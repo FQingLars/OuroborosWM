@@ -248,6 +248,22 @@ fn opened_window(workspace: &mut super::Workspace) -> ObjectId {
     window
 }
 
+fn click_at(workspace: &mut super::Workspace, x: f64, y: f64) {
+    for kind in [
+        EventKind::PointerDown,
+        EventKind::PointerUp,
+        EventKind::Click,
+    ] {
+        assert!(
+            workspace
+                .dispatch_pointer(kind, x, y, Some(0x110))
+                .unwrap()
+                .consumed,
+            "click phase {kind:?} was not consumed"
+        );
+    }
+}
+
 /// Center of one titlebar control. Controls are 20 px wide with a 4 px gap and
 /// an 8 px right margin, so their centers are 10/34/58 px from the right edge.
 fn titlebar_control_center(
@@ -616,14 +632,71 @@ fn lua_maximize_toggles_the_window_rect() {
 }
 
 #[test]
+fn super_opens_the_launcher_and_typing_filters_it() {
+    let mut workspace = super::Workspace::new(&desktop()).unwrap();
+    let launcher = workspace
+        .names
+        .iter()
+        .find_map(|(id, name)| (name == "launcher").then_some(*id))
+        .unwrap();
+    let scrim = workspace
+        .names
+        .iter()
+        .find_map(|(id, name)| (name == "launcher-scrim").then_some(*id))
+        .unwrap();
+    assert!(!workspace.tree.object(launcher).unwrap().visible());
+
+    assert!(
+        workspace
+            .dispatch_key(EventKind::KeyDown, 125, 0.0, 0.0, false, false)
+            .unwrap()
+    );
+    assert!(workspace.tree.object(launcher).unwrap().visible());
+    assert!(workspace.tree.object(scrim).unwrap().visible());
+
+    // "fire" => only the Browser card remains. Keys are raw evdev.
+    for key in [33, 23, 19, 18] {
+        assert!(
+            workspace
+                .dispatch_key(EventKind::KeyDown, key, 0.0, 0.0, false, false)
+                .unwrap()
+        );
+    }
+    let scene = workspace
+        .scene(
+            &desktop(),
+            &[],
+            ouroboroswm_renderer::MaterialId::from_raw(0),
+        )
+        .unwrap();
+    assert!(scene.commands().iter().any(|command| matches!(
+        command,
+        ouroboroswm_renderer::DrawCommand::Text { text, .. } if text.contains("Search: fire")
+    )));
+
+    // Backspace empties the query, Escape then closes the modal.
+    for _ in 0..4 {
+        assert!(
+            workspace
+                .dispatch_key(EventKind::KeyDown, 14, 0.0, 0.0, false, false)
+                .unwrap()
+        );
+    }
+    assert!(
+        workspace
+            .dispatch_key(EventKind::KeyDown, 1, 0.0, 0.0, false, false)
+            .unwrap()
+    );
+    assert!(!workspace.tree.object(launcher).unwrap().visible());
+    assert!(!workspace.tree.object(scrim).unwrap().visible());
+}
+
+#[test]
 fn lua_titlebar_close_button_queues_a_close_request() {
     let mut workspace = super::Workspace::new(&desktop()).unwrap();
     let window = opened_window(&mut workspace);
     let (x, y) = titlebar_control_center(&workspace, window, 10.0);
-    let down = workspace
-        .dispatch_pointer(EventKind::PointerDown, x, y, Some(0x110))
-        .unwrap();
-    assert!(down.consumed);
+    click_at(&mut workspace, x, y);
     assert_eq!(workspace.take_close_requests(), vec![window]);
 }
 
@@ -632,10 +705,7 @@ fn lua_titlebar_minimize_button_hides_the_window() {
     let mut workspace = super::Workspace::new(&desktop()).unwrap();
     let window = opened_window(&mut workspace);
     let (x, y) = titlebar_control_center(&workspace, window, 58.0);
-    let down = workspace
-        .dispatch_pointer(EventKind::PointerDown, x, y, Some(0x110))
-        .unwrap();
-    assert!(down.consumed);
+    click_at(&mut workspace, x, y);
     assert!(!workspace.tree.object(window).unwrap().visible());
     assert_eq!(workspace.tree.focused(), Some(workspace.root));
 }
@@ -647,12 +717,7 @@ fn lua_titlebar_maximize_button_toggles_the_window_rect() {
     let original = workspace.tree.object(window).unwrap().rect();
 
     let (x, y) = titlebar_control_center(&workspace, window, 34.0);
-    assert!(
-        workspace
-            .dispatch_pointer(EventKind::PointerDown, x, y, Some(0x110))
-            .unwrap()
-            .consumed
-    );
+    click_at(&mut workspace, x, y);
     assert_eq!(
         workspace.tree.object(window).unwrap().rect(),
         Rect::new(0.0, 44.0, 1920.0, 1028.0)
@@ -660,12 +725,7 @@ fn lua_titlebar_maximize_button_toggles_the_window_rect() {
     assert_eq!(workspace.take_resized_windows(), vec![window]);
 
     let (x, y) = titlebar_control_center(&workspace, window, 34.0);
-    assert!(
-        workspace
-            .dispatch_pointer(EventKind::PointerDown, x, y, Some(0x110))
-            .unwrap()
-            .consumed
-    );
+    click_at(&mut workspace, x, y);
     assert_eq!(workspace.tree.object(window).unwrap().rect(), original);
 }
 
@@ -700,16 +760,10 @@ fn session_button_opens_the_menu_and_logout_queues_an_action() {
 
     // Logout row: menu header + half a row.
     let menu_rect = workspace.tree.object(menu).unwrap().rect();
-    assert!(
-        workspace
-            .dispatch_pointer(
-                EventKind::PointerDown,
-                f64::from(menu_rect.x + menu_rect.width / 2.0),
-                f64::from(menu_rect.y + 30.0 + 15.0),
-                Some(1),
-            )
-            .unwrap()
-            .consumed
+    click_at(
+        &mut workspace,
+        f64::from(menu_rect.x + menu_rect.width / 2.0),
+        f64::from(menu_rect.y + 30.0 + 15.0),
     );
     assert_eq!(
         workspace.take_session_actions(),
