@@ -3,6 +3,8 @@ use super::*;
 
 const KEY_REPEAT_DELAY: Duration = Duration::from_millis(200);
 const KEY_REPEAT_INTERVAL: Duration = Duration::from_millis(40);
+const DOUBLE_CLICK_DELAY: Duration = Duration::from_millis(400);
+const DOUBLE_CLICK_DISTANCE: f64 = 6.0;
 
 impl Protocol {
     /// Forwards a physical key (Linux evdev scancode) to the focused client.
@@ -207,6 +209,30 @@ impl Protocol {
             InputTime::now(),
             |_, _, _| FilterResult::Forward,
         );
+    }
+
+    /// Records a completed Lua click and reports whether it completes a
+    /// double click on the same object and button.
+    fn note_click(&mut self, target: ObjectId, x: f64, y: f64, button: u32) -> bool {
+        let now = Instant::now();
+        if let Some(previous) = self.last_click
+            && previous.target == target
+            && previous.button == button
+            && now.duration_since(previous.at) <= DOUBLE_CLICK_DELAY
+            && (x - previous.x).abs() <= DOUBLE_CLICK_DISTANCE
+            && (y - previous.y).abs() <= DOUBLE_CLICK_DISTANCE
+        {
+            self.last_click = None;
+            return true;
+        }
+        self.last_click = Some(ClickRecord {
+            at: now,
+            target,
+            x,
+            y,
+            button,
+        });
+        false
     }
 
     /// Updates the object that owns hover. Leaving the previous object fires
@@ -548,16 +574,28 @@ impl Protocol {
             ) {
                 eprintln!("lua pointer_up failed: {error}");
             }
-            if self.state.workspace.object_at(cursor_x, cursor_y) == Some(target)
-                && let Err(error) = self.state.workspace.dispatch_pointer_to(
+            if self.state.workspace.object_at(cursor_x, cursor_y) == Some(target) {
+                match self.state.workspace.dispatch_pointer_to(
                     EventKind::Click,
                     target,
                     cursor_x,
                     cursor_y,
                     Some(button),
-                )
-            {
-                eprintln!("lua click failed: {error}");
+                ) {
+                    Ok(_) if self.note_click(target, cursor_x, cursor_y, button) => {
+                        if let Err(error) = self.state.workspace.dispatch_pointer_to(
+                            EventKind::DoubleClick,
+                            target,
+                            cursor_x,
+                            cursor_y,
+                            Some(button),
+                        ) {
+                            eprintln!("lua double_click failed: {error}");
+                        }
+                    }
+                    Ok(_) => {}
+                    Err(error) => eprintln!("lua click failed: {error}"),
+                }
             }
             if self.lua_hover == Some(target)
                 && self.state.workspace.object_at(cursor_x, cursor_y) != Some(target)
@@ -1011,7 +1049,7 @@ fn touch_slot(slot: i32) -> TouchSlot {
 mod tests {
     use super::{press_should_set_keyboard_focus, touch_slot};
     use crate::compositor::{Protocol, State};
-    use ouroboroswm_core::Rect;
+    use ouroboroswm_core::{ObjectId, Rect};
     use smithay::backend::input::TouchSlot;
 
     pub(super) fn test_protocol() -> Protocol {
@@ -1030,6 +1068,17 @@ mod tests {
             wallpaper: None,
         };
         Protocol::new(&desktop, false).unwrap()
+    }
+
+    #[test]
+    fn note_click_detects_the_same_target_only() {
+        let mut protocol = test_protocol();
+        let target = ObjectId::from_raw(2);
+        assert!(!protocol.note_click(target, 10.0, 10.0, 0x110));
+        assert!(protocol.note_click(target, 12.0, 11.0, 0x110));
+        // The successful double click consumed the record.
+        assert!(!protocol.note_click(target, 10.0, 10.0, 0x110));
+        assert!(!protocol.note_click(ObjectId::from_raw(3), 10.0, 10.0, 0x110));
     }
 
     #[test]

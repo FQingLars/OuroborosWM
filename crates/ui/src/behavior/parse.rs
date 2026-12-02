@@ -574,6 +574,7 @@ pub(crate) fn parse_behavior(
     }
     for kind in [
         EventKind::Click,
+        EventKind::DoubleClick,
         EventKind::PointerDown,
         EventKind::PointerUp,
         EventKind::PointerMove,

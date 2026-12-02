@@ -262,6 +262,16 @@ struct KeyRepeat {
     interval: Duration,
 }
 
+/// Last completed Lua click, used to detect a double click.
+#[derive(Clone, Copy, Debug)]
+struct ClickRecord {
+    at: Instant,
+    target: ObjectId,
+    x: f64,
+    y: f64,
+    button: u32,
+}
+
 /// Lua-owned touch gesture state for one libinput slot.
 #[derive(Clone, Copy, Debug)]
 struct TouchLua {
@@ -296,6 +306,8 @@ pub(crate) struct Protocol {
     inspector_pressed: bool,
     /// Object that received a Lua `pointer_down` and must get the release/click.
     lua_pressed: Option<ObjectId>,
+    /// Last completed Lua click, used for double-click detection.
+    last_click: Option<ClickRecord>,
     /// Object that requested `capture` and must get move/up until release.
     pointer_capture: Option<ObjectId>,
     /// Last object that received `pointer_move`; leaving it fires `pointer_leave`.

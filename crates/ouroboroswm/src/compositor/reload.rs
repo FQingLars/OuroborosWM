@@ -134,6 +134,7 @@ impl Protocol {
         self.touch_lua.clear();
         // Hover state belongs to the old tree as well.
         self.lua_hover = None;
+        self.last_click = None;
         self.config_modified = Some(modified);
         self.reloaded = true;
         // Restored windows get fresh object ids and the persisted `visible`

@@ -3,6 +3,7 @@ use super::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EventKind {
     Click,
+    DoubleClick,
     PointerDown,
     PointerUp,
     PointerMove,
@@ -30,6 +31,7 @@ impl EventKind {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Click => "click",
+            Self::DoubleClick => "double_click",
             Self::PointerDown => "pointer_down",
             Self::PointerUp => "pointer_up",
             Self::PointerMove => "pointer_move",
@@ -57,6 +59,7 @@ impl EventKind {
     pub const fn declaration_key(self) -> &'static str {
         match self {
             Self::Click => "on_click",
+            Self::DoubleClick => "on_double_click",
             Self::PointerDown => "on_pointer_down",
             Self::PointerUp => "on_pointer_up",
             Self::PointerMove => "on_pointer_move",

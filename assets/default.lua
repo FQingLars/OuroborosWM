@@ -2573,6 +2573,17 @@ function ui()
             session_hover = nil
             return {}
         end,
+        on_double_click = function(self, event)
+            local title_height = math.max(0, math.min(
+                tonumber(self.attributes.title_height) or 30,
+                self.rect.height
+            ))
+            if event.local_y < title_height
+                and window_button_at(self, event.local_x, event.local_y) == nil then
+                return toggle_maximize(event, self)
+            end
+            return false
+        end,
         on_pointer_up = function(self, event)
             if window_drag ~= nil and window_drag.id == self.id then
                 window_drag = nil

@@ -1711,3 +1711,46 @@ fn pointer_leave_is_parsed_and_dispatched_to_the_previous_object() {
         } if *id == probe && property == "state" && value == &json!("left")
     ));
 }
+
+#[test]
+fn double_click_is_parsed_and_dispatched_to_the_target() {
+    let source = r#"
+        function ui()
+            wm.type("probe", {
+                attributes = { { name = "state", kind = "string", default = "" } },
+                on_double_click = function(self, event)
+                    return { effects = { wm.effect.set(self.id, "state", "double") } }
+                end,
+            })
+            wm.spawn("probe", nil, {
+                name = "probe",
+                rect = { x = 0, y = 0, width = 50, height = 50 },
+            })
+        end
+    "#;
+    let config = UiConfig::load(source).unwrap();
+    let (mut tree, mut shell, root) = tree_and_shell();
+    let applied = config.apply(&mut tree, &mut shell, root).unwrap();
+    let probe = applied.by_name["probe"];
+    let outcome = applied.behavior.dispatch(
+        &tree,
+        shell.inspector(),
+        Some(&applied.styles),
+        &names(&applied),
+        EventKind::DoubleClick,
+        probe,
+        10.0,
+        10.0,
+        Some(0x110),
+        None,
+    );
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert!(matches!(
+        &outcome.effects[0],
+        EffectIntent::SetAttribute {
+            target: ActionTarget::Object(id),
+            property,
+            value,
+        } if *id == probe && property == "state" && value == &json!("double")
+    ));
+}
