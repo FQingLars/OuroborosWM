@@ -5,6 +5,7 @@ use super::{
     apply_layer_attributes, confine_local, constraint_motion, copy_shm, global_bounds,
     ime_parent_geometry, left_to_right_positions, popup_rect,
 };
+use crate::settings::{ConfigPaths, Overrides};
 use crate::workspace::{DesktopConfig, Workspace};
 use ash::vk;
 use ouroboroswm_core::Rect;
@@ -322,6 +323,65 @@ fn output_rect_is_logical_and_mode_stays_physical() {
     assert_eq!(entry.rect, Rect::new(100.0, 50.0, 1000.0, 500.0));
     assert_eq!(protocol.desktop.width, 1000.0);
     assert_eq!(protocol.desktop.height, 500.0);
+}
+
+#[test]
+fn failed_output_layout_leaves_the_previous_outputs_intact() {
+    let desktop = DesktopConfig {
+        name: "test".to_owned(),
+        width: 640.0,
+        height: 480.0,
+        panel_height: 32.0,
+        background: "#000000".to_owned(),
+        panel_background: "#111111".to_owned(),
+        panel_foreground: "#ffffff".to_owned(),
+        focus_border: "#89b4fa".to_owned(),
+        focus_width: 2.0,
+        scale: 1.0,
+        output_scales: std::collections::BTreeMap::new(),
+        wallpaper: None,
+    };
+    let source = r#"
+        function ui() end
+        function layout(ctx)
+            if ctx.width > 1000 then
+                error("output too wide")
+            end
+            return {}
+        end
+    "#;
+    let base = std::env::temp_dir().join(format!(
+        "ouroboroswm-output-transaction-{}.lua",
+        std::process::id()
+    ));
+    let paths = ConfigPaths {
+        overrides: base.with_extension("json"),
+        base,
+    };
+    let mut protocol = Protocol::new_configured(
+        &desktop,
+        false,
+        Some(output("eDP-1", (0, 0), 640, 480)),
+        source.to_owned(),
+        &paths,
+        Overrides::default(),
+    )
+    .unwrap();
+    let before = protocol.outputs()[0].info.clone();
+    let error = protocol
+        .replace_outputs(vec![
+            output("eDP-1", (0, 0), 1920, 1080),
+            output("DP-1", (1920, 0), 1280, 720),
+        ])
+        .unwrap_err();
+    assert!(error.to_string().contains("output too wide"));
+    assert_eq!(protocol.outputs().len(), 1);
+    assert_eq!(protocol.outputs()[0].info.name, before.name);
+    assert_eq!(protocol.outputs()[0].info.width, before.width);
+    assert_eq!(protocol.outputs()[0].info.height, before.height);
+    assert_eq!(protocol.outputs()[0].info.position, before.position);
+    assert_eq!(protocol.desktop.width, 640.0);
+    assert_eq!(protocol.desktop.height, 480.0);
 }
 
 #[test]
