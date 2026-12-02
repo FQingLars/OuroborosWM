@@ -3432,6 +3432,21 @@ fn declaration_keys_resolve_to_the_objects_they_created() {
 }
 
 #[test]
+fn invalid_geometry_is_rejected_before_the_tree_changes() {
+    let mut workspace = super::Workspace::new(&desktop()).unwrap();
+    let before = workspace.tree.object(workspace.panel).unwrap().rect();
+    assert!(
+        workspace
+            .apply_geometry_proposal(workspace.panel, Rect::new(0.0, 0.0, -10.0, 30.0))
+            .is_err()
+    );
+    assert_eq!(
+        workspace.tree.object(workspace.panel).unwrap().rect(),
+        before
+    );
+}
+
+#[test]
 fn a_shadowed_toplevel_renders_its_child_content_and_crops_the_shadow() {
     use ouroboroswm_renderer::{
         Color, DEFAULT_FORMAT, DrawCommand, MaterialId, OffscreenTarget, SceneRenderer, TextureId,

@@ -370,7 +370,7 @@ impl XdgShellHandler for State {
             return;
         };
         let rect = popup_rect(parent_rect, &positioner.get_geometry());
-        if let Err(error) = self.workspace.tree.set_rect(object, rect) {
+        if let Err(error) = self.workspace.apply_geometry_proposal(object, rect) {
             eprintln!("failed to reposition popup: {error}");
         }
         let _ = surface.send_configure();
@@ -522,7 +522,7 @@ impl WlrLayerShellHandler for State {
             state.anchor,
             state.margin,
         );
-        if let Err(error) = self.workspace.tree.set_rect(object, rect) {
+        if let Err(error) = self.workspace.apply_geometry_proposal(object, rect) {
             eprintln!("cannot place acknowledged layer surface: {error}");
         }
         let output_name = self.layer_output_name(output_index);

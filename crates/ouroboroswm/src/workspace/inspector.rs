@@ -65,13 +65,13 @@ impl Workspace {
             inspector_width,
             (height - old.y - 4.0).max(120.0),
         );
-        self.tree.set_rect(object, rect)?;
+        self.apply_geometry_proposal(object, rect)?;
         let list_height = ((rect.height - 44.0) * 0.45).max(40.0);
-        self.tree.set_rect(
+        self.apply_geometry_proposal(
             list,
             Rect::new(rect.x + 8.0, rect.y + 28.0, rect.width - 16.0, list_height),
         )?;
-        self.tree.set_rect(
+        self.apply_geometry_proposal(
             details,
             Rect::new(
                 rect.x + 8.0,

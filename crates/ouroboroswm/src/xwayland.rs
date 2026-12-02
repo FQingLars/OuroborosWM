@@ -782,7 +782,7 @@ impl XwmHandler for State {
             return;
         };
         let rect = resize_request_rect(node.rect(), w, h);
-        if let Err(error) = self.workspace.tree.set_rect(object, rect) {
+        if let Err(error) = self.workspace.apply_geometry_proposal(object, rect) {
             eprintln!("cannot resize X11 window object: {error}");
             return;
         }
@@ -809,7 +809,7 @@ impl XwmHandler for State {
         if rects_close(node.rect(), target) {
             return;
         }
-        if let Err(error) = self.workspace.tree.set_rect(object, target) {
+        if let Err(error) = self.workspace.apply_geometry_proposal(object, target) {
             eprintln!("cannot sync X11 configure: {error}");
         }
         self.mark_dirty();

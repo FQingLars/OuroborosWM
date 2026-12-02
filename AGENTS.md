@@ -376,8 +376,13 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   не откатывается.
 - **Изоляция Lua:** каждый вызов — через `pcall`; ошибка не роняет композитор.
   Зависание ограничивай instruction budget.
-- **Доверие layout:** ядро не валидирует геометрию; частично применённый layout —
-  допустимое следствие. Не добавляй скрытую валидацию или откат без решения.
+- **Геометрия — только `GeometryProposal`.** Layout, действия, drag/resize,
+  restore, fullscreen, popup/layer/X11-адаптеры идут через
+  `Workspace::apply_geometry`/`apply_geometry_proposal`; `Validator` проверяет
+  известный target и finite/non-negative rect, затем `write_geometry` меняет
+  дерево. Политику (тайлинг, клампы, min-size) по-прежнему задаёт Lua; ядро
+  только структурно валидирует всю пачку и не выбирает геометрию. Не вызывай
+  `tree.set_rect` напрямую — это обход контракта.
 - **Self-inspection:** инспектор — объект, поэтому обход дерева должен иметь guard
   от циклов и не рекурсировать в собственные производные буферы.
 - **Инспектор не сканирует дерево каждый кадр:** обновления через подписки/диффы.
@@ -900,6 +905,7 @@ glslc -fshader-stage=frag -O -o textured.frag.spv textured.frag
 
 SOLID (SRP, OCP, DIP), DRY, KISS, YAGNI, composition вместо наследования,
 separation of concerns. Fail Fast: валидируй конфиг, атрибуты и SPIR-V на границе,
-возвращай `Result` с контекстом, не глотай ошибки. Исключение — геометрия layout:
-по решению пользователя ядро её не валидирует. Measure First: сначала профиль
+возвращай `Result` с контекстом, не глотай ошибки. Геометрия layout проходит
+структурную валидацию (`GeometryProposal`: известный target, finite/non-negative),
+но политику раскладки и клампы по-прежнему задаёт Lua. Measure First: сначала профиль
 (frame time, damage, аллокации), потом оптимизация.

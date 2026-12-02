@@ -16,7 +16,7 @@ use ouroboroswm_inspect::{
     AttributeKind, AttributeView, ObjectPath, ObjectView, PathSegment, RectView, TreeView,
     VIEW_FORMAT_VERSION,
 };
-use ouroboroswm_layout::{LayoutEngine, LayoutScene, apply_assignments};
+use ouroboroswm_layout::{LayoutEngine, LayoutScene};
 use ouroboroswm_renderer::{
     Color, DEFAULT_FORMAT, DrawCommand, MaterialId, OffscreenTarget, RenderedFrame, Scene,
     SceneRenderer, TextureId, VulkanContext,
@@ -1447,11 +1447,7 @@ impl Workspace {
                 Effect::CapturePointer { capture: value, .. } => capture = *value,
             }
         }
-        for proposal in geometry.proposals() {
-            let object = self.object_for_effect(&proposal.target)?;
-            self.tree.set_rect(object, proposal.rect)?;
-            self.note_resize(object);
-        }
+        self.write_geometry(&geometry)?;
 
         if relayout
             && let Some(root) = self.tree.object(self.root).ok().map(|node| node.rect())
@@ -1464,6 +1460,41 @@ impl Workspace {
             consumed: outcome.consumed,
             capture,
         })
+    }
+
+    /// Validates and applies one geometry change through the same contract as
+    /// handler effects. Used by protocol adapters (layer-shell, X11) that
+    /// receive geometry outside Lua.
+    pub fn apply_geometry_proposal(
+        &mut self,
+        object: ObjectId,
+        rect: Rect,
+    ) -> Result<(), Box<dyn Error>> {
+        let mut geometry = GeometryBatch::new();
+        geometry.push(GeometryProposal {
+            target: self.effect_key(object)?,
+            rect,
+        });
+        self.apply_geometry(&geometry)
+    }
+
+    fn apply_geometry(&mut self, geometry: &GeometryBatch) -> Result<(), Box<dyn Error>> {
+        let tree = self.effect_tree()?;
+        let validator = Validator::new(self.shell.inspector().registry().clone())?;
+        validator.validate_geometry(&tree, geometry)?;
+        self.write_geometry(geometry)
+    }
+
+    fn write_geometry(&mut self, geometry: &GeometryBatch) -> Result<(), Box<dyn Error>> {
+        for proposal in geometry.proposals() {
+            let object = self.object_for_effect(&proposal.target)?;
+            if self.tree.object(object)?.rect() == proposal.rect {
+                continue;
+            }
+            self.tree.set_rect(object, proposal.rect)?;
+            self.note_resize(object);
+        }
+        Ok(())
     }
 
     fn effects_for_outcome(
@@ -2076,8 +2107,14 @@ impl Workspace {
         self.refresh_styles()?;
         let scene = LayoutScene::from_tree(&self.tree, self.shell.inspector(), width, height);
         let assignments = self.layout.layout(&scene)?;
-        apply_assignments(&mut self.tree, &assignments)?;
-        Ok(())
+        let mut geometry = GeometryBatch::new();
+        for assignment in assignments {
+            geometry.push(GeometryProposal {
+                target: self.effect_key(assignment.id)?,
+                rect: assignment.rect,
+            });
+        }
+        self.apply_geometry(&geometry)
     }
 }
 

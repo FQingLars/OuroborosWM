@@ -106,7 +106,7 @@ impl State {
             state.margin,
         );
         self.set_layer_attributes(object, &namespace, &output_name, state);
-        if let Err(error) = self.workspace.tree.set_rect(object, rect) {
+        if let Err(error) = self.workspace.apply_geometry_proposal(object, rect) {
             eprintln!("cannot place layer surface: {error}");
         }
         if let Err(error) = self.workspace.tree.set_z(object, layer_z(state.layer)) {
