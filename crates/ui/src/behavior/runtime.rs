@@ -723,7 +723,7 @@ impl BehaviorRuntime {
         id: ObjectId,
         width: f32,
         height: f32,
-    ) -> Option<Result<Vec<UiDrawCommand>, String>> {
+    ) -> Option<Result<DrawList, String>> {
         let runtime = self.runtime.as_ref()?;
         let function = self.draw_for(inspector, id)?;
         let self_table = self

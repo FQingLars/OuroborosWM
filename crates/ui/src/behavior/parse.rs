@@ -327,7 +327,7 @@ pub(super) fn parse_effects(table: &Table) -> Result<Vec<EffectIntent>, ConfigEr
 pub(crate) fn parse_draw_commands(
     materials: &[UiMaterial],
     value: Value,
-) -> Result<Vec<UiDrawCommand>, String> {
+) -> Result<DrawList, String> {
     let table = match value {
         Value::Table(table) => table,
         other => {
@@ -338,7 +338,7 @@ pub(crate) fn parse_draw_commands(
         }
     };
 
-    let mut commands = Vec::new();
+    let mut commands = DrawList::new();
     if table
         .contains_key("rect")
         .map_err(|error| error.to_string())?

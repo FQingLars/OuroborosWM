@@ -10,7 +10,8 @@ use ouroboroswm_style::{
 };
 use serde_json::Value;
 
-use crate::{UiError, UiStyleRule, UiVariable};
+use crate::{UiError, UiVariable};
+use ouroboroswm_ui_ir::StyleSheetSpec;
 
 /// Per-object selector metadata supplied by `wm.spawn`.
 #[derive(Clone, Debug, Default)]
@@ -31,7 +32,7 @@ impl StyleRuntime {
     /// Builds a runtime from every registered type schema and the declared rules.
     pub fn new(
         registry: &ouroboroswm_inspect::TypeRegistry,
-        rules: &[UiStyleRule],
+        styles: &StyleSheetSpec,
         variables: &[UiVariable],
         meta: HashMap<ObjectId, StyleMeta>,
     ) -> Result<Self, UiError> {
@@ -47,8 +48,8 @@ impl StyleRuntime {
                 }
             }
         }
-        for rule in rules {
-            for (property, _) in &rule.declarations {
+        for rule in styles.rules() {
+            for property in rule.declarations.keys() {
                 if !properties.contains(property) {
                     properties.register(PropertyDefinition::new(
                         property.clone(),
@@ -62,8 +63,14 @@ impl StyleRuntime {
         let mut engine = StyleEngine::new().with_registry(properties);
         for layer in Layer::ALL {
             let mut sheet = StyleSheet::new();
-            for rule in rules.iter().filter(|rule| rule.layer == layer) {
-                sheet.push(Rule::new(rule.selector.clone(), rule.declarations.clone()));
+            for rule in styles.rules().iter().filter(|rule| rule.layer == layer) {
+                sheet.push(Rule::new(
+                    rule.selector.clone(),
+                    rule.declarations
+                        .iter()
+                        .map(|(name, value)| (name.clone(), value.clone()))
+                        .collect(),
+                ));
             }
             engine.set_sheet(layer, sheet);
         }

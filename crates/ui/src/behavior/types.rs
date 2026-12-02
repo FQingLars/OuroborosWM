@@ -203,42 +203,7 @@ pub(crate) struct UiMaterialSpec {
     pub parameters: Vec<String>,
 }
 
-/// One custom draw command returned by a Lua `draw` function.
-///
-/// Coordinates are relative to the object's top-left corner.
-#[derive(Clone, Debug, PartialEq)]
-pub enum UiDrawCommand {
-    Rect {
-        rect: Rect,
-        color: String,
-        material: Option<String>,
-        /// Optional per-command parameters; style-level `shader` is used when
-        /// this is absent. Both fill the same eight shader slots.
-        params: Option<[f32; 8]>,
-        z: i32,
-    },
-    Text {
-        origin: Point,
-        text: String,
-        size: f32,
-        color: String,
-        material: Option<String>,
-        z: i32,
-    },
-    /// The object's own client surface (window/popup texture).
-    Surface { rect: Rect, tint: String, z: i32 },
-    /// A `wm.image` asset drawn inside the object, tinted by `tint`.
-    ///
-    /// The name is resolved by the scene builder against the workspace image
-    /// map, so an undeclared or failed image is skipped with one log line
-    /// instead of failing the whole object's draw.
-    Image {
-        name: String,
-        rect: Rect,
-        tint: String,
-        z: i32,
-    },
-}
+pub use ouroboroswm_ui_ir::{DrawList, DrawOp as UiDrawCommand};
 
 /// Functions attached to a type or overridden by one object.
 #[derive(Default)]

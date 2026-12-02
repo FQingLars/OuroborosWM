@@ -395,7 +395,7 @@ fn push_ui_commands(
     origin: Rect,
     surface: Rect,
     z: i32,
-    commands: &[UiDrawCommand],
+    commands: &DrawList,
     assets: &SceneAssets<'_>,
     style: &ComputedStyle,
     window: Option<&WindowDraw>,
@@ -405,7 +405,7 @@ fn push_ui_commands(
 ) {
     let base = 10 + z.saturating_mul(4);
     let shader_scale = assets.shader_scale(style);
-    for command in commands {
+    for command in commands.ops() {
         match command {
             UiDrawCommand::Rect {
                 rect,

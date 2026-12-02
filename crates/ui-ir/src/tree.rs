@@ -17,6 +17,8 @@ use crate::StableKey;
 pub struct NodeSpec {
     /// Durable identity.
     pub key: StableKey,
+    /// Optional display name used by the inspector and persistence.
+    pub name: Option<String>,
     /// Registered object type name.
     pub type_name: String,
     /// Parent key, `None` for a root.
@@ -41,6 +43,7 @@ impl NodeSpec {
     pub fn new(key: StableKey, type_name: impl Into<String>) -> Self {
         Self {
             key,
+            name: None,
             type_name: type_name.into(),
             parent: None,
             rect: None,

@@ -123,8 +123,12 @@ Cargo workspace. Не сваливай всё в один crate, но и не п
   применение возвращённых rect'ов. Без алгоритмов раскладки и валидации в Rust.
 - `ui-ir` — типизированный контракт декларативного UI: `StableKey`, `TreeSpec`,
   `StyleSheetSpec`, `EffectBatch`, `GeometryProposal`, `DrawList`, `Validator`.
-  Без Lua, Vulkan и Wayland; только данные и валидация. Архитектурные инварианты
-  и миграция — в `ARCHITECTURE.md`; не обходи валидатор новыми исключениями.
+  Без Lua, Vulkan и Wayland; только данные и валидация. Это единственный IR:
+  `UiConfig` собирает его, `Validator` принимает целиком, apply читает только
+  validated tree/styles, а draw-команды приходят как `DrawList`. Не заводи
+  параллельные `UiNode`/`UiStyleRule`/`Vec<DrawCommand>`-структуры.
+  Архитектурные инварианты и миграция — в `ARCHITECTURE.md`; не обходи
+  валидатор новыми исключениями.
 - `ui` — Lua-мост декларативных типов/дерева/стилей: `wm.type`, `wm.spawn`,
   `wm.style`, `...ui()`, построение `StyleRuntime`. Не рендерит и не считает layout.
 - `shell` — панель, иконки, рамки, виджеты, оверлей инспектора.

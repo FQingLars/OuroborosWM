@@ -26,9 +26,9 @@ use ouroboroswm_style::{
     ComputedStyle, Layer, PropertyDefinition, Rule, Selector, StyleEngine, StyleSheet,
 };
 use ouroboroswm_ui::{
-    ActionTarget, BehaviorOutcome, BehaviorRuntime, EffectIntent, EventKind, GestureInput, KeyMods,
-    Presentation, SessionAction, StyleMeta, StyleRuntime, UiConfig, UiDrawCommand, UiImage,
-    WindowAction,
+    ActionTarget, BehaviorOutcome, BehaviorRuntime, DrawList, EffectIntent, EventKind,
+    GestureInput, KeyMods, Presentation, SessionAction, StyleMeta, StyleRuntime, UiConfig,
+    UiDrawCommand, UiImage, WindowAction,
 };
 use ouroboroswm_ui_ir::{
     Effect, EffectBatch, GeometryBatch, GeometryProposal, NodeSpec, StableKey, TreeSpec, Validator,

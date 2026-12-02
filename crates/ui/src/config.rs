@@ -24,30 +24,6 @@ use crate::desktop::AppIndex;
 use crate::session::{SessionAction, SessionQueue};
 use crate::{BehaviorRuntime, StyleMeta, StyleRuntime, UiError};
 
-/// One object declared by `wm.spawn`.
-#[derive(Clone, Debug)]
-pub struct UiNode {
-    /// Durable declaration key, returned by `wm.spawn`.
-    pub key: StableKey,
-    pub parent: Option<StableKey>,
-    pub type_name: String,
-    pub name: Option<String>,
-    pub rect: Rect,
-    pub z: i32,
-    pub visible: bool,
-    pub attributes: BTreeMap<String, JsonValue>,
-    pub classes: Vec<String>,
-    pub states: Vec<String>,
-}
-
-/// One rule declared by `wm.style`.
-#[derive(Clone, Debug)]
-pub struct UiStyleRule {
-    pub layer: Layer,
-    pub selector: Selector,
-    pub declarations: Vec<(String, JsonValue)>,
-}
-
 /// One variable declared by `wm.variable`.
 #[derive(Clone, Debug)]
 pub struct UiVariable {
@@ -110,8 +86,7 @@ pub fn builtin_image_bytes(name: &str) -> Option<&'static [u8]> {
 pub struct UiConfig {
     runtime: ConfigRuntime,
     types: Vec<ObjectType>,
-    pub nodes: Vec<UiNode>,
-    rules: Vec<UiStyleRule>,
+    change_set: ChangeSet,
     variables: Vec<UiVariable>,
     type_behaviors: BehaviorMap,
     behaviors: BehaviorMap,
@@ -135,10 +110,10 @@ enum UiEvent {
         behavior: BehaviorOverride,
     },
     Spawn {
-        node: UiNode,
+        node: NodeSpec,
         behavior: BehaviorOverride,
     },
-    Style(UiStyleRule),
+    Style(StyleRuleSpec),
     Variable(UiVariable),
     Material(UiMaterialSpec),
     Behavior {
@@ -174,10 +149,10 @@ pub struct AppliedUi {
 struct UiBuilder {
     types: Vec<ObjectType>,
     type_names: HashSet<String>,
-    nodes: Vec<UiNode>,
+    tree: TreeSpec,
     node_keys: HashSet<StableKey>,
     names: HashSet<String>,
-    rules: Vec<UiStyleRule>,
+    styles: StyleSheetSpec,
     variables: Vec<UiVariable>,
     type_behaviors: BehaviorMap,
     behaviors: BehaviorMap,
@@ -245,9 +220,9 @@ impl UiBuilder {
                 if has_functions(&behavior) {
                     self.node_behaviors.insert(node.key.clone(), behavior);
                 }
-                self.nodes.push(node);
+                self.tree.push(node);
             }
-            UiEvent::Style(rule) => self.rules.push(rule),
+            UiEvent::Style(rule) => self.styles.push(rule),
             UiEvent::Variable(variable) => self.variables.push(variable),
             UiEvent::Material(spec) => {
                 if spec.name.trim().is_empty() {
@@ -400,8 +375,11 @@ impl UiConfig {
         Ok(Self {
             runtime,
             types: builder.types,
-            nodes: builder.nodes,
-            rules: builder.rules,
+            change_set: ChangeSet {
+                tree: builder.tree,
+                styles: builder.styles,
+                ..ChangeSet::default()
+            },
             variables: builder.variables,
             type_behaviors: builder.type_behaviors,
             behaviors: builder.behaviors,
@@ -427,13 +405,25 @@ impl UiConfig {
         &self.images
     }
 
+    /// Declarations in the canonical `ui-ir` tree.
+    #[must_use]
+    pub fn nodes(&self) -> &[NodeSpec] {
+        self.change_set.tree.nodes()
+    }
+
+    /// The complete unvalidated IR document produced by the loader.
+    #[must_use]
+    pub fn change_set(&self) -> &ChangeSet {
+        &self.change_set
+    }
+
     /// Whether the source declared no types, objects, rules, variables,
     /// materials, behavior functions, commands or session actions.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.types.is_empty()
-            && self.nodes.is_empty()
-            && self.rules.is_empty()
+            && self.change_set.tree.is_empty()
+            && self.change_set.styles.is_empty()
             && self.variables.is_empty()
             && self.type_behaviors.is_empty()
             && self.behaviors.is_empty()
@@ -459,8 +449,7 @@ impl UiConfig {
         let Self {
             runtime,
             types,
-            nodes,
-            rules,
+            change_set,
             variables,
             mut type_behaviors,
             behaviors,
@@ -488,7 +477,10 @@ impl UiConfig {
             }
         }
 
-        validate_declarations(&nodes, &rules, shell.inspector().registry().clone())?;
+        let validator = Validator::new(shell.inspector().registry().clone())?;
+        let validated = validator.validate_change_set(change_set)?;
+        let change = validated.into_inner();
+        let nodes = change.tree.nodes();
 
         let mut by_name = HashMap::new();
         let mut meta = HashMap::new();
@@ -496,7 +488,7 @@ impl UiConfig {
         let mut declarations = HashMap::new();
         let mut applied_nodes = Vec::with_capacity(nodes.len());
 
-        for node in &nodes {
+        for node in nodes {
             let type_id = shell.inspector().registry().id_by_name(&node.type_name)?;
             let parent = match &node.parent {
                 Some(key) => {
@@ -510,7 +502,7 @@ impl UiConfig {
                 }
                 None => Some(root),
             };
-            let id = shell.spawn(tree, type_id, parent, node.rect)?;
+            let id = shell.spawn(tree, type_id, parent, node.rect.unwrap_or_default())?;
             {
                 let inspector = shell.inspector_mut();
                 for (name, value) in &node.attributes {
@@ -541,7 +533,12 @@ impl UiConfig {
             );
         }
 
-        let mut styles = StyleRuntime::new(shell.inspector().registry(), &rules, &variables, meta)?;
+        let mut styles = StyleRuntime::new(
+            shell.inspector().registry(),
+            &change.styles,
+            &variables,
+            meta,
+        )?;
         styles.compute(tree, shell.inspector_mut())?;
 
         Ok(AppliedUi {
@@ -561,50 +558,6 @@ impl UiConfig {
             images,
         })
     }
-}
-
-/// Validates the declarative tree and style sheet before any runtime object is
-/// created. The declaration key is only an ordering handle inside `UiBuilder`;
-/// the IR uses stable names (or `decl:<key>` for unnamed nodes).
-fn validate_declarations(
-    nodes: &[UiNode],
-    rules: &[UiStyleRule],
-    registry: ouroboroswm_inspect::TypeRegistry,
-) -> Result<(), UiError> {
-    let mut tree = TreeSpec::new();
-    for node in nodes {
-        tree.push(NodeSpec {
-            key: node.key.clone(),
-            type_name: node.type_name.clone(),
-            parent: node.parent.clone(),
-            rect: Some(node.rect),
-            attributes: node.attributes.clone(),
-            classes: node.classes.clone(),
-            states: node.states.clone(),
-            z: node.z,
-            visible: node.visible,
-        });
-    }
-
-    let mut styles = StyleSheetSpec::new();
-    for rule in rules {
-        let mut declarations = BTreeMap::new();
-        for (name, value) in &rule.declarations {
-            declarations.insert(name.clone(), value.clone());
-        }
-        styles.push(StyleRuleSpec {
-            layer: rule.layer,
-            selector: rule.selector.clone(),
-            declarations,
-        });
-    }
-
-    Validator::new(registry)?.validate_change_set(ChangeSet {
-        tree,
-        styles,
-        ..ChangeSet::default()
-    })?;
-    Ok(())
 }
 
 fn install(
@@ -1110,7 +1063,7 @@ fn spawn_node(
     let name = props.get::<Option<String>>("name")?;
     let key = StableKey::new(
         name.clone()
-            .unwrap_or_else(|| format!("decl:{}", builder.nodes.len() + 1)),
+            .unwrap_or_else(|| format!("decl:{}", builder.tree.len() + 1)),
     )
     .map_err(|error| lua_error(error.to_string()))?;
 
@@ -1137,12 +1090,12 @@ fn spawn_node(
     let visible = props.get::<Option<bool>>("visible")?.unwrap_or(true);
 
     let behavior = parse_behavior(lua, &props, false)?;
-    let node = UiNode {
+    let node = NodeSpec {
         key: key.clone(),
+        name,
         parent,
         type_name,
-        name,
-        rect: Rect::new(x as f32, y as f32, width as f32, height as f32),
+        rect: Some(Rect::new(x as f32, y as f32, width as f32, height as f32)),
         z,
         visible,
         attributes,
@@ -1163,7 +1116,7 @@ fn add_style(
     let selector = Selector::parse(selector)
         .map_err(|error| lua_error(format!("invalid selector: {error}")))?;
 
-    let mut values = Vec::new();
+    let mut values = BTreeMap::new();
     for pair in declarations.pairs::<String, Value>() {
         let (property, value) = pair?;
         if property.trim().is_empty() {
@@ -1171,10 +1124,10 @@ fn add_style(
         }
         let value =
             ConfigRuntime::value_to_json(value).map_err(|error| lua_error(error.to_string()))?;
-        values.push((property, value));
+        values.insert(property, value);
     }
 
-    builder.apply(UiEvent::Style(UiStyleRule {
+    builder.apply(UiEvent::Style(StyleRuleSpec {
         layer,
         selector,
         declarations: values,

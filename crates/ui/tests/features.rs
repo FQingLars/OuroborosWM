@@ -396,9 +396,10 @@ fn probe_texts(
         )
         .expect("probe declares draw")
         .expect("draw returns commands")
-        .into_iter()
+        .ops()
+        .iter()
         .filter_map(|command| match command {
-            UiDrawCommand::Text { text, .. } => Some(text),
+            UiDrawCommand::Text { text, .. } => Some(text.clone()),
             _ => None,
         })
         .collect()

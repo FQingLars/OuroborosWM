@@ -17,8 +17,8 @@ pub enum DrawOp {
         color: String,
         /// Optional named custom material.
         material: Option<String>,
-        /// Shader parameters.
-        params: [f32; 8],
+        /// Shader parameters, or `None` to fall back to the style.
+        params: Option<[f32; 8]>,
         /// Stacking order.
         z: i32,
     },

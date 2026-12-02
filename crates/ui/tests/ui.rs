@@ -80,10 +80,10 @@ const UI_SOURCE: &str = r##"
 fn loads_and_applies_types_nodes_and_styles() {
     let config = UiConfig::load(UI_SOURCE).unwrap();
     assert!(!config.is_empty());
-    assert_eq!(config.nodes.len(), 2);
-    assert_eq!(config.nodes[0].key.as_str(), "panel");
+    assert_eq!(config.nodes().len(), 2);
+    assert_eq!(config.nodes()[0].key.as_str(), "panel");
     assert_eq!(
-        config.nodes[1].parent,
+        config.nodes()[1].parent,
         Some(StableKey::new("panel").unwrap())
     );
 
@@ -169,7 +169,7 @@ fn rejects_bad_types_and_forward_parents() {
 #[test]
 fn default_config_declares_the_shell_ui() {
     let config = UiConfig::load(include_str!("../../../assets/default.lua")).unwrap();
-    assert_eq!(config.nodes.len(), 11);
+    assert_eq!(config.nodes().len(), 11);
 
     let (mut tree, mut shell, root) = tree_and_shell();
     let applied = config.apply(&mut tree, &mut shell, root).unwrap();
@@ -249,7 +249,7 @@ fn default_clock_formats_time_from_the_timer_event() {
         .expect("clock declares on_timer");
     assert!(outcome.errors.is_empty());
 
-    let text = applied
+    let commands = applied
         .behavior
         .draw(
             &tree,
@@ -261,8 +261,10 @@ fn default_clock_formats_time_from_the_timer_event() {
             100.0,
         )
         .expect("clock declares draw")
-        .expect("draw returns commands")
-        .into_iter()
+        .expect("draw returns commands");
+    let text = commands
+        .ops()
+        .iter()
         .find_map(|command| match command {
             UiDrawCommand::Text { text, .. } => Some(text),
             _ => None,
@@ -375,8 +377,8 @@ fn type_draw_returns_local_commands_and_bad_commands_isolate() {
         )
         .unwrap()
         .unwrap();
-    assert!(matches!(commands[0], UiDrawCommand::Rect { .. }));
-    assert!(matches!(commands[1], UiDrawCommand::Text { .. }));
+    assert!(matches!(commands.ops()[0], UiDrawCommand::Rect { .. }));
+    assert!(matches!(commands.ops()[1], UiDrawCommand::Text { .. }));
 
     let bad = r##"
         function ui()
@@ -478,7 +480,7 @@ fn builtin_window_behavior_controls_open_draw_and_keys() {
         )
         .unwrap()
         .unwrap();
-    assert!(matches!(commands[0], UiDrawCommand::Surface { .. }));
+    assert!(matches!(commands.ops()[0], UiDrawCommand::Surface { .. }));
 
     let keyed = applied.behavior.dispatch_with_mods(
         &tree,
@@ -1080,7 +1082,7 @@ fn draw_image_commands_validate_rect_tint_and_name() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        commands[0],
+        commands.ops()[0].clone(),
         UiDrawCommand::Image {
             name: "icon-terminal".to_owned(),
             rect: Rect::new(2.0, 3.0, 16.0, 16.0),
@@ -1089,7 +1091,7 @@ fn draw_image_commands_validate_rect_tint_and_name() {
         }
     );
     assert!(matches!(
-        &commands[1],
+        &commands.ops()[1],
         UiDrawCommand::Image { name, tint, z, .. }
             if name == "icon-files" && tint == "#ff0000" && *z == 0
     ));

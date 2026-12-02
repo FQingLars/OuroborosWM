@@ -311,6 +311,7 @@ impl Workspace {
         let root = self.tree.object(self.root)?;
         tree.push(NodeSpec {
             key: StableKey::new("root")?,
+            name: None,
             type_name: "root".to_owned(),
             parent: None,
             rect: Some(root.rect()),
@@ -331,6 +332,7 @@ impl Workspace {
                 .transpose()?;
             tree.push(NodeSpec {
                 key: self.effect_key(object)?,
+                name: None,
                 type_name: self.object_type_name(object),
                 parent,
                 rect: Some(node.rect()),
