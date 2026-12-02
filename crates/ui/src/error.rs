@@ -13,6 +13,8 @@ pub enum UiError {
     Shell(#[from] ouroboroswm_shell::ShellError),
     #[error(transparent)]
     Tree(#[from] ouroboroswm_core::TreeError),
+    #[error(transparent)]
+    Ir(#[from] ouroboroswm_ui_ir::IrError),
     #[error("Lua error: {0}")]
     Lua(#[from] mlua::Error),
     #[error("{0}")]

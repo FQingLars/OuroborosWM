@@ -9,8 +9,11 @@ use mlua::{Table, Value};
 use ouroboroswm_config::ConfigRuntime;
 use ouroboroswm_core::{ObjectId, ObjectTree, Rect};
 use ouroboroswm_inspect::{AttributeDef, AttributeKind, ObjectType};
-use ouroboroswm_shell::Shell;
+use ouroboroswm_shell::{Shell, with_visual_attributes};
 use ouroboroswm_style::{Layer, Selector};
+use ouroboroswm_ui_ir::{
+    ChangeSet, NodeSpec, StableKey, StyleRuleSpec, StyleSheetSpec, TreeSpec, Validator,
+};
 use serde_json::Value as JsonValue;
 
 use crate::behavior::{
@@ -209,7 +212,10 @@ impl UiBuilder {
                         )));
                     }
                 }
-                self.types.push(ObjectType::new(name.clone(), attributes));
+                self.types.push(with_visual_attributes(ObjectType::new(
+                    name.clone(),
+                    attributes,
+                )));
                 if has_functions(&behavior) {
                     self.type_behaviors.insert(name, behavior);
                 }
@@ -460,6 +466,8 @@ impl UiConfig {
             }
         }
 
+        validate_declarations(&nodes, &rules, shell.inspector().registry().clone())?;
+
         {
             let registry = shell.inspector().registry();
             for node in &nodes {
@@ -541,6 +549,72 @@ impl UiConfig {
             images,
         })
     }
+}
+
+/// Validates the declarative tree and style sheet before any runtime object is
+/// created. The declaration key is only an ordering handle inside `UiBuilder`;
+/// the IR uses stable names (or `decl:<key>` for unnamed nodes).
+fn validate_declarations(
+    nodes: &[UiNode],
+    rules: &[UiStyleRule],
+    registry: ouroboroswm_inspect::TypeRegistry,
+) -> Result<(), UiError> {
+    let mut keys = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let key = node
+            .name
+            .clone()
+            .unwrap_or_else(|| format!("decl:{}", node.key));
+        keys.push(StableKey::new(key)?);
+    }
+
+    let mut tree = TreeSpec::new();
+    for (node, key) in nodes.iter().zip(keys.iter()) {
+        let parent = match node.parent {
+            Some(declaration) => {
+                let index = usize::try_from(declaration.saturating_sub(1))
+                    .map_err(|_| UiError::Invalid("declaration parent is out of range".into()))?;
+                let parent = keys.get(index).ok_or_else(|| {
+                    UiError::Invalid(format!(
+                        "declaration `{key}` references a parent that was not declared earlier"
+                    ))
+                })?;
+                Some(parent.clone())
+            }
+            None => None,
+        };
+        tree.push(NodeSpec {
+            key: key.clone(),
+            type_name: node.type_name.clone(),
+            parent,
+            rect: Some(node.rect),
+            attributes: node.attributes.clone(),
+            classes: node.classes.clone(),
+            states: node.states.clone(),
+            z: node.z,
+            visible: node.visible,
+        });
+    }
+
+    let mut styles = StyleSheetSpec::new();
+    for rule in rules {
+        let mut declarations = BTreeMap::new();
+        for (name, value) in &rule.declarations {
+            declarations.insert(name.clone(), value.clone());
+        }
+        styles.push(StyleRuleSpec {
+            layer: rule.layer,
+            selector: rule.selector.clone(),
+            declarations,
+        });
+    }
+
+    Validator::new(registry)?.validate_change_set(ChangeSet {
+        tree,
+        styles,
+        ..ChangeSet::default()
+    })?;
+    Ok(())
 }
 
 fn install(
@@ -886,6 +960,7 @@ fn parse_attribute(item: &Table) -> mlua::Result<AttributeDef> {
         "color" => AttributeKind::Color,
         "list" => AttributeKind::List,
         "map" => AttributeKind::Map,
+        "structured" => AttributeKind::Structured,
         "asset" => AttributeKind::Asset,
         "enum" => {
             let values: Option<Table> = item.get("values")?;
@@ -932,7 +1007,7 @@ fn default_for(kind: &AttributeKind) -> JsonValue {
         AttributeKind::String | AttributeKind::Asset => JsonValue::from(""),
         AttributeKind::Color => JsonValue::from("#000000"),
         AttributeKind::Enum(values) => JsonValue::from(values.first().cloned().unwrap_or_default()),
-        AttributeKind::List => JsonValue::Array(Vec::new()),
+        AttributeKind::List | AttributeKind::Structured => JsonValue::Array(Vec::new()),
         AttributeKind::Map => JsonValue::Object(serde_json::Map::new()),
     }
 }

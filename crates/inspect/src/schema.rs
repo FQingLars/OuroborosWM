@@ -23,6 +23,10 @@ pub enum AttributeKind {
     Enum(Vec<String>),
     List,
     Map,
+    /// JSON array or object. Used by union-shaped visual properties such as
+    /// `background_gradient` (list or `{from,to}`) and `content_inset`
+    /// (map or four-element array).
+    Structured,
     /// A path/identifier of an asset from the configuration whitelist.
     Asset,
 }
@@ -38,6 +42,7 @@ impl fmt::Display for AttributeKind {
             Self::Enum(_) => "enum",
             Self::List => "list",
             Self::Map => "map",
+            Self::Structured => "structured",
             Self::Asset => "asset",
         };
         f.write_str(name)
@@ -66,6 +71,11 @@ impl AttributeKind {
             Self::Enum(allowed) => validate_enum(allowed, value),
             Self::List => check(value.is_array(), "array", value),
             Self::Map => check(value.is_object(), "object", value),
+            Self::Structured => check(
+                value.is_array() || value.is_object(),
+                "array or object",
+                value,
+            ),
         }
     }
 }

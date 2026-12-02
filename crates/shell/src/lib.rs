@@ -13,5 +13,5 @@ pub use error::ShellError;
 pub use shell::Shell;
 pub use types::{
     BUTTON_TYPE, FRAME_TYPE, ICON_TYPE, INSPECTOR_TYPE, LAYER_TYPE, PANEL_TYPE, POPUP_TYPE,
-    ShellTypes, TEXT_TYPE, WINDOW_TYPE,
+    ShellTypes, TEXT_TYPE, WINDOW_TYPE, with_visual_attributes,
 };

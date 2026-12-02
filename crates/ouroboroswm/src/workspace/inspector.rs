@@ -592,7 +592,8 @@ impl Workspace {
             | AttributeKind::Float
             | AttributeKind::Asset
             | AttributeKind::List
-            | AttributeKind::Map => {
+            | AttributeKind::Map
+            | AttributeKind::Structured => {
                 return self.begin_inspector_edit(object, &name, &current);
             }
         };
@@ -1080,6 +1081,15 @@ pub(crate) fn parse_edit_value(
                 Ok(value)
             } else {
                 Err("expected a JSON object".to_owned())
+            }
+        }
+        AttributeKind::Structured => {
+            let value: serde_json::Value = serde_json::from_str(buffer)
+                .map_err(|error| format!("expected a JSON array or object: {error}"))?;
+            if value.is_array() || value.is_object() {
+                Ok(value)
+            } else {
+                Err("expected a JSON array or object".to_owned())
             }
         }
         _ => Err("this attribute is not text editable".to_owned()),

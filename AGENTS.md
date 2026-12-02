@@ -349,10 +349,19 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   и `background_image` не масштабируются. Всё это только generic-renderer:
   объект с собственным `draw` рисует градиент/тень сам (в `default.lua` — полосы
   для taskbar/launcher и offset-quad для окон).
+- **Визуальные свойства — только через схему.** `ShellTypes::with_visual_attributes`
+  добавляет общий набор (`background`, градиент, тень, image/fit, opacity,
+  `material`, `shader`, `shader_scale`) всем built-in типам, а `wm.type`
+  применяет его к Lua-типам. `AttributeKind::Structured` принимает JSON-массив
+  **или** объект (`background_gradient`, `shadow_offset`, `content_inset`).
+  `ui-ir::Validator` проверяет `wm.spawn`/`wm.style` до мутации дерева:
+  неизвестный тип/атрибут/свойство/значение — ошибка загрузки. Не добавляй
+  style-only свойства и не обходи валидатор; новое визуальное свойство — запись
+  в общей схеме, после чего оно доступно инспектору.
 - **Computed пишется только в схему.** `StyleRuntime::compute` кладёт в
-  `Inspector::set_computed` лишь свойства, объявленные в схеме типа; style-only
-  свойства остаются в `StyleRuntime::effective` для рендера. `set_computed`
-  отвергает неизвестные атрибуты — не обходи это фильтр.
+  `Inspector::set_computed` лишь свойства, объявленные в схеме типа.
+  `set_computed` отвергает неизвестные атрибуты — не обходи этот фильтр и не
+  используй его как публичный API правки стилей.
 - **Inline-правки выше слоя `User`.** `StyleEngine::set_inline` ранжируется выше
   `User`; после правки пересчитывай каскад и не сохраняй computed. Перед
   перезаписью computed вызывай `clear_computed`, иначе останутся старые значения.

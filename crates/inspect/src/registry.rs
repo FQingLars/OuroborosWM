@@ -9,7 +9,7 @@ use crate::{AttributeDef, InspectError, ObjectType, TypeId};
 /// second registration with an existing name fails without changing the
 /// registry. Types are never removed, so ids stay valid for the registry's
 /// lifetime.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct TypeRegistry {
     types: HashMap<TypeId, ObjectType>,
     by_name: HashMap<String, TypeId>,

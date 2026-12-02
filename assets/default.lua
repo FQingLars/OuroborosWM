@@ -2759,7 +2759,12 @@ function ui()
     -- vignette over the builtin wallpaper, and it gives empty desktop clicks a
     -- target so "click outside" can dismiss the launcher. It is not a
     -- privileged layer: the same object API and hit-testing apply.
-    wm.type("desktop", { attributes = {} })
+    wm.type("desktop", {
+        attributes = {
+            { name = "shader_scale", kind = "float", default = 0.5 },
+            { name = "shader", kind = "map", default = {} },
+        },
+    })
     wm.spawn("desktop", nil, {
         name = "desktop",
         z = -2500,

@@ -48,7 +48,49 @@ impl ShellTypes {
             ObjectType::new(POPUP_TYPE, popup_attributes()),
             ObjectType::new(LAYER_TYPE, layer_attributes()),
         ]
+        .map(with_visual_attributes)
     }
+}
+
+/// Visual properties shared by every scene object. They are appended to
+/// built-in and Lua-defined types so the cascade, inspector and renderer use
+/// one schema instead of style-only keys.
+pub fn with_visual_attributes(mut object_type: ObjectType) -> ObjectType {
+    for attribute in visual_attributes() {
+        if !object_type
+            .attributes
+            .iter()
+            .any(|existing| existing.name == attribute.name)
+        {
+            object_type.attributes.push(attribute);
+        }
+    }
+    object_type
+}
+
+fn visual_attributes() -> Vec<AttributeDef> {
+    vec![
+        color("background", "#00000000"),
+        color("border_color", "#00000000"),
+        number("border_width", 0.0),
+        AttributeDef::new("background_gradient", AttributeKind::Structured, json!([])),
+        color("shadow", "#00000000"),
+        AttributeDef::new(
+            "shadow_offset",
+            AttributeKind::Structured,
+            json!([0.0, 4.0]),
+        ),
+        text("background_image", ""),
+        AttributeDef::new(
+            "background_fit",
+            AttributeKind::Enum(vec!["stretch".into(), "contain".into(), "tile".into()]),
+            json!("stretch"),
+        ),
+        number("opacity", 1.0),
+        text("material", ""),
+        AttributeDef::new("shader", AttributeKind::Map, json!({})),
+        number("shader_scale", 0.5),
+    ]
 }
 
 fn color(name: &str, default: &str) -> AttributeDef {
@@ -71,10 +113,6 @@ fn integer(name: &str, default: i64) -> AttributeDef {
     AttributeDef::new(name, AttributeKind::Int, json!(default))
 }
 
-fn map(name: &str, default: serde_json::Value) -> AttributeDef {
-    AttributeDef::new(name, AttributeKind::Map, default)
-}
-
 fn window_attributes() -> Vec<AttributeDef> {
     vec![
         text("title", ""),
@@ -90,7 +128,7 @@ fn window_attributes() -> Vec<AttributeDef> {
         number("focus_width", 2.0),
         number("resize_grip", 16.0),
         number("opacity", 1.0),
-        map("content_inset", json!({})),
+        AttributeDef::new("content_inset", AttributeKind::Structured, json!({})),
         integer("workspace", 1),
         flag("minimized", false),
         flag("maximized", false),

@@ -15,6 +15,7 @@ ouroboroswm-config = { path = "crates/config" }
 ouroboroswm-renderer = { path = "crates/renderer" }
 ouroboroswm-shell = { path = "crates/shell" }
 ouroboroswm-ui = { path = "crates/ui" }
+ouroboroswm-ui-ir = { path = "crates/ui-ir" }
 ouroboroswm-backend-drm = { path = "crates/backend-drm" }
 
 serde = { version = "1.0", features = ["derive"] }

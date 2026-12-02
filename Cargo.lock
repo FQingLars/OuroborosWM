@@ -2373,6 +2373,7 @@ dependencies = [
  "ouroboroswm-inspect",
  "ouroboroswm-shell",
  "ouroboroswm-style",
+ "ouroboroswm-ui-ir",
  "serde_json",
  "thiserror 2.0.21",
 ]

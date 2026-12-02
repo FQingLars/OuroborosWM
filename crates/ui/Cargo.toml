@@ -9,6 +9,7 @@ ouroboroswm-config.workspace = true
 ouroboroswm-core.workspace = true
 ouroboroswm-inspect.workspace = true
 ouroboroswm-shell.workspace = true
+ouroboroswm-ui-ir.workspace = true
 ouroboroswm-style.workspace = true
 chrono.workspace = true
 image = { version = "0.25", default-features = false, features = ["png"] }

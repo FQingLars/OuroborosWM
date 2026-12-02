@@ -164,13 +164,12 @@ begin → validate → prepare → commit → reconcile
 | Исключение | Правило удаления |
 | --- | --- |
 | `wm.spawn` возвращает declaration key, возможна коллизия с `ObjectId` | Перевести на `StableKey`/`resolve_object` и удалить числовой key |
-| `wm.style` принимает свободные таблицы, style-only свойства (`shader`, `background_image`) | Каждое свойство — в схеме типа; неизвестное — ошибка |
 | `set_computed` доступен как обход каскада | Оставить только внутреннему style engine |
 | Геометрию меняют layout, actions, drag, restore, fullscreen | Один `GeometryProposal`-путь |
 | Handler outcome — ad-hoc таблица `{consume,capture,set,rect,...}` | `EffectBatch` + typed outcome |
 | `wm.behavior` заменяет поведение целиком | Явный merge с версионированием |
 | `Workspace` ~2k строк, `behavior.rs` ~1.9k, `default.lua` ~3.2k | Разрезать по ответственности после IR-адаптера |
-| Инспектор не видит style-only и производные поля | Computed/source только через публичный API |
+| IR-адаптер пока валидирует `spawn/style`, но legacy pre-validation и ad-hoc эффекты ещё рядом | Удалить legacy-путь после перевода handlers на `EffectBatch` |
 
 ## 10. План миграции
 

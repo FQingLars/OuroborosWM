@@ -93,6 +93,23 @@ fn unknown_attribute_fails_before_mutating_the_tree() {
 }
 
 #[test]
+fn unknown_style_property_fails_before_mutating_the_tree() {
+    let source = r#"
+        function ui()
+            wm.spawn("panel", nil, {
+                name = "panel",
+                rect = { x = 0, y = 0, width = 10, height = 10 },
+            })
+            wm.style("theme", ".panel", { no_such_style_property = 1 })
+        end
+    "#;
+    let config = UiConfig::load(source).unwrap();
+    let (mut tree, mut shell, root) = tree_and_shell();
+    assert!(config.apply(&mut tree, &mut shell, root).is_err());
+    assert_eq!(tree.len(), 1);
+}
+
+#[test]
 fn rejects_bad_types_and_forward_parents() {
     for source in [
         r#"function ui() wm.type("x", { attributes = { { name = "a", kind = "enum" } } }) end"#,
