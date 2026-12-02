@@ -1385,9 +1385,15 @@ fn builtin_material_shaders_are_embedded_and_validated() {
                 fragment = "builtin:sea.frag",
                 parameters = { "speed", "scale", "foam" },
             })
+            wm.material("wake", {
+                vertex = "builtin:wake.vert",
+                fragment = "builtin:wake.frag",
+                parameters = { "prev_x", "prev_y", "cur_x", "cur_y" },
+            })
         end
     "#;
     let config = UiConfig::load(source).unwrap();
+    assert_eq!(config.materials().len(), 2);
     let material = &config.materials()[0];
     assert_eq!(material.name, "sea");
     assert_eq!(material.parameters, ["speed", "scale", "foam"]);
@@ -1396,6 +1402,10 @@ fn builtin_material_shaders_are_embedded_and_validated() {
         material.fragment_spv.get(..4),
         Some([3, 2, 35, 7].as_slice())
     );
+    let wake = &config.materials()[1];
+    assert_eq!(wake.name, "wake");
+    assert_eq!(wake.vertex_spv.get(..4), Some([3, 2, 35, 7].as_slice()));
+    assert_eq!(wake.fragment_spv.get(..4), Some([3, 2, 35, 7].as_slice()));
 }
 
 #[test]

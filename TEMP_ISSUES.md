@@ -37,6 +37,11 @@
   поверхности (shm, hotspot, buffer_scale); анимационные кадры XCursor не
   проигрываются, dmabuf-курсоры не поддерживаются.
 - Нет HDR и multi-GPU.
+- `zwp_linux_dmabuf_v1` не рекламируется: клиентские буферы принимаются только
+  через `wl_shm`. Qt/Telegram/Steam, которые идут через Vulkan/EGL + dmabuf,
+  открывают окно, но остаются пустыми (Telegram log: «there is no
+  EGL_WL_bind_wayland_display»). Это следующий крупный примитив рендерера, а не
+  ошибка конфига.
 - Нет тестов реального scanout на нескольких GPU/коннекторах.
 
 ## Output / DRM

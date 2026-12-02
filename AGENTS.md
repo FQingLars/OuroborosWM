@@ -320,7 +320,8 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   `taskbar` строит элементы из `ctx.all_windows` (фильтр по workspace) и
   переиспользует rect'ы в `on_pointer_down`; minimized-окна остаются в списке,
   приглушены и клик возвращает их. `launcher` — обычный scene-объект
-  (`visible=false`), меню-кнопка или Super переключает его. Это Rofi-подобный
+  (`visible=false`), меню-кнопка или Super переключает его; Super срабатывает
+  только на чистом release, поэтому Super+key не открывает launcher. Это Rofi-подобный
   вертикальный список 520×420: приложения из `wm.apps()` (XDG `.desktop`),
   fuzzy-subsequence по name и точная подстрока по keywords/executable (comment
   в поиске не участвует) + frecency из `launch_count`/`last_launch_age`,
@@ -361,6 +362,10 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   LINEAR-фильтром; значения вне диапазона трактуются как 1.0. Анимированный
   материал сам кадры не запрашивает: объект должен держать `on_frame` +
   `frame_interval`, иначе presenter остановит idle-кадры и картинка замрёт.
+  `builtin:wake.vert|frag` — пример динамического материала: desktop draw
+  передаёт в `params` предыдущий/текущий центр каждого `ctx.windows` и затухающую
+  энергию, поэтому движущееся окно оставляет волновой след без Rust-кода и без
+  специальной ветки для окон.
 - **`wm.image` — PNG через тот же asset-whitelist.** `wm.image(name, path)`
   объявляется в `ui()`; `path` читается через whitelist, а `builtin:<name>`
   берёт встроенный ассет (`builtin:wallpaper` из `assets/wallpaper.png`,

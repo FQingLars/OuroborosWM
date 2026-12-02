@@ -276,6 +276,22 @@ function ui()
         fragment = "builtin:sea.frag",
         parameters = { "speed", "scale", "warp", "foam", "glint", "vignette", "contrast" },
     })
+    -- Moving-window wake. The desktop draw below feeds previous/current window
+    -- centres from `ctx.windows`; no Rust-side window special case is involved.
+    wm.material("wake", {
+        vertex = "builtin:wake.vert",
+        fragment = "builtin:wake.frag",
+        parameters = {
+            "prev_x",
+            "prev_y",
+            "cur_x",
+            "cur_y",
+            "energy",
+            "frequency",
+            "thickness",
+            "reserved",
+        },
+    })
     wm.image("icon-terminal", "builtin:icon-terminal")
     wm.image("icon-files", "builtin:icon-files")
     wm.image("icon-browser", "builtin:icon-browser")
@@ -512,6 +528,10 @@ function ui()
     local gesture_dy = 0
     local gesture_fingers = 0
     local gesture_claimed = false
+    -- Super is a modifier: opening the launcher waits for a clean release so a
+    -- Super+key chord is never swallowed by the launcher toggle.
+    local super_down = false
+    local super_used = false
 
     local function window_attribute(window, name, default)
         local attributes = window.attributes or {}
@@ -2675,10 +2695,16 @@ function ui()
             if key == 1 and session_open then
                 return { consume = true, effects = window_effects(close_overlays({})) }
             end
-            -- Super (left/right) toggles the application launcher.
+            -- Super (left/right) is a modifier. Do not toggle the launcher on
+            -- press: wait for the release and only open it when no other key
+            -- was used in the chord.
             if key == 125 or key == 126 then
-                local windows = close_session_menu({})
-                return { consume = true, effects = window_effects(set_launcher(windows, not launcher_open)) }
+                super_down = true
+                super_used = false
+                return { consume = true }
+            end
+            if super_down then
+                super_used = true
             end
             -- While the launcher is open it owns the keyboard: typing filters,
             -- arrows move the selection, Enter launches and Backspace edits.
@@ -2702,7 +2728,8 @@ function ui()
                     return { consume = true }
                 end
                 if key == 28 or key == 96 then
-                    local entry = launcher_filtered(launcher_query)[launcher_index]
+                    local result = launcher_filtered(launcher_query)[launcher_index]
+                    local entry = result and result.entry or nil
                     if launch_launcher_entry(entry) then
                         return { consume = true, effects = window_effects(close_launcher({})) }
                     end
@@ -2765,6 +2792,26 @@ function ui()
             end
             if key == 67 then
                 return minimize_window(event)
+            end
+            return false
+        end,
+        on_key_up = function(event)
+            local key = event.key
+            if key == 125 or key == 126 then
+                local toggle = super_down and not super_used
+                super_down = false
+                super_used = false
+                if toggle then
+                    local windows = close_session_menu({})
+                    return {
+                        consume = true,
+                        effects = window_effects(set_launcher(windows, not launcher_open)),
+                    }
+                end
+                return { consume = true }
+            end
+            if super_down then
+                super_used = true
             end
             return false
         end,
@@ -2886,6 +2933,10 @@ function ui()
     -- vignette over the builtin wallpaper, and it gives empty desktop clicks a
     -- target so "click outside" can dismiss the launcher. It is not a
     -- privileged layer: the same object API and hit-testing apply.
+    -- Previous window centres and decaying wake energy for the desktop shader.
+    local wake_prev = {}
+    local wake_energy = {}
+
     wm.type("desktop", {
         attributes = {
             { name = "shader_scale", kind = "float", default = 0.5 },
@@ -2944,6 +2995,51 @@ function ui()
             bands(true, "right", 180, 18, 0.16)
             bands(false, "top", 110, 10, 0.10)
             bands(false, "bottom", 190, 16, 0.20)
+
+            -- Water wake for every visible client window. Previous centres are
+            -- kept in Lua, so moving a window leaves a fading ripple trail
+            -- instead of a shader hard-coded to one window type.
+            for _, window in ipairs(ctx.windows or {}) do
+                local r = window.rect
+                if r ~= nil and w > 0 and h > 0 then
+                    local current_x = (r.x + r.width / 2) / w
+                    local current_y = (r.y + r.height / 2) / h
+                    local previous = wake_prev[window.id]
+                    if previous == nil then
+                        previous = { current_x, current_y }
+                        wake_prev[window.id] = previous
+                    end
+                    local moved = math.abs(current_x - previous[1]) * w > 1
+                        or math.abs(current_y - previous[2]) * h > 1
+                    if moved then
+                        wake_energy[window.id] = 1.0
+                    end
+                    local energy = wake_energy[window.id] or 0
+                    if energy > 0.01 then
+                        cmds[#cmds + 1] = {
+                            x = 0,
+                            y = 0,
+                            width = w,
+                            height = h,
+                            color = "#00000000",
+                            material = "wake",
+                            params = {
+                                previous[1],
+                                previous[2],
+                                current_x,
+                                current_y,
+                                energy,
+                                26.0,
+                                0.9,
+                                0.0,
+                            },
+                            z = 1,
+                        }
+                    end
+                    previous[1] = current_x
+                    previous[2] = current_y
+                end
+            end
             return cmds
         end,
         on_pointer_down = function(self, event)
@@ -2969,6 +3065,14 @@ function ui()
         -- `frame_interval` above throttles dispatch to ~30 fps; returning true
         -- keeps the object armed until the config is rebuilt.
         on_frame = function(self, event)
+            for id, energy in pairs(wake_energy) do
+                local next = energy - event.dt_ms / 700
+                if next <= 0 then
+                    wake_energy[id] = nil
+                else
+                    wake_energy[id] = next
+                end
+            end
             return true
         end,
     })

@@ -1192,6 +1192,8 @@ fn builtin_material(name: &str) -> Option<&'static [u8]> {
     match name {
         "sea.vert" => Some(include_bytes!("../../../assets/shaders/sea.vert.spv")),
         "sea.frag" => Some(include_bytes!("../../../assets/shaders/sea.frag.spv")),
+        "wake.vert" => Some(include_bytes!("../../../assets/shaders/wake.vert.spv")),
+        "wake.frag" => Some(include_bytes!("../../../assets/shaders/wake.frag.spv")),
         _ => None,
     }
 }

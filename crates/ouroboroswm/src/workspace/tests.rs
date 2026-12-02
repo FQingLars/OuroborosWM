@@ -470,13 +470,62 @@ fn super_toggles_the_launcher_without_a_focused_window() {
             .dispatch_key(EventKind::KeyDown, 125, 0.0, 0.0, false, false)
             .unwrap()
     );
+    assert!(!workspace.tree.object(launcher).unwrap().visible());
+    assert!(
+        workspace
+            .dispatch_key(EventKind::KeyUp, 125, 0.0, 0.0, false, false)
+            .unwrap()
+    );
     assert!(workspace.tree.object(launcher).unwrap().visible());
     assert!(
         workspace
             .dispatch_key(EventKind::KeyDown, 125, 0.0, 0.0, false, false)
             .unwrap()
     );
+    assert!(
+        workspace
+            .dispatch_key(EventKind::KeyUp, 125, 0.0, 0.0, false, false)
+            .unwrap()
+    );
     settle_animations(&mut workspace);
+    assert!(!workspace.tree.object(launcher).unwrap().visible());
+}
+
+#[test]
+fn super_combo_does_not_open_the_launcher() {
+    let mut workspace = super::Workspace::new(&desktop()).unwrap();
+    let launcher = workspace
+        .tree
+        .preorder()
+        .into_iter()
+        .find(|id| workspace.object_name(*id) == Some("launcher"))
+        .expect("default launcher");
+    assert!(
+        workspace
+            .dispatch_key(EventKind::KeyDown, 125, 0.0, 0.0, false, false)
+            .unwrap()
+    );
+    assert!(
+        !workspace
+            .dispatch_key_with_mods(
+                EventKind::KeyDown,
+                20,
+                0.0,
+                0.0,
+                KeyMods {
+                    super_key: true,
+                    text: Some('t'),
+                    ..KeyMods::default()
+                },
+            )
+            .unwrap()
+    );
+    workspace
+        .dispatch_key(EventKind::KeyUp, 20, 0.0, 0.0, false, false)
+        .unwrap();
+    workspace
+        .dispatch_key(EventKind::KeyUp, 125, 0.0, 0.0, false, false)
+        .unwrap();
     assert!(!workspace.tree.object(launcher).unwrap().visible());
 }
 
@@ -737,6 +786,11 @@ fn super_opens_the_launcher_and_typing_filters_it() {
     assert!(
         workspace
             .dispatch_key(EventKind::KeyDown, 125, 0.0, 0.0, false, false)
+            .unwrap()
+    );
+    assert!(
+        workspace
+            .dispatch_key(EventKind::KeyUp, 125, 0.0, 0.0, false, false)
             .unwrap()
     );
     assert!(workspace.tree.object(launcher).unwrap().visible());
