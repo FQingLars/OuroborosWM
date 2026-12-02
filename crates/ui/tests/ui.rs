@@ -1402,7 +1402,14 @@ fn presentation_is_parsed_from_handler_outcomes() {
             wm.type("probe", {
                 attributes = {},
                 on_click = function(self)
-                    return { present = { opacity = 0.4, x = 3, y = -2 } }
+                    return {
+                        present = {
+                            opacity = 0.4,
+                            x = 3,
+                            y = -2,
+                            rect = { x = 5, y = 6, width = 20, height = 30 },
+                        },
+                    }
                 end,
             })
             wm.spawn("probe", nil, {
@@ -1431,4 +1438,43 @@ fn presentation_is_parsed_from_handler_outcomes() {
     assert!((presentation.opacity - 0.4).abs() < 0.001);
     assert!((presentation.x - 3.0).abs() < 0.001);
     assert!((presentation.y + 2.0).abs() < 0.001);
+    assert_eq!(presentation.rect, Some(Rect::new(5.0, 6.0, 20.0, 30.0)));
+}
+
+#[test]
+fn presentation_rect_must_have_positive_size() {
+    let source = r##"
+        function ui()
+            wm.type("probe", {
+                attributes = {},
+                on_click = function(self)
+                    return { present = { rect = { x = 0, y = 0, width = 0, height = 10 } } }
+                end,
+            })
+            wm.spawn("probe", nil, {
+                name = "p",
+                rect = { x = 0, y = 0, width = 10, height = 10 },
+            })
+        end
+    "##;
+    let config = UiConfig::load(source).unwrap();
+    let (mut tree, mut shell, root) = tree_and_shell();
+    let applied = config.apply(&mut tree, &mut shell, root).unwrap();
+    let error = applied
+        .behavior
+        .dispatch(
+            &tree,
+            shell.inspector(),
+            Some(&applied.styles),
+            &names(&applied),
+            EventKind::Click,
+            applied.by_name["p"],
+            1.0,
+            1.0,
+            Some(1),
+            None,
+        )
+        .errors
+        .join(" ");
+    assert!(error.contains("present.rect"), "{error}");
 }

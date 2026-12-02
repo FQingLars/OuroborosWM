@@ -315,7 +315,17 @@ function ui()
 
     -- Animations are Lua-only policy: the tree keeps the final rectangle, so
     -- xdg configure is sent once, and `on_frame` emits a presentation transform.
-    local function start_animation(key, duration, from_alpha, to_alpha, from_dy, to_dy, kind)
+    local function start_animation(
+        key,
+        duration,
+        from_alpha,
+        to_alpha,
+        from_dy,
+        to_dy,
+        kind,
+        from_rect,
+        to_rect
+    )
         animations[key] = {
             elapsed = 0,
             duration = math.max(1, duration),
@@ -326,6 +336,8 @@ function ui()
             alpha = from_alpha,
             dy = from_dy,
             kind = kind,
+            from_rect = from_rect,
+            to_rect = to_rect,
         }
         return animations[key]
     end
@@ -341,7 +353,9 @@ function ui()
         from_alpha,
         to_alpha,
         from_dy,
-        to_dy
+        to_dy,
+        from_rect,
+        to_rect
     )
         return start_animation(
             window_key(id),
@@ -350,7 +364,9 @@ function ui()
             to_alpha,
             from_dy,
             to_dy,
-            kind
+            kind,
+            from_rect,
+            to_rect
         )
     end
 
@@ -367,6 +383,16 @@ function ui()
         local eased = 1 - (1 - t) * (1 - t) * (1 - t)
         anim.alpha = anim.from_alpha + (anim.to_alpha - anim.from_alpha) * eased
         anim.dy = anim.from_dy + (anim.to_dy - anim.from_dy) * eased
+        if anim.from_rect and anim.to_rect then
+            anim.rect = {
+                x = anim.from_rect.x + (anim.to_rect.x - anim.from_rect.x) * eased,
+                y = anim.from_rect.y + (anim.to_rect.y - anim.from_rect.y) * eased,
+                width = anim.from_rect.width
+                    + (anim.to_rect.width - anim.from_rect.width) * eased,
+                height = anim.from_rect.height
+                    + (anim.to_rect.height - anim.from_rect.height) * eased,
+            }
+        end
         if t >= 1 then
             return anim, true
         end
@@ -966,8 +992,13 @@ function ui()
             return { consume = true }
         end
         local id = target.id
+        local from_rect = {
+            x = target.rect.x,
+            y = target.rect.y,
+            width = target.rect.width,
+            height = target.rect.height,
+        }
         local action = { id = id, visible = true, focus = true, raise = true, animate = true }
-        start_window_animation(id, "snap", 120, 0.86, 1.0, 0, 0)
         if window_maximized(target) then
             local restored = parse_rect(window_attribute(target, "restore_rect", ""))
             if restored then
@@ -984,6 +1015,7 @@ function ui()
             }
             action.set = { maximized = true, restore_rect = format_rect(target.rect) }
         end
+        start_window_animation(id, "snap", 120, 0.86, 1.0, 0, 0, from_rect, action.rect)
         return { consume = true, windows = { action } }
     end
 
@@ -994,6 +1026,12 @@ function ui()
         if target == nil then
             return { consume = true }
         end
+        local from_rect = {
+            x = target.rect.x,
+            y = target.rect.y,
+            width = target.rect.width,
+            height = target.rect.height,
+        }
         local action = {
             id = target.id,
             visible = true,
@@ -1001,7 +1039,6 @@ function ui()
             raise = true,
             animate = true,
         }
-        start_window_animation(target.id, "snap", 120, 0.86, 1.0, 0, 0)
         if window_fullscreen(target) then
             local restored = parse_rect(window_attribute(target, "fullscreen_restore", ""))
             if restored then
@@ -1027,6 +1064,17 @@ function ui()
                 restore_rect = "",
             }
         end
+        start_window_animation(
+            target.id,
+            "snap",
+            120,
+            0.86,
+            1.0,
+            0,
+            0,
+            from_rect,
+            action.rect
+        )
         return { consume = true, windows = { action } }
     end
 
@@ -1237,7 +1285,13 @@ function ui()
         on_frame = function(self, event)
             local anim, done = step_animation("session", event.dt_ms)
             if not done then
-                return { present = { opacity = anim.alpha, y = anim.dy } }
+                return {
+                    present = {
+                        opacity = anim.alpha,
+                        y = anim.dy,
+                        rect = anim.rect,
+                    },
+                }
             end
             animations["session"] = nil
             if session_closing then

@@ -315,6 +315,8 @@ pub struct Presentation {
     /// Scene-space offset applied only while composing the frame.
     pub x: f32,
     pub y: f32,
+    /// Visual rectangle overriding the canonical one for this frame.
+    pub rect: Option<Rect>,
 }
 
 /// Result of dispatching one event.
@@ -1575,10 +1577,27 @@ fn parse_handler_result(object: ObjectId, value: Value) -> Result<HandlerResult,
                         "handler `present` values must be finite",
                     )));
                 }
+                let rect = match present.get::<Option<Table>>("rect")? {
+                    Some(rect) => {
+                        let rect = rect_from_table(&rect).map_err(|error| {
+                            ConfigError::Lua(mlua::Error::runtime(format!(
+                                "handler `present.rect` is invalid: {error}"
+                            )))
+                        })?;
+                        if rect.width <= 0.0 || rect.height <= 0.0 {
+                            return Err(ConfigError::Lua(mlua::Error::runtime(
+                                "handler `present.rect` must have positive width and height",
+                            )));
+                        }
+                        Some(rect)
+                    }
+                    None => None,
+                };
                 result.presentation = Some(Presentation {
                     opacity: opacity.clamp(0.0, 1.0) as f32,
                     x: x as f32,
                     y: y as f32,
+                    rect,
                 });
             }
             Ok(result)

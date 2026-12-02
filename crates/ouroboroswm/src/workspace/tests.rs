@@ -3665,6 +3665,7 @@ fn presentation_offsets_scene_without_touching_tree_geometry() {
             opacity: 0.5,
             x: 10.0,
             y: 5.0,
+            rect: None,
         },
     );
 
@@ -3684,6 +3685,41 @@ fn presentation_offsets_scene_without_touching_tree_geometry() {
         )
     );
     assert!((color.a - 0.5).abs() < 0.01, "alpha was {}", color.a);
+    assert_eq!(workspace.tree.object(panel).unwrap().rect(), before);
+    assert!(workspace.resized_windows.is_empty());
+}
+
+#[test]
+fn presentation_rect_scales_the_scene_without_touching_tree_geometry() {
+    use ouroboroswm_renderer::{DrawCommand, MaterialId};
+
+    let desktop = desktop();
+    let mut workspace = super::Workspace::new(&desktop).unwrap();
+    let panel = workspace.panel;
+    let before = workspace.tree.object(panel).unwrap().rect();
+    let visual = Rect::new(12.0, 20.0, before.width * 2.0, before.height * 2.0);
+    workspace.presentations.insert(
+        panel,
+        Presentation {
+            opacity: 1.0,
+            x: 0.0,
+            y: 0.0,
+            rect: Some(visual),
+        },
+    );
+
+    let scene = workspace
+        .scene(&desktop, &[], MaterialId::from_raw(0))
+        .unwrap();
+    assert!(
+        scene.commands().iter().any(|command| matches!(
+            command,
+            DrawCommand::Quad { rect, .. }
+                if (rect.width - visual.width).abs() < 0.01
+                    && (rect.height - visual.height).abs() < 0.01
+        )),
+        "presentation rect is used for panel draw commands"
+    );
     assert_eq!(workspace.tree.object(panel).unwrap().rect(), before);
     assert!(workspace.resized_windows.is_empty());
 }

@@ -201,14 +201,16 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   другу. `Workspace::finish_animations()` прогоняет очередь для offscreen
   `--dump-frame`/`--capture`, где нет presentation loop.
 - **`present` — presentation-only анимация.** `on_frame` может вернуть
-  `present = { opacity = 0..1, x = number, y = number }`; это кадровый
-  transform, который `Workspace` применяет при сборке сцены. Canonical
-  `tree.rect`, layout, hit-test, xdg configure, ObjectPath и autosave не
-  меняются. Transform накапливается по родителям (opacity перемножается,
-  offset складывается) и очищается, когда `on_frame` завершился/не вернул
-  `present`. Для анимации открытия/закрытия/minimize/restore используй
-  `present`, а не `rect`: `rect` — это настоящая геометрия, которая вызовет
-  configure.
+  `present = { opacity = 0..1, x = number, y = number, rect = {...} }`; это
+  кадровый transform, который `Workspace` применяет при сборке сцены.
+  Canonical `tree.rect`, layout, hit-test, xdg configure, ObjectPath и autosave
+  не меняются. `present.rect` (finite, width/height > 0) задаёт визуальный
+  прямоугольник: локальные draw-команды масштабируются по
+  `visual/canonical`, content rect пересчитывается с сохранением inset'ов.
+  Transform накапливается по родителям (opacity перемножается, offset
+  складывается) и очищается, когда `on_frame` завершился/не вернул `present`.
+  Для анимации открытия/закрытия/minimize/restore используй `present`, а не
+  `rect`: `rect` — это настоящая геометрия, которая вызовет configure.
 - **`wm.command`/`wm.exec` — allowlist для своих команд; лаунчер идёт через
   `wm.apps`/`wm.launch_app`.** `wm.command(name, argv)` объявляет программу,
   `wm.exec(name)` запускает уже объявленную и возвращает pid. `argv` — непустая

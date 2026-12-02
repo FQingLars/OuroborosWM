@@ -1039,6 +1039,10 @@ impl Workspace {
             opacity: 1.0,
             x: 0.0,
             y: 0.0,
+            rect: self
+                .presentations
+                .get(&object)
+                .and_then(|presentation| presentation.rect),
         };
         let mut current = Some(object);
         while let Some(id) = current {

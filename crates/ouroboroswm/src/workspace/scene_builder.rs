@@ -200,20 +200,32 @@ impl Workspace {
             let type_name = self.object_type_name(id);
             let window = surfaces.get(&id).copied();
             let presentation = self.presentation_for(id);
+            let canonical = node.rect();
+            let visual = presentation.rect.unwrap_or(canonical);
             let origin = Rect::new(
-                node.rect().x + presentation.x,
-                node.rect().y + presentation.y,
-                node.rect().width,
-                node.rect().height,
+                visual.x + presentation.x,
+                visual.y + presentation.y,
+                visual.width,
+                visual.height,
             );
+            let scale_x = if canonical.width > 0.0 {
+                unit_scale(visual.width / canonical.width)
+            } else {
+                1.0
+            };
+            let scale_y = if canonical.height > 0.0 {
+                unit_scale(visual.height / canonical.height)
+            } else {
+                1.0
+            };
             let content = self
                 .content_rect(id)
                 .map(|rect| {
                     Rect::new(
-                        rect.x + presentation.x,
-                        rect.y + presentation.y,
-                        rect.width,
-                        rect.height,
+                        visual.x + (rect.x - canonical.x) * scale_x + presentation.x,
+                        visual.y + (rect.y - canonical.y) * scale_y + presentation.y,
+                        rect.width * scale_x,
+                        rect.height * scale_y,
                     )
                 })
                 .unwrap_or(origin);
@@ -237,6 +249,8 @@ impl Workspace {
                     style,
                     window,
                     presentation.opacity,
+                    scale_x,
+                    scale_y,
                 ),
                 Some(Err(error)) => {
                     eprintln!("lua draw for #{}: {error}", id.get());
@@ -386,6 +400,8 @@ fn push_ui_commands(
     style: &ComputedStyle,
     window: Option<&WindowDraw>,
     presentation_opacity: f32,
+    scale_x: f32,
+    scale_y: f32,
 ) {
     let base = 10 + z.saturating_mul(4);
     let shader_scale = assets.shader_scale(style);
@@ -412,10 +428,10 @@ fn push_ui_commands(
                 };
                 let params = params.unwrap_or_else(|| assets.shader_params(style, material_name));
                 let placed = Rect::new(
-                    origin.x + rect.x,
-                    origin.y + rect.y,
-                    rect.width,
-                    rect.height,
+                    origin.x + rect.x * scale_x,
+                    origin.y + rect.y * scale_y,
+                    rect.width * scale_x,
+                    rect.height * scale_y,
                 );
                 let command = if material == assets.basic || !has_shader_params(&params) {
                     quad(placed, color, material, base.saturating_add(*z))
@@ -449,9 +465,12 @@ fn push_ui_commands(
                     continue;
                 };
                 scene.push(DrawCommand::Text {
-                    origin: Point::new(origin.x + text_origin.x, origin.y + text_origin.y),
+                    origin: Point::new(
+                        origin.x + text_origin.x * scale_x,
+                        origin.y + text_origin.y * scale_y,
+                    ),
                     text: text.clone(),
-                    size: *size,
+                    size: *size * scale_y,
                     color,
                     material: assets.basic,
                     z: base.saturating_add(*z),
@@ -491,10 +510,10 @@ fn push_ui_commands(
                 scene.push(DrawCommand::Texture {
                     source: None,
                     rect: Rect::new(
-                        origin.x + rect.x,
-                        origin.y + rect.y,
-                        rect.width,
-                        rect.height,
+                        origin.x + rect.x * scale_x,
+                        origin.y + rect.y * scale_y,
+                        rect.width * scale_x,
+                        rect.height * scale_y,
                     ),
                     texture,
                     tint,
