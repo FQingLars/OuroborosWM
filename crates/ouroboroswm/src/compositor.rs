@@ -42,6 +42,10 @@ use smithay::wayland::compositor::{
     BufferAssignment, CompositorClientState, CompositorHandler, CompositorState, RegionAttributes,
     SurfaceAttributes, TraversalAction, with_states, with_surface_tree_downward,
 };
+use smithay::backend::allocator::dmabuf::Dmabuf;
+use smithay::wayland::dmabuf::{
+    DmabufGlobal, DmabufHandler, DmabufState, ImportNotifier, get_dmabuf,
+};
 use smithay::wayland::fractional_scale::FractionalScaleManagerState;
 use smithay::wayland::input_method::{
     InputMethodHandler, InputMethodManagerState, PopupSurface as InputMethodPopup,
@@ -74,7 +78,9 @@ use smithay::xwayland::XWaylandClientData;
 
 use ouroboroswm_core::{ObjectId, Rect};
 use ouroboroswm_inspect::Inspector;
-use ouroboroswm_renderer::{Color, DEFAULT_FORMAT, OffscreenTarget, SceneRenderer, VulkanContext};
+use ouroboroswm_renderer::{
+    Color, DEFAULT_FORMAT, DmabufImage, DmabufPlane, OffscreenTarget, SceneRenderer, VulkanContext,
+};
 use ouroboroswm_ui::{
     EventKind, GestureInput, GestureKind, GesturePhase, KeyMods, perform_session_action,
     set_child_environment,
@@ -144,8 +150,7 @@ pub fn run(
                 let windows = &state.windows;
                 state.pending.iter().rposition(|frame| {
                     frame
-                        .surface
-                        .as_ref()
+                        .surface()
                         .is_some_and(|surface| windows.contains_key(surface))
                 })
             };
@@ -461,7 +466,7 @@ impl Protocol {
         let mut seen = HashSet::new();
         let mut kept = Vec::with_capacity(self.state.pending.len());
         for frame in self.state.pending.drain(..).rev() {
-            if seen.insert((frame.object, frame.surface.clone())) {
+            if seen.insert((frame.object(), frame.surface().cloned())) {
                 kept.push(frame);
             }
         }
@@ -625,7 +630,7 @@ impl Protocol {
     }
 }
 
-mod capture;
+pub(crate) mod capture;
 mod configure;
 mod constraints;
 mod focus;
@@ -656,6 +661,9 @@ pub(crate) struct State {
     _decoration_state: XdgDecorationState,
     layer_shell_state: WlrLayerShellState,
     shm_state: ShmState,
+    /// `zwp_linux_dmabuf_v1`; only linear ARGB/XRGB buffers are advertised.
+    dmabuf_state: DmabufState,
+    _dmabuf_global: DmabufGlobal,
     /// `zwlr_screencopy_unstable_v1` global and its pending frame objects.
     pub(crate) screencopy: ScreencopyState,
     seat_state: SeatState<State>,
@@ -686,7 +694,7 @@ pub(crate) struct State {
     layers: HashMap<WlSurface, LayerRecord>,
     /// Toplevel protocol handles for buttons the compositor sends itself.
     toplevels: HashMap<WlSurface, ToplevelSurface>,
-    pub(crate) pending: Vec<ShmFrame>,
+    pub(crate) pending: Vec<PendingFrame>,
     /// Last fractional scale advertised per surface; dedupes protocol events.
     fractional_scales: HashMap<WlSurface, f64>,
     /// Surfaces that committed a null buffer and must drop their texture.

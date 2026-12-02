@@ -6,10 +6,13 @@
 
 use std::collections::HashMap;
 use std::fmt;
+use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 
 use ash::vk;
 
-use crate::gpu::{HostBuffer, bytes_per_pixel, find_memory_type, validate_extent};
+use crate::gpu::{
+    HostBuffer, bytes_per_pixel, find_memory_type, find_memory_type_masked, validate_extent,
+};
 use crate::vulkan::{GraphicsPipeline, VulkanContext, VulkanError};
 use crate::{Color, Material, MaterialId, OffscreenTarget, RenderedFrame, SpirvModule, Vertex};
 
@@ -36,6 +39,61 @@ impl fmt::Display for TextureId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "TextureId({})", self.0)
     }
+}
+
+/// One plane of a client dma-buf. The file descriptor is duplicated by the
+/// compositor, so the caller may release the `wl_buffer` once the import has
+/// copied the contents.
+#[derive(Debug)]
+pub struct DmabufPlane {
+    pub fd: OwnedFd,
+    pub offset: u32,
+    pub stride: u32,
+}
+
+/// A client dma-buf ready for Vulkan external-memory import.
+#[derive(Debug)]
+pub struct DmabufImage {
+    pub width: u32,
+    pub height: u32,
+    pub format: vk::Format,
+    pub modifier: u64,
+    /// XRGB buffers have no meaningful alpha byte; the imported view forces
+    /// alpha to one so the client surface is not blended away.
+    pub opaque: bool,
+    pub planes: Vec<DmabufPlane>,
+}
+
+/// Structural validation for a dma-buf before any Vulkan object is created.
+///
+/// The renderer deliberately accepts one plane only: every format advertised
+/// by `zwp_linux_dmabuf_v1` in this compositor is linear ARGB/XRGB. Keeping
+/// the check here makes import failures cheap and testable without a GPU.
+fn validate_dmabuf_image(image: &DmabufImage) -> Result<(), VulkanError> {
+    validate_extent(image.width, image.height)?;
+    if image.format != vk::Format::B8G8R8A8_UNORM {
+        return Err(VulkanError::InvalidDmabuf(format!(
+            "unsupported format {:?}",
+            image.format
+        )));
+    }
+    if image.planes.len() != 1 {
+        return Err(VulkanError::InvalidDmabuf(format!(
+            "expected one plane, got {}",
+            image.planes.len()
+        )));
+    }
+    let stride = image.planes[0].stride;
+    let row_bytes = image
+        .width
+        .checked_mul(4)
+        .ok_or_else(|| VulkanError::InvalidDmabuf("width overflows a row".to_owned()))?;
+    if stride < row_bytes {
+        return Err(VulkanError::InvalidDmabuf(format!(
+            "stride {stride} is shorter than row {row_bytes}"
+        )));
+    }
+    Ok(())
 }
 
 /// Handles for rendering into a texture owned by [`TextureRenderer`].
@@ -212,6 +270,7 @@ impl<'a> TextureRenderer<'a> {
             format,
             vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
             self.sampler,
+            vk::ComponentMapping::default(),
             "create texture",
         )?;
         self.upload_pixels(texture.image, width, height, data)?;
@@ -246,10 +305,340 @@ impl<'a> TextureRenderer<'a> {
                 | vk::ImageUsageFlags::TRANSFER_SRC
                 | vk::ImageUsageFlags::TRANSFER_DST,
             self.linear_sampler,
+            vk::ComponentMapping::default(),
             "create render target",
         )?;
         self.textures.insert(id, texture);
         Ok(id)
+    }
+
+    /// Imports a dma-buf backed client image and copies it into an owned
+    /// device-local texture.
+    ///
+    /// The foreign image only lives until the copy fence signals, so the
+    /// caller may release the `wl_buffer` immediately after this returns. A
+    /// missing extension or a driver that rejects the modifier is reported as
+    /// an error; the rest of the scene keeps rendering.
+    pub fn import_dmabuf(&mut self, image: DmabufImage) -> Result<TextureId, VulkanError> {
+        validate_dmabuf_image(&image)?;
+        if !self.context.dmabuf_supported() {
+            return Err(VulkanError::UnsupportedDmabuf);
+        }
+        if self.textures.len() >= self.pool_capacity as usize {
+            self.grow_pool()?;
+        }
+        let id = TextureId(self.next_id);
+        self.next_id = self
+            .next_id
+            .checked_add(1)
+            .ok_or(VulkanError::TextureIdOverflow)?;
+        let texture = self.import_dmabuf_texture(&image)?;
+        self.textures.insert(id, texture);
+        Ok(id)
+    }
+
+    fn import_dmabuf_texture(&self, image: &DmabufImage) -> Result<GpuTexture<'a>, VulkanError> {
+        let device = self.context.device();
+        let plane = &image.planes[0];
+        let layouts = [vk::SubresourceLayout::default()
+            .offset(u64::from(plane.offset))
+            .size(0)
+            .row_pitch(u64::from(plane.stride))
+            .array_pitch(0)
+            .depth_pitch(0)];
+        let mut external_info = vk::ExternalMemoryImageCreateInfo::default()
+            .handle_types(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT);
+        let mut modifier_info = vk::ImageDrmFormatModifierExplicitCreateInfoEXT::default()
+            .drm_format_modifier(image.modifier)
+            .plane_layouts(&layouts);
+        let image_info = vk::ImageCreateInfo::default()
+            .image_type(vk::ImageType::TYPE_2D)
+            .format(image.format)
+            .extent(vk::Extent3D {
+                width: image.width,
+                height: image.height,
+                depth: 1,
+            })
+            .mip_levels(1)
+            .array_layers(1)
+            .samples(vk::SampleCountFlags::TYPE_1)
+            .tiling(vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT)
+            .usage(vk::ImageUsageFlags::TRANSFER_SRC)
+            .sharing_mode(vk::SharingMode::EXCLUSIVE)
+            .initial_layout(vk::ImageLayout::UNDEFINED)
+            .push_next(&mut external_info)
+            .push_next(&mut modifier_info);
+        // SAFETY: the create info and its pNext chain are fully initialized.
+        let external_image = match unsafe { device.create_image(&image_info, None) } {
+            Ok(image) => image,
+            Err(error) => return Err(VulkanError::vk("create dma-buf image", error)),
+        };
+        // SAFETY: `external_image` was created by this device.
+        let requirements = unsafe { device.get_image_memory_requirements(external_image) };
+        let fd: OwnedFd = match plane.fd.try_clone() {
+            Ok(fd) => fd,
+            Err(error) => {
+                // SAFETY: `external_image` was created by this device.
+                unsafe { device.destroy_image(external_image, None) };
+                return Err(VulkanError::InvalidDmabuf(format!(
+                    "clone plane fd: {error}"
+                )));
+            }
+        };
+        let raw_fd = fd.into_raw_fd();
+        let external_fd = ash::khr::external_memory_fd::Device::new(
+            self.context.instance(),
+            self.context.device(),
+        );
+        let mut fd_properties = vk::MemoryFdPropertiesKHR::default();
+        // SAFETY: `raw_fd` is an open dma-buf file descriptor.
+        if let Err(error) = unsafe {
+            external_fd.get_memory_fd_properties(
+                vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT,
+                raw_fd,
+                &mut fd_properties,
+            )
+        } {
+            // SAFETY: the allocation never consumed the fd.
+            unsafe { drop(OwnedFd::from_raw_fd(raw_fd)) };
+            // SAFETY: `external_image` was created by this device.
+            unsafe { device.destroy_image(external_image, None) };
+            return Err(VulkanError::vk("query dma-buf memory types", error));
+        }
+        let memory_type = match find_memory_type_masked(
+            self.context,
+            requirements,
+            fd_properties.memory_type_bits,
+            vk::MemoryPropertyFlags::empty(),
+        ) {
+            Ok(index) => index,
+            Err(error) => {
+                // SAFETY: the allocation never consumed the fd.
+                unsafe { drop(OwnedFd::from_raw_fd(raw_fd)) };
+                // SAFETY: `external_image` was created by this device.
+                unsafe { device.destroy_image(external_image, None) };
+                return Err(error);
+            }
+        };
+        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(external_image);
+        let mut import = vk::ImportMemoryFdInfoKHR::default()
+            .handle_type(vk::ExternalMemoryHandleTypeFlags::DMA_BUF_EXT)
+            .fd(raw_fd);
+        let allocate_info = vk::MemoryAllocateInfo::default()
+            .allocation_size(requirements.size)
+            .memory_type_index(memory_type)
+            .push_next(&mut dedicated)
+            .push_next(&mut import);
+        // SAFETY: the allocation info references a live image and an open fd.
+        let memory = match unsafe { device.allocate_memory(&allocate_info, None) } {
+            Ok(memory) => memory,
+            Err(error) => {
+                // SAFETY: allocation failed, so ownership of the fd did not
+                // transfer to the driver.
+                unsafe { drop(OwnedFd::from_raw_fd(raw_fd)) };
+                // SAFETY: `external_image` was created by this device.
+                unsafe { device.destroy_image(external_image, None) };
+                return Err(VulkanError::vk("import dma-buf memory", error));
+            }
+        };
+        // SAFETY: the memory satisfies the image requirements.
+        if let Err(error) = unsafe { device.bind_image_memory(external_image, memory, 0) } {
+            // SAFETY: both objects are owned by this device.
+            unsafe {
+                device.free_memory(memory, None);
+                device.destroy_image(external_image, None);
+            }
+            return Err(VulkanError::vk("bind dma-buf memory", error));
+        }
+        let source = ExternalImage {
+            context: self.context,
+            image: external_image,
+            memory,
+        };
+
+        let components = if image.opaque {
+            vk::ComponentMapping {
+                r: vk::ComponentSwizzle::IDENTITY,
+                g: vk::ComponentSwizzle::IDENTITY,
+                b: vk::ComponentSwizzle::IDENTITY,
+                a: vk::ComponentSwizzle::ONE,
+            }
+        } else {
+            vk::ComponentMapping::default()
+        };
+        let texture = self.create_texture_resources(
+            image.width,
+            image.height,
+            image.format,
+            vk::ImageUsageFlags::SAMPLED | vk::ImageUsageFlags::TRANSFER_DST,
+            self.sampler,
+            components,
+            "create dma-buf texture",
+        )?;
+
+        let range = vk::ImageSubresourceRange {
+            aspect_mask: vk::ImageAspectFlags::COLOR,
+            base_mip_level: 0,
+            level_count: 1,
+            base_array_layer: 0,
+            layer_count: 1,
+        };
+        self.submit_one_shot("copy dma-buf image", |command_buffer| {
+            // SAFETY: the command buffer is recording and both images are
+            // valid for the lifetime of the call.
+            unsafe {
+                let to_source = vk::ImageMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::empty())
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_READ)
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::TRANSFER_SRC_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(source.image)
+                    .subresource_range(range);
+                let to_copy = vk::ImageMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::empty())
+                    .dst_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .old_layout(vk::ImageLayout::UNDEFINED)
+                    .new_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(texture.image)
+                    .subresource_range(range);
+                device.cmd_pipeline_barrier(
+                    command_buffer,
+                    vk::PipelineStageFlags::TOP_OF_PIPE,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[to_source, to_copy],
+                );
+                let region = vk::ImageCopy {
+                    src_subresource: vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    },
+                    src_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                    dst_subresource: vk::ImageSubresourceLayers {
+                        aspect_mask: vk::ImageAspectFlags::COLOR,
+                        mip_level: 0,
+                        base_array_layer: 0,
+                        layer_count: 1,
+                    },
+                    dst_offset: vk::Offset3D { x: 0, y: 0, z: 0 },
+                    extent: vk::Extent3D {
+                        width: image.width,
+                        height: image.height,
+                        depth: 1,
+                    },
+                };
+                device.cmd_copy_image(
+                    command_buffer,
+                    source.image,
+                    vk::ImageLayout::TRANSFER_SRC_OPTIMAL,
+                    texture.image,
+                    vk::ImageLayout::TRANSFER_DST_OPTIMAL,
+                    &[region],
+                );
+                let to_shader = vk::ImageMemoryBarrier::default()
+                    .src_access_mask(vk::AccessFlags::TRANSFER_WRITE)
+                    .dst_access_mask(vk::AccessFlags::SHADER_READ)
+                    .old_layout(vk::ImageLayout::TRANSFER_DST_OPTIMAL)
+                    .new_layout(vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL)
+                    .src_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .dst_queue_family_index(vk::QUEUE_FAMILY_IGNORED)
+                    .image(texture.image)
+                    .subresource_range(range);
+                device.cmd_pipeline_barrier(
+                    command_buffer,
+                    vk::PipelineStageFlags::TRANSFER,
+                    vk::PipelineStageFlags::FRAGMENT_SHADER,
+                    vk::DependencyFlags::empty(),
+                    &[],
+                    &[],
+                    &[to_shader],
+                );
+            }
+            Ok(())
+        })?;
+        Ok(texture)
+    }
+
+    /// Runs one short command buffer and waits for its fence before returning.
+    fn submit_one_shot(
+        &self,
+        operation: &'static str,
+        record: impl FnOnce(vk::CommandBuffer) -> Result<(), VulkanError>,
+    ) -> Result<(), VulkanError> {
+        let device = self.context.device();
+        let pool_info = vk::CommandPoolCreateInfo::default()
+            .queue_family_index(self.context.queue_family_index())
+            .flags(vk::CommandPoolCreateFlags::TRANSIENT);
+        // SAFETY: queue family index comes from the device.
+        let pool = unsafe { device.create_command_pool(&pool_info, None) }
+            .map_err(|error| VulkanError::vk(operation, error))?;
+        let allocate_info = vk::CommandBufferAllocateInfo::default()
+            .command_pool(pool)
+            .level(vk::CommandBufferLevel::PRIMARY)
+            .command_buffer_count(1);
+        // SAFETY: the pool was created with this queue family.
+        let command_buffer = match unsafe { device.allocate_command_buffers(&allocate_info) } {
+            Ok(buffers) => buffers[0],
+            Err(error) => {
+                // SAFETY: the pool was created by this device.
+                unsafe { device.destroy_command_pool(pool, None) };
+                return Err(VulkanError::vk(operation, error));
+            }
+        };
+        // SAFETY: fence info is valid.
+        let fence = match unsafe { device.create_fence(&vk::FenceCreateInfo::default(), None) } {
+            Ok(fence) => fence,
+            Err(error) => {
+                // SAFETY: the pool was created by this device.
+                unsafe { device.destroy_command_pool(pool, None) };
+                return Err(VulkanError::vk(operation, error));
+            }
+        };
+
+        let result = (|| -> Result<(), VulkanError> {
+            // SAFETY: the command buffer is allocated and idle.
+            unsafe {
+                device
+                    .begin_command_buffer(
+                        command_buffer,
+                        &vk::CommandBufferBeginInfo::default()
+                            .flags(vk::CommandBufferUsageFlags::ONE_TIME_SUBMIT),
+                    )
+                    .map_err(|error| VulkanError::vk(operation, error))?;
+            }
+            record(command_buffer)?;
+            // SAFETY: recording is complete.
+            unsafe {
+                device
+                    .end_command_buffer(command_buffer)
+                    .map_err(|error| VulkanError::vk(operation, error))?;
+                let submit = vk::SubmitInfo::default()
+                    .command_buffers(std::slice::from_ref(&command_buffer));
+                device
+                    .queue_submit(self.context.queue(), std::slice::from_ref(&submit), fence)
+                    .map_err(|error| VulkanError::vk(operation, error))?;
+                device
+                    .wait_for_fences(std::slice::from_ref(&fence), true, u64::MAX)
+                    .map_err(|error| VulkanError::vk(operation, error))?;
+            }
+            Ok(())
+        })();
+
+        // SAFETY: the fence has been waited on (or was never submitted) and the
+        // pool is no longer in use.
+        unsafe {
+            device.destroy_fence(fence, None);
+            device.destroy_command_pool(pool, None);
+        }
+        result
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -260,6 +649,7 @@ impl<'a> TextureRenderer<'a> {
         format: vk::Format,
         usage: vk::ImageUsageFlags,
         sampler: vk::Sampler,
+        components: vk::ComponentMapping,
         operation: &'static str,
     ) -> Result<GpuTexture<'a>, VulkanError> {
         let device = self.context.device();
@@ -321,6 +711,7 @@ impl<'a> TextureRenderer<'a> {
             .image(image)
             .view_type(vk::ImageViewType::TYPE_2D)
             .format(format)
+            .components(components)
             .subresource_range(vk::ImageSubresourceRange {
                 aspect_mask: vk::ImageAspectFlags::COLOR,
                 base_mip_level: 0,
@@ -734,6 +1125,25 @@ struct GpuTexture<'a> {
     format: vk::Format,
 }
 
+/// Owns an imported external image until the copy into the internal texture
+/// has completed.
+struct ExternalImage<'a> {
+    context: &'a VulkanContext,
+    image: vk::Image,
+    memory: vk::DeviceMemory,
+}
+
+impl Drop for ExternalImage<'_> {
+    fn drop(&mut self) {
+        // SAFETY: both handles were created by this context and are no longer
+        // referenced after the one-shot copy has been waited on.
+        unsafe {
+            self.context.device().destroy_image(self.image, None);
+            self.context.device().free_memory(self.memory, None);
+        }
+    }
+}
+
 impl fmt::Debug for GpuTexture<'_> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GpuTexture")
@@ -1083,5 +1493,65 @@ mod tests {
                 .upload(1, 1, vk::Format::R8G8B8A8_UNORM, &pixel)
                 .is_ok()
         );
+    }
+
+    fn dmabuf(width: u32, height: u32, format: vk::Format, strides: &[u32]) -> super::DmabufImage {
+        super::DmabufImage {
+            width,
+            height,
+            format,
+            modifier: 0,
+            opaque: false,
+            planes: strides
+                .iter()
+                .map(|&stride| super::DmabufPlane {
+                    fd: std::fs::File::open("/dev/null").unwrap().into(),
+                    offset: 0,
+                    stride,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn accepts_a_single_plane_linear_dmabuf() {
+        let image = dmabuf(8, 8, FORMAT, &[64]);
+        assert!(super::validate_dmabuf_image(&image).is_ok());
+    }
+
+    #[test]
+    fn rejects_a_dmabuf_with_an_unsupported_format() {
+        let image = dmabuf(8, 8, vk::Format::R8G8B8A8_UNORM, &[32]);
+        assert!(matches!(
+            super::validate_dmabuf_image(&image),
+            Err(VulkanError::InvalidDmabuf(message)) if message.contains("unsupported format")
+        ));
+    }
+
+    #[test]
+    fn rejects_a_dmabuf_with_more_than_one_plane() {
+        let image = dmabuf(8, 8, FORMAT, &[32, 32]);
+        assert!(matches!(
+            super::validate_dmabuf_image(&image),
+            Err(VulkanError::InvalidDmabuf(message)) if message.contains("one plane")
+        ));
+    }
+
+    #[test]
+    fn rejects_a_dmabuf_with_a_short_row_stride() {
+        let image = dmabuf(8, 8, FORMAT, &[31]);
+        assert!(matches!(
+            super::validate_dmabuf_image(&image),
+            Err(VulkanError::InvalidDmabuf(message)) if message.contains("stride")
+        ));
+    }
+
+    #[test]
+    fn rejects_a_dmabuf_with_an_empty_extent() {
+        let image = dmabuf(0, 8, FORMAT, &[32]);
+        assert!(matches!(
+            super::validate_dmabuf_image(&image),
+            Err(VulkanError::InvalidExtent { .. })
+        ));
     }
 }

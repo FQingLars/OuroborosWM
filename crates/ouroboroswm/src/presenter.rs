@@ -17,6 +17,7 @@ use smithay::input::pointer::{CursorIcon, CursorImageStatus};
 use smithay::reexports::wayland_server::protocol::wl_surface::WlSurface;
 
 use crate::compositor::Protocol;
+use crate::compositor::capture::PendingFrame;
 use crate::cursor;
 use crate::screencopy::{capture_bounds, deliver_frame, render_capture};
 use crate::workspace::{ChildDraw, DesktopConfig, WindowDraw, Workspace, quad};
@@ -329,15 +330,19 @@ impl Presenter {
             }
         }
         for frame in protocol.state.pending.drain(..) {
-            let Some(surface) = frame.surface.clone() else {
+            let Some(surface) = frame.surface().cloned() else {
                 continue;
             };
-            match renderer.textures_mut().upload(
-                frame.width,
-                frame.height,
-                frame.format,
-                &frame.pixels,
-            ) {
+            let texture = match frame {
+                PendingFrame::Shm(frame) => renderer.textures_mut().upload(
+                    frame.width,
+                    frame.height,
+                    frame.format,
+                    &frame.pixels,
+                ),
+                PendingFrame::Dmabuf(frame) => renderer.textures_mut().import_dmabuf(frame.image),
+            };
+            match texture {
                 Ok(texture) => {
                     if let Some(old) = self.textures.insert(surface, texture) {
                         renderer.textures_mut().remove(old);

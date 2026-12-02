@@ -37,10 +37,10 @@ void main() {
     float distance_to_wake = segment_distance(p, a, b);
 
     float phase = distance_to_wake * max(params1.y, 1.0) - time * 7.0;
-    float ring = smoothstep(0.35, 1.0, sin(phase));
-    float fade = exp(-distance_to_wake * 4.2) * params1.x;
-    float alpha = ring * fade * clamp(params1.z, 0.0, 1.0) * 0.55;
+    float ring = smoothstep(0.2, 1.0, sin(phase));
+    float fade = exp(-distance_to_wake * 2.8) * params1.x;
+    float alpha = ring * fade * clamp(params1.z, 0.0, 1.0) * 0.95;
 
-    vec3 tint = mix(vec3(0.48, 0.78, 0.96), vec3(0.92, 0.98, 1.0), ring);
+    vec3 tint = mix(vec3(0.42, 0.74, 0.98), vec3(0.98, 1.0, 1.0), ring);
     out_color = vec4(tint, alpha);
 }

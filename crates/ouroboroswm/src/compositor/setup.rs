@@ -1,4 +1,5 @@
 use super::*;
+use smithay::backend::allocator::{Format, Fourcc, Modifier};
 
 impl Protocol {
     pub(crate) fn new(desktop: &DesktopConfig, copy_shm: bool) -> Result<Self, Box<dyn Error>> {
@@ -111,6 +112,23 @@ impl Protocol {
             &dh,
             vec![wl_shm::Format::Argb8888, wl_shm::Format::Xrgb8888],
         );
+        // Compatibility dmabuf path: advertise only linear ARGB/XRGB, which
+        // the renderer imports through Vulkan external memory and copies into
+        // an owned texture.
+        let mut dmabuf_state = DmabufState::new();
+        let dmabuf_global = dmabuf_state.create_global::<State>(
+            &dh,
+            [
+                Format {
+                    code: Fourcc::Argb8888,
+                    modifier: Modifier::Linear,
+                },
+                Format {
+                    code: Fourcc::Xrgb8888,
+                    modifier: Modifier::Linear,
+                },
+            ],
+        );
         let xdg_shell_state = XdgShellState::new::<State>(&dh);
         let decoration_state = XdgDecorationState::new::<State>(&dh);
         let layer_shell_state = WlrLayerShellState::new::<State>(&dh);
@@ -158,6 +176,8 @@ impl Protocol {
             _decoration_state: decoration_state,
             layer_shell_state,
             shm_state,
+            dmabuf_state,
+            _dmabuf_global: dmabuf_global,
             screencopy,
             seat_state,
             seat,

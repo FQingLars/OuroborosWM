@@ -840,14 +840,14 @@ fn render_capture_places_the_shm_texture_inside_the_window() {
         .set(window, "title_height", serde_json::json!(0.0))
         .unwrap();
     workspace.refresh_styles().unwrap();
-    let frame = super::ShmFrame {
+    let frame = super::PendingFrame::Shm(super::ShmFrame {
         object: window,
         surface: None,
         width: 2,
         height: 2,
         format: vk::Format::B8G8R8A8_UNORM,
         pixels: [0, 0, 255, 255].repeat(4),
-    };
+    });
     let rendered = super::render_capture(&desktop, &mut workspace, frame).unwrap();
     assert_eq!(rendered.pixel_rgba(10, 10), Some([255, 0, 0, 255]));
     assert_eq!(rendered.pixel_rgba(0, 5), Some([0x11, 0x11, 0x11, 255]));

@@ -24,6 +24,9 @@ pub struct VulkanContext {
     device: ash::Device,
     queue: vk::Queue,
     queue_family_index: u32,
+    /// Whether the device exposes every extension needed to import client
+    /// dma-bufs as Vulkan images.
+    dmabuf_supported: bool,
 }
 
 impl fmt::Debug for VulkanContext {
@@ -139,42 +142,54 @@ impl VulkanContext {
         selection: DeviceSelection,
         surface: Option<vk::SurfaceKHR>,
     ) -> Result<Self, VulkanError> {
-        if surface.is_some() {
-            // SAFETY: `selection.physical_device` belongs to `instance`.
-            let extensions = match unsafe {
-                instance.enumerate_device_extension_properties(selection.physical_device)
-            } {
-                Ok(extensions) => extensions,
-                Err(error) => {
-                    destroy_instance(&entry, &instance, surface);
-                    return Err(VulkanError::EnumerateDeviceExtensions(error));
-                }
-            };
-            let has_swapchain = extensions.iter().any(|properties| {
-                // SAFETY: the loader returns null-terminated names.
-                (unsafe { CStr::from_ptr(properties.extension_name.as_ptr()) })
-                    == c"VK_KHR_swapchain"
-            });
-            if !has_swapchain {
+        // SAFETY: `selection.physical_device` belongs to `instance`.
+        let extensions = match unsafe {
+            instance.enumerate_device_extension_properties(selection.physical_device)
+        } {
+            Ok(extensions) => extensions,
+            Err(error) => {
                 destroy_instance(&entry, &instance, surface);
-                return Err(VulkanError::MissingDeviceExtension(
-                    "VK_KHR_swapchain".into(),
-                ));
+                return Err(VulkanError::EnumerateDeviceExtensions(error));
             }
+        };
+        let has_extension = |name: &std::ffi::CStr| {
+            extensions.iter().any(|properties| {
+                // SAFETY: the loader returns null-terminated names.
+                (unsafe { CStr::from_ptr(properties.extension_name.as_ptr()) }) == name
+            })
+        };
+        let has_swapchain = has_extension(ash::khr::swapchain::NAME);
+        if surface.is_some() && !has_swapchain {
+            destroy_instance(&entry, &instance, surface);
+            return Err(VulkanError::MissingDeviceExtension(
+                "VK_KHR_swapchain".into(),
+            ));
         }
+        // External-memory import is optional: a driver without the dma-buf
+        // extensions still renders shm clients, so the global stays advertised
+        // and only imports fail.
+        let dmabuf_supported = has_extension(ash::khr::external_memory::NAME)
+            && has_extension(ash::khr::external_memory_fd::NAME)
+            && has_extension(ash::ext::external_memory_dma_buf::NAME)
+            && has_extension(ash::ext::image_drm_format_modifier::NAME);
 
         let priorities = [1.0_f32];
         let queue_info = vk::DeviceQueueCreateInfo::default()
             .queue_family_index(selection.queue_family_index)
             .queue_priorities(&priorities);
-        let device_extensions: Vec<*const std::ffi::c_char> = if surface.is_some() {
-            vec![c"VK_KHR_swapchain".as_ptr()]
-        } else {
-            Vec::new()
-        };
+        let mut enabled_extensions: Vec<*const std::ffi::c_char> = Vec::new();
+        if surface.is_some() {
+            enabled_extensions.push(ash::khr::swapchain::NAME.as_ptr());
+        }
+        if dmabuf_supported {
+            enabled_extensions.push(ash::khr::external_memory::NAME.as_ptr());
+            enabled_extensions.push(ash::khr::external_memory_fd::NAME.as_ptr());
+            enabled_extensions.push(ash::ext::external_memory_dma_buf::NAME.as_ptr());
+            enabled_extensions.push(ash::ext::image_drm_format_modifier::NAME.as_ptr());
+        }
         let device_info = vk::DeviceCreateInfo::default()
             .queue_create_infos(std::slice::from_ref(&queue_info))
-            .enabled_extension_names(&device_extensions);
+            .enabled_extension_names(&enabled_extensions);
 
         // SAFETY: queue and device descriptions reference live stack values.
         let device = match unsafe {
@@ -196,6 +211,7 @@ impl VulkanContext {
             device,
             queue,
             queue_family_index: selection.queue_family_index,
+            dmabuf_supported,
         })
     }
 
@@ -227,6 +243,12 @@ impl VulkanContext {
     #[must_use]
     pub const fn queue_family_index(&self) -> u32 {
         self.queue_family_index
+    }
+
+    /// Whether client dma-bufs can be imported through external memory.
+    #[must_use]
+    pub const fn dmabuf_supported(&self) -> bool {
+        self.dmabuf_supported
     }
 
     /// Builds a graphics pipeline for `material` rendering into `format`.
@@ -783,6 +805,10 @@ pub enum VulkanError {
     TextureLimitReached,
     #[error("texture id space exhausted")]
     TextureIdOverflow,
+    #[error("dma-buf import is not supported by this Vulkan device")]
+    UnsupportedDmabuf,
+    #[error("invalid dma-buf image: {0}")]
+    InvalidDmabuf(String),
     #[error("unsupported draw command: {0}")]
     UnsupportedDrawCommand(&'static str),
     #[error("bundled font is invalid: {0}")]

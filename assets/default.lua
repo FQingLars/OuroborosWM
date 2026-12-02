@@ -2244,7 +2244,7 @@ function ui()
                     cmds[#cmds + 1] = strip
                 end
                 if th >= 1 then
-                    push_quad(cmds, 0, th - 1, w, 1, focused and "#00000090" or "#00000066", 3)
+                    push_quad(cmds, 0, th - 1, w, 1, focused and "#00000090" or "#00000066", 2)
                 end
 
                 local accent = app_accent(a, "window")
@@ -2259,7 +2259,7 @@ function ui()
                     3,
                     accent_height,
                     accent,
-                    4
+                    3
                 )
 
                 local label = a.app_id
@@ -2284,7 +2284,7 @@ function ui()
                     y = math.max(0, math.floor((th - size) / 2)),
                     size = size,
                     color = title_color,
-                    z = 5,
+                    z = 3,
                 }
 
                 local icon_colors = {
@@ -2318,14 +2318,14 @@ function ui()
                             button.width,
                             button.height,
                             plate,
-                            5
+                            3
                         )
                     end
                     local icon_color = icon_colors[button.kind]
                     if hovered or pressed then
                         icon_color = button.kind == "close" and "#ffb4c8" or "#ffffff"
                     end
-                    push_window_icon(cmds, button, icon_color, 6)
+                    push_window_icon(cmds, button, icon_color, 3)
                 end
             end
             local color = a.border_color or "#45475a"
@@ -2336,10 +2336,10 @@ function ui()
             end
             bw = math.max(0, math.min(bw, math.min(w, h) / 2))
             if bw > 0 then
-                cmds[#cmds + 1] = { x = 0, y = 0, width = w, height = bw, color = color, z = 4 }
-                cmds[#cmds + 1] = { x = 0, y = h - bw, width = w, height = bw, color = color, z = 4 }
-                cmds[#cmds + 1] = { x = 0, y = 0, width = bw, height = h, color = color, z = 4 }
-                cmds[#cmds + 1] = { x = w - bw, y = 0, width = bw, height = h, color = color, z = 4 }
+                cmds[#cmds + 1] = { x = 0, y = 0, width = w, height = bw, color = color, z = 3 }
+                cmds[#cmds + 1] = { x = 0, y = h - bw, width = w, height = bw, color = color, z = 3 }
+                cmds[#cmds + 1] = { x = 0, y = 0, width = bw, height = h, color = color, z = 3 }
+                cmds[#cmds + 1] = { x = w - bw, y = 0, width = bw, height = h, color = color, z = 3 }
             end
             return cmds
         end,
@@ -2933,9 +2933,13 @@ function ui()
     -- vignette over the builtin wallpaper, and it gives empty desktop clicks a
     -- target so "click outside" can dismiss the launcher. It is not a
     -- privileged layer: the same object API and hit-testing apply.
-    -- Previous window centres and decaying wake energy for the desktop shader.
-    local wake_prev = {}
-    local wake_energy = {}
+    -- Trail samples for the desktop wake shader. Each sample carries its own
+    -- remaining lifetime so rings keep expanding behind the window after it
+    -- stops, instead of staying centred on it and moving along.
+    local wake_trail = {}
+    local WAKE_LIFETIME_MS = 1000
+    local WAKE_SPACING = 16
+    local WAKE_POINTS = 20
 
     wm.type("desktop", {
         attributes = {
@@ -2996,48 +3000,60 @@ function ui()
             bands(false, "top", 110, 10, 0.10)
             bands(false, "bottom", 190, 16, 0.20)
 
-            -- Water wake for every visible client window. Previous centres are
-            -- kept in Lua, so moving a window leaves a fading ripple trail
-            -- instead of a shader hard-coded to one window type.
+            -- Water wake for every visible client window. A short trail of
+            -- previous centres is kept in Lua, so moving a window leaves a
+            -- fading wake instead of a ring that follows the window.
             for _, window in ipairs(ctx.windows or {}) do
                 local r = window.rect
                 if r ~= nil and w > 0 and h > 0 then
                     local current_x = (r.x + r.width / 2) / w
                     local current_y = (r.y + r.height / 2) / h
-                    local previous = wake_prev[window.id]
-                    if previous == nil then
-                        previous = { current_x, current_y }
-                        wake_prev[window.id] = previous
+                    local trail = wake_trail[window.id]
+                    if trail == nil then
+                        trail = {}
+                        wake_trail[window.id] = trail
                     end
-                    local moved = math.abs(current_x - previous[1]) * w > 1
-                        or math.abs(current_y - previous[2]) * h > 1
+                    local last = trail[#trail]
+                    local moved = last == nil
+                        or math.abs(current_x - last[1]) * w > WAKE_SPACING
+                        or math.abs(current_y - last[2]) * h > WAKE_SPACING
                     if moved then
-                        wake_energy[window.id] = 1.0
+                        trail[#trail + 1] = { current_x, current_y, WAKE_LIFETIME_MS }
+                        while #trail > WAKE_POINTS do
+                            table.remove(trail, 1)
+                        end
                     end
-                    local energy = wake_energy[window.id] or 0
-                    if energy > 0.01 then
-                        cmds[#cmds + 1] = {
-                            x = 0,
-                            y = 0,
-                            width = w,
-                            height = h,
-                            color = "#00000000",
-                            material = "wake",
-                            params = {
-                                previous[1],
-                                previous[2],
-                                current_x,
-                                current_y,
-                                energy,
-                                26.0,
-                                0.9,
-                                0.0,
-                            },
-                            z = 1,
-                        }
+                    for index = 1, #trail - 1 do
+                        local previous = trail[index]
+                        local current = trail[index + 1]
+                        local life = current[3] / WAKE_LIFETIME_MS
+                        if life > 0.02 then
+                            -- Newest samples leave the brightest rings; each
+                            -- sample keeps its own lifetime, so the wake keeps
+                            -- expanding behind the window instead of being a
+                            -- ring that moves together with it.
+                            local strength = life * life * 1.8
+                            cmds[#cmds + 1] = {
+                                x = 0,
+                                y = 0,
+                                width = w,
+                                height = h,
+                                color = "#00000000",
+                                material = "wake",
+                                params = {
+                                    previous[1],
+                                    previous[2],
+                                    current[1],
+                                    current[2],
+                                    strength,
+                                    16.0,
+                                    1.0,
+                                    0.0,
+                                },
+                                z = 1,
+                            }
+                        end
                     end
-                    previous[1] = current_x
-                    previous[2] = current_y
                 end
             end
             return cmds
@@ -3065,12 +3081,19 @@ function ui()
         -- `frame_interval` above throttles dispatch to ~30 fps; returning true
         -- keeps the object armed until the config is rebuilt.
         on_frame = function(self, event)
-            for id, energy in pairs(wake_energy) do
-                local next = energy - event.dt_ms / 700
-                if next <= 0 then
-                    wake_energy[id] = nil
+            for id, trail in pairs(wake_trail) do
+                local kept = {}
+                for index = 1, #trail do
+                    local point = trail[index]
+                    point[3] = point[3] - event.dt_ms
+                    if point[3] > 0 then
+                        kept[#kept + 1] = point
+                    end
+                end
+                if #kept == 0 then
+                    wake_trail[id] = nil
                 else
-                    wake_energy[id] = next
+                    wake_trail[id] = kept
                 end
             end
             return true

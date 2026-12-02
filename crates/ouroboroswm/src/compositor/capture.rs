@@ -3,7 +3,7 @@ use super::*;
 pub(super) fn render_capture(
     desktop: &DesktopConfig,
     workspace: &mut Workspace,
-    frame: ShmFrame,
+    frame: PendingFrame,
 ) -> Result<ouroboroswm_renderer::RenderedFrame, Box<dyn Error>> {
     let scale = desktop.scale.max(f64::EPSILON) as f32;
     let width = dimension(desktop.width * scale, "config.desktop.width")?;
@@ -14,11 +14,17 @@ pub(super) fn render_capture(
     workspace.ensure_materials(&mut renderer)?;
     workspace.ensure_images(&mut renderer)?;
     workspace.finish_animations();
-    let texture =
-        renderer
-            .textures_mut()
-            .upload(frame.width, frame.height, frame.format, &frame.pixels)?;
-    let windows = [WindowDraw::new(frame.object, Some(texture))];
+    let object = frame.object();
+    let texture = match frame {
+        PendingFrame::Shm(frame) => renderer.textures_mut().upload(
+            frame.width,
+            frame.height,
+            frame.format,
+            &frame.pixels,
+        )?,
+        PendingFrame::Dmabuf(frame) => renderer.textures_mut().import_dmabuf(frame.image)?,
+    };
+    let windows = [WindowDraw::new(object, Some(texture))];
     let scene = workspace
         .scene(desktop, &windows, renderer.material())?
         .scaled(scale);
@@ -28,14 +34,22 @@ pub(super) fn render_capture(
 
 pub(super) fn capture_buffer(state: &mut State, surface: &WlSurface, object: ObjectId) {
     match take_shm_update(surface) {
-        Some(ShmUpdate::Frame(copied)) => state.pending.push(ShmFrame {
+        Some(ShmUpdate::Frame(copied)) => state.pending.push(PendingFrame::Shm(ShmFrame {
             object,
             surface: Some(surface.clone()),
             width: copied.width,
             height: copied.height,
             format: copied.format,
             pixels: copied.pixels,
-        }),
+        })),
+        Some(ShmUpdate::Dmabuf(image, buffer)) => {
+            state.pending.push(PendingFrame::Dmabuf(DmabufFrame {
+                object,
+                surface: Some(surface.clone()),
+                image,
+                _buffer: DmabufBuffer(Some(buffer)),
+            }))
+        }
         Some(ShmUpdate::Removed) => {
             // `wl_surface.attach(null)` means the client has no content. Drop
             // the texture so the previous frame cannot linger as a ghost.
@@ -48,6 +62,10 @@ pub(super) fn capture_buffer(state: &mut State, surface: &WlSurface, object: Obj
 
 pub(super) enum ShmUpdate {
     Frame(CopiedShm),
+    /// The dmabuf stays alive until the renderer imports it; the `wl_buffer`
+    /// is released by [`DmabufBuffer`] after the copy, or when the pending
+    /// frame is dropped without being imported.
+    Dmabuf(DmabufImage, wl_buffer::WlBuffer),
     Removed,
 }
 
@@ -67,6 +85,16 @@ pub(super) fn take_shm_update(surface: &WlSurface) -> Option<ShmUpdate> {
     });
     match buffer {
         Some(BufferAssignment::NewBuffer(buffer)) => {
+            if let Ok(dmabuf) = get_dmabuf(&buffer) {
+                return match dmabuf_image(dmabuf) {
+                    Ok(image) => Some(ShmUpdate::Dmabuf(image, buffer)),
+                    Err(error) => {
+                        eprintln!("cannot import dmabuf: {error}");
+                        buffer.release();
+                        None
+                    }
+                };
+            }
             let copied = with_buffer_contents(&buffer, copy_shm);
             buffer.release();
             match copied {
@@ -128,8 +156,56 @@ fn peek_shm_update(surface: &WlSurface) -> Option<ShmUpdate> {
 pub(super) fn take_shm_frame(surface: &WlSurface) -> Option<CopiedShm> {
     match take_shm_update(surface)? {
         ShmUpdate::Frame(copied) => Some(copied),
+        ShmUpdate::Dmabuf(_, buffer) => {
+            // Cursor and drag images are CPU-uploaded; dmabuf icons are not
+            // supported yet, so release the client buffer instead of
+            // stalling its pool.
+            buffer.release();
+            None
+        }
         ShmUpdate::Removed => None,
     }
+}
+
+/// Whether the dmabuf uses the single-plane linear ARGB/XRGB subset the
+/// renderer can import.
+pub(super) fn dmabuf_supported(dmabuf: &Dmabuf) -> bool {
+    use smithay::backend::allocator::{Buffer, Fourcc, Modifier};
+
+    if dmabuf.num_planes() != 1 || dmabuf.format().modifier != Modifier::Linear {
+        return false;
+    }
+    let size = dmabuf.size();
+    size.w > 0 && size.h > 0 && matches!(dmabuf.format().code, Fourcc::Argb8888 | Fourcc::Xrgb8888)
+}
+
+/// Converts a Smithay dmabuf into the descriptor consumed by the Vulkan
+/// renderer. Only the formats advertised by `dmabuf_supported` are accepted.
+pub(super) fn dmabuf_image(dmabuf: &Dmabuf) -> Result<DmabufImage, String> {
+    use smithay::backend::allocator::{Buffer, Fourcc};
+
+    if !dmabuf_supported(dmabuf) {
+        return Err("unsupported dmabuf format or modifier".to_owned());
+    }
+    let size = dmabuf.size();
+    let width = u32::try_from(size.w).map_err(|_| "dmabuf width is invalid".to_owned())?;
+    let height = u32::try_from(size.h).map_err(|_| "dmabuf height is invalid".to_owned())?;
+    let format = dmabuf.format();
+    let mut planes = Vec::with_capacity(dmabuf.num_planes());
+    for ((fd, offset), stride) in dmabuf.handles().zip(dmabuf.offsets()).zip(dmabuf.strides()) {
+        let fd = fd
+            .try_clone_to_owned()
+            .map_err(|error| format!("clone dmabuf fd: {error}"))?;
+        planes.push(DmabufPlane { fd, offset, stride });
+    }
+    Ok(DmabufImage {
+        width,
+        height,
+        format: vk::Format::B8G8R8A8_UNORM,
+        modifier: u64::from(format.modifier),
+        opaque: format.code == Fourcc::Xrgb8888,
+        planes,
+    })
 }
 
 /// A client-provided cursor image (`wl_pointer.set_cursor`).
@@ -219,6 +295,18 @@ pub(super) fn capture_cursor_surface(state: &mut State, surface: &WlSurface, cur
             }
             state.mark_dirty();
         }
+        Some(ShmUpdate::Dmabuf(_, buffer)) => {
+            // Cursor images are CPU-uploaded; a dmabuf cursor is not
+            // supported yet. Release the client buffer and drop any stale
+            // cursor frame so the previous image does not linger.
+            buffer.release();
+            if current {
+                state.cursor_surface_frame = None;
+            } else {
+                state.cursor_candidates.remove(surface);
+            }
+            state.mark_dirty();
+        }
         Some(ShmUpdate::Removed) => {
             if current {
                 state.cursor_surface_frame = None;
@@ -241,6 +329,52 @@ pub(crate) struct ShmFrame {
     pub(crate) height: u32,
     pub(crate) format: vk::Format,
     pub(crate) pixels: Vec<u8>,
+}
+
+/// A committed client buffer waiting for the presentation loop to turn it into
+/// a texture. Shm frames carry copied pixels; dmabuf frames carry the imported
+/// plane descriptors and keep the `wl_buffer` alive until the copy completes.
+pub(crate) enum PendingFrame {
+    Shm(ShmFrame),
+    Dmabuf(DmabufFrame),
+}
+
+impl PendingFrame {
+    pub(crate) fn object(&self) -> ObjectId {
+        match self {
+            Self::Shm(frame) => frame.object,
+            Self::Dmabuf(frame) => frame.object,
+        }
+    }
+
+    pub(crate) fn surface(&self) -> Option<&WlSurface> {
+        match self {
+            Self::Shm(frame) => frame.surface.as_ref(),
+            Self::Dmabuf(frame) => frame.surface.as_ref(),
+        }
+    }
+}
+
+pub(crate) struct DmabufFrame {
+    pub(crate) object: ObjectId,
+    pub(crate) surface: Option<WlSurface>,
+    pub(crate) image: DmabufImage,
+    /// Released after the renderer has copied the dmabuf into an owned
+    /// texture, or when the pending frame is discarded.
+    pub(crate) _buffer: DmabufBuffer,
+}
+
+/// Releases the `wl_buffer` on drop so discarded frames cannot exhaust the
+/// client's buffer pool. Smithay will not release a buffer that was taken from
+/// `SurfaceAttributes` before `on_commit_buffer_handler`.
+pub(crate) struct DmabufBuffer(Option<wl_buffer::WlBuffer>);
+
+impl Drop for DmabufBuffer {
+    fn drop(&mut self) {
+        if let Some(buffer) = self.0.take() {
+            buffer.release();
+        }
+    }
 }
 
 pub(crate) struct CopiedShm {

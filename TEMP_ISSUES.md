@@ -37,11 +37,13 @@
   поверхности (shm, hotspot, buffer_scale); анимационные кадры XCursor не
   проигрываются, dmabuf-курсоры не поддерживаются.
 - Нет HDR и multi-GPU.
-- `zwp_linux_dmabuf_v1` не рекламируется: клиентские буферы принимаются только
-  через `wl_shm`. Qt/Telegram/Steam, которые идут через Vulkan/EGL + dmabuf,
-  открывают окно, но остаются пустыми (Telegram log: «there is no
-  EGL_WL_bind_wayland_display»). Это следующий крупный примитив рендерера, а не
-  ошибка конфига.
+- `zwp_linux_dmabuf_v1` рекламирует только linear single-plane ARGB8888/
+  XRGB8888. Буфер импортируется через Vulkan external memory + explicit DRM
+  modifier (`VK_EXT_external_memory_dma_buf`,
+  `VK_EXT_image_drm_format_modifier`) и копируется в owned texture; после
+  импорта `wl_buffer` отпускается. Multi-plane и произвольные modifier'ы,
+  dmabuf-курсоры и dmabuf-DnD-иконки не поддержаны. Explicit fence sync нет:
+  считаем, что клиент закончил запись до commit.
 - Нет тестов реального scanout на нескольких GPU/коннекторах.
 
 ## Output / DRM

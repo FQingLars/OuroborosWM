@@ -481,6 +481,16 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   колбэке `with_buffer_contents` и не храни указатель. Сразу после копирования
   вызывай `buffer.release()`: Smithay не увидит забранный буфер и не освободит
   его, клиент исчерпает shm-пул и зависнет после первых кадров.
+- **`zwp_linux_dmabuf_v1` — linear ARGB/XRGB, импорт в Vulkan.** Глобал
+  регистрируется через Smithay `DmabufState`/`DmabufHandler` и рекламирует
+  только `DRM_FORMAT_MOD_LINEAR` с `Argb8888`/`Xrgb8888`. `capture.rs` строит
+  `DmabufImage` (dup fd, offset, stride), а `Presenter::upload_pending`
+  вызывает `TextureRenderer::import_dmabuf`: external `VkImage` с explicit
+  modifier, импорт fd через `VK_EXT_external_memory_dma_buf`, копирование в
+  owned texture и `wl_buffer.release()` после fence. XRGB получает alpha=1 во
+  view, иначе текстура становится прозрачной. Multi-plane и произвольные
+  modifier'ы, dmabuf-курсоры и dmabuf-DnD-иконки не поддержаны; explicit fence
+  sync нет — считаем, что клиент закончил запись до commit.
 - **Рамка окна рисуется поверх текстуры.** Заголовок — `title_background` /
   `title_color` / `title_height` из схемы `window` (тема ставит 30 px; fallback
   Lua — `TITLEBAR_HEIGHT = 30`), затем `border_color` / `border_width`. Текстура
@@ -811,7 +821,8 @@ popup grab имеет приоритет. IME реализован: `zwp_text_in
   resize/move/scale начинают с full. `--compositor` без цикла презентации не
   имеет damage-регионов, поэтому перед захватом любой `dirty` инвалидирует все
   outputs (full), а после захвата флаг сбрасывается. Рендер всегда полного
-  региона; linux-dmabuf не рекламируется.
+  региона; сам screencopy предлагает только `wl_shm`, глобальный
+  `zwp_linux_dmabuf_v1` к нему отношения не имеет.
   `--compositor` лениво создаёт offscreen-контекст при первом `copy` и держит
   последний shm-кадр каждого объекта; без Vulkan кадры получают `failed`, а
   композитор продолжает работу. Неверный буфер/размер — `failed`, повторный
@@ -949,9 +960,10 @@ VT pause/resume на свободном VT не покрыты автотест�
 рендерят `Scene` через Vulkan и пишут бинарный PPM. `--capture` ждёт первый
 shm-commit, затем ~400 мс собирает свежие кадры и пишет последний. Для смоука
 есть `crates/ouroboroswm/examples/shm_client.rs`
-(`cargo run -p ouroboroswm --example shm_client`). `kitty` тоже отдаёт `wl_shm`
-(композитор не рекламирует dmabuf), поэтому его содержимое попадает в кадр, но
-первый commit может быть только фоном. `--compositor` остаётся протокольным:
+(`cargo run -p ouroboroswm --example shm_client`). `kitty` тоже умеет `wl_shm`
+и выбирает его, хотя dmabuf теперь поддержан; оба пути приходят к одному
+upload/import текстур. Первый commit может быть только фоном. `--compositor`
+остаётся протокольным:
 принимает клиентов и xdg-toplevel, но без output и ввода. Это ожидаемый этап,
 а не баг.
 

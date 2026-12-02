@@ -31,7 +31,7 @@ mod text;
 pub use offscreen::{OffscreenTarget, RenderedFrame};
 pub use scene::SceneRenderer;
 pub use swapchain::Swapchain;
-pub use texture::{TextureId, TextureRenderer};
+pub use texture::{DmabufImage, DmabufPlane, TextureId, TextureRenderer};
 pub use vulkan::{GraphicsPipeline, VulkanContext, VulkanError};
 
 /// Default 8-bit format for offscreen frames and pipelines.

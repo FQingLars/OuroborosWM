@@ -143,6 +143,17 @@ pub(crate) fn find_memory_type(
     requirements: vk::MemoryRequirements,
     properties: vk::MemoryPropertyFlags,
 ) -> Result<u32, VulkanError> {
+    find_memory_type_masked(context, requirements, u32::MAX, properties)
+}
+
+/// Finds a memory type that satisfies both the image requirements and an
+/// externally supplied bitmask (for example `VkMemoryFdPropertiesKHR`).
+pub(crate) fn find_memory_type_masked(
+    context: &VulkanContext,
+    requirements: vk::MemoryRequirements,
+    memory_type_bits: u32,
+    properties: vk::MemoryPropertyFlags,
+) -> Result<u32, VulkanError> {
     // SAFETY: the physical device belongs to the instance.
     let memory_properties = unsafe {
         context
@@ -150,7 +161,7 @@ pub(crate) fn find_memory_type(
             .get_physical_device_memory_properties(context.physical_device())
     };
     for index in 0..memory_properties.memory_type_count {
-        let supported = requirements.memory_type_bits & (1 << index) != 0;
+        let supported = requirements.memory_type_bits & memory_type_bits & (1 << index) != 0;
         let flags = memory_properties.memory_types[index as usize].property_flags;
         if supported && flags.contains(properties) {
             return Ok(index);
