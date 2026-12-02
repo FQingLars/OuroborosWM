@@ -199,7 +199,24 @@ impl Workspace {
             };
             let type_name = self.object_type_name(id);
             let window = surfaces.get(&id).copied();
-            let content = self.content_rect(id).unwrap_or(node.rect());
+            let presentation = self.presentation_for(id);
+            let origin = Rect::new(
+                node.rect().x + presentation.x,
+                node.rect().y + presentation.y,
+                node.rect().width,
+                node.rect().height,
+            );
+            let content = self
+                .content_rect(id)
+                .map(|rect| {
+                    Rect::new(
+                        rect.x + presentation.x,
+                        rect.y + presentation.y,
+                        rect.width,
+                        rect.height,
+                    )
+                })
+                .unwrap_or(origin);
             let drawn = self.behavior.draw(
                 &self.tree,
                 self.shell.inspector(),
@@ -212,36 +229,39 @@ impl Workspace {
             match drawn {
                 Some(Ok(commands)) => push_ui_commands(
                     &mut scene,
-                    node.rect(),
+                    origin,
                     content,
                     node.z(),
                     &commands,
                     &assets,
                     style,
                     window,
+                    presentation.opacity,
                 ),
                 Some(Err(error)) => {
                     eprintln!("lua draw for #{}: {error}", id.get());
                     push_object(
                         &mut scene,
-                        node.rect(),
+                        origin,
                         node.z(),
                         &type_name,
                         style,
                         &assets,
+                        presentation.opacity,
                     )?;
-                    push_surface(&mut scene, content, node.z(), window);
+                    push_surface(&mut scene, content, node.z(), window, presentation.opacity);
                 }
                 None => {
                     push_object(
                         &mut scene,
-                        node.rect(),
+                        origin,
                         node.z(),
                         &type_name,
                         style,
                         &assets,
+                        presentation.opacity,
                     )?;
-                    push_surface(&mut scene, content, node.z(), window);
+                    push_surface(&mut scene, content, node.z(), window, presentation.opacity);
                 }
             }
         }
@@ -271,12 +291,18 @@ pub(super) fn first_panel(
     Ok(None)
 }
 
-fn push_surface(scene: &mut Scene, rect: Rect, z: i32, window: Option<&WindowDraw>) {
+fn push_surface(scene: &mut Scene, rect: Rect, z: i32, window: Option<&WindowDraw>, opacity: f32) {
     let Some(window) = window else {
         return;
     };
     let base = 10 + z.saturating_mul(4);
-    push_window_surface(scene, rect, base + 1, window, Color::WHITE);
+    push_window_surface(
+        scene,
+        rect,
+        base + 1,
+        window,
+        with_opacity(Color::WHITE, opacity),
+    );
 }
 
 /// Draws a client surface and its subsurface tree.
@@ -359,6 +385,7 @@ fn push_ui_commands(
     assets: &SceneAssets<'_>,
     style: &ComputedStyle,
     window: Option<&WindowDraw>,
+    presentation_opacity: f32,
 ) {
     let base = 10 + z.saturating_mul(4);
     let shader_scale = assets.shader_scale(style);
@@ -377,7 +404,9 @@ fn push_ui_commands(
                 else {
                     continue;
                 };
-                let Ok(color) = Color::from_hex(color) else {
+                let Ok(color) =
+                    Color::from_hex(color).map(|color| with_opacity(color, presentation_opacity))
+                else {
                     eprintln!("lua draw: invalid color '{color}'");
                     continue;
                 };
@@ -413,7 +442,9 @@ fn push_ui_commands(
                 if material.is_some() {
                     eprintln!("lua draw: custom materials on text are not supported");
                 }
-                let Ok(color) = Color::from_hex(color) else {
+                let Ok(color) =
+                    Color::from_hex(color).map(|color| with_opacity(color, presentation_opacity))
+                else {
                     eprintln!("lua draw: invalid color '{color}'");
                     continue;
                 };
@@ -430,7 +461,9 @@ fn push_ui_commands(
                 let Some(window) = window else {
                     continue;
                 };
-                let Ok(tint) = Color::from_hex(tint) else {
+                let Ok(tint) =
+                    Color::from_hex(tint).map(|color| with_opacity(color, presentation_opacity))
+                else {
                     eprintln!("lua draw: invalid surface tint '{tint}'");
                     continue;
                 };
@@ -449,7 +482,9 @@ fn push_ui_commands(
                 let Some(texture) = assets.image(name) else {
                     continue;
                 };
-                let Ok(tint) = Color::from_hex(tint) else {
+                let Ok(tint) =
+                    Color::from_hex(tint).map(|color| with_opacity(color, presentation_opacity))
+                else {
                     eprintln!("lua draw: invalid image tint '{tint}'");
                     continue;
                 };
@@ -498,6 +533,7 @@ fn push_object(
     type_name: &str,
     style: &ComputedStyle,
     assets: &SceneAssets<'_>,
+    presentation_opacity: f32,
 ) -> Result<(), Box<dyn Error>> {
     if rect.is_empty() || !rect.is_finite() {
         return Ok(());
@@ -508,7 +544,7 @@ fn push_object(
     let material = assets.material(material_name);
     let shader_params = assets.shader_params(style, material_name);
     let shader_scale = assets.shader_scale(style);
-    let opacity = style_opacity(style);
+    let opacity = style_opacity(style) * presentation_opacity;
 
     // A simple hard-edged drop shadow behind the object. It is drawn one z
     // below the background so the opaque fill hides the overlap; there is no

@@ -308,6 +308,15 @@ pub struct WindowAction {
     pub animate: bool,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Presentation {
+    /// Multiplied into every draw command of the object and its descendants.
+    pub opacity: f32,
+    /// Scene-space offset applied only while composing the frame.
+    pub x: f32,
+    pub y: f32,
+}
+
 /// Result of dispatching one event.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BehaviorOutcome {
@@ -323,6 +332,8 @@ pub struct BehaviorOutcome {
     /// Keep receiving pointer move/up/click for this object until release.
     pub capture: bool,
     pub rect: Option<Rect>,
+    /// Presentation-only transform for this frame; never changes canonical geometry.
+    pub presentation: Option<Presentation>,
     /// Multiple window actions for workspace/minimize/focus-stack policy.
     pub windows: Vec<WindowAction>,
     /// Stop running this object's `on_frame` handler after this result.
@@ -717,6 +728,9 @@ impl BehaviorRuntime {
                 outcome.close |= result.close;
                 outcome.capture |= result.capture;
                 outcome.windows.extend(result.windows);
+                if let Some(presentation) = result.presentation {
+                    outcome.presentation = Some(presentation);
+                }
                 outcome.request_frame |= result.request_frame;
                 outcome.stop = stop || result.stop;
                 if let Some(rect) = result.rect {
@@ -958,6 +972,9 @@ impl BehaviorRuntime {
                     outcome.close |= result.close;
                     outcome.capture |= result.capture;
                     outcome.windows.extend(result.windows);
+                    if let Some(presentation) = result.presentation {
+                        outcome.presentation = Some(presentation);
+                    }
                     outcome.request_frame |= result.request_frame;
                     if let Some(rect) = result.rect {
                         outcome.rect = Some(rect);
@@ -1085,6 +1102,9 @@ impl BehaviorRuntime {
                 outcome.close |= result.close;
                 outcome.capture |= result.capture;
                 outcome.windows.extend(result.windows);
+                if let Some(presentation) = result.presentation {
+                    outcome.presentation = Some(presentation);
+                }
                 outcome.request_frame |= result.request_frame;
                 if let Some(rect) = result.rect {
                     outcome.rect = Some(rect);
@@ -1499,6 +1519,7 @@ struct HandlerResult {
     close: bool,
     capture: bool,
     rect: Option<Rect>,
+    presentation: Option<Presentation>,
     windows: Vec<WindowAction>,
     stop: bool,
     request_frame: bool,
@@ -1544,6 +1565,21 @@ fn parse_handler_result(object: ObjectId, value: Value) -> Result<HandlerResult,
             }
             if let Some(windows) = table.get::<Option<Table>>("windows")? {
                 result.windows = parse_window_actions(&windows)?;
+            }
+            if let Some(present) = table.get::<Option<Table>>("present")? {
+                let opacity = present.get::<Option<f64>>("opacity")?.unwrap_or(1.0);
+                let x = present.get::<Option<f64>>("x")?.unwrap_or(0.0);
+                let y = present.get::<Option<f64>>("y")?.unwrap_or(0.0);
+                if !opacity.is_finite() || !x.is_finite() || !y.is_finite() {
+                    return Err(ConfigError::Lua(mlua::Error::runtime(
+                        "handler `present` values must be finite",
+                    )));
+                }
+                result.presentation = Some(Presentation {
+                    opacity: opacity.clamp(0.0, 1.0) as f32,
+                    x: x as f32,
+                    y: y as f32,
+                });
             }
             Ok(result)
         }

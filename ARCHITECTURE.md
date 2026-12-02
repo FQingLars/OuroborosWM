@@ -171,7 +171,7 @@ begin → validate → prepare → commit → reconcile
 | Исключение | Правило удаления |
 | --- | --- |
 | `set_computed` доступен как обход каскада | Оставить только внутреннему style engine |
-| Анимация меняет canonical rect, а не presentation projection | Отделить presentation-геометрию от committed tree |
+| Анимация всё ещё может вернуть `rect` и изменить canonical geometry | Presentation через `present`; canonical rect — только layout/явные действия |
 | Lua handler всё ещё возвращает ad-hoc таблицу `{consume,capture,set,rect,...}`; adapter переводит её в `EffectBatch` | Типизированный Lua outcome/прямой `EffectBatch` без промежуточной таблицы |
 | `wm.behavior` заменяет поведение целиком | Явный merge с версионированием |
 | `Workspace` ~2k строк, `behavior.rs` ~1.9k, `default.lua` ~3.2k | Разрезать по ответственности после IR-адаптера |
@@ -190,7 +190,9 @@ legacy-путей в той же серии. Обратная совместим
 2. **Адаптер** — `wm.spawn/style/behavior` проходят через IR; неизвестное —
    ошибка загрузки; `default.lua` мигрирует.
 3. **Геометрия** — все canonical изменения через `GeometryProposal` (сделано).
-   **Анимации** — presentation projection, не пишут canonical rect (осталось).
+   **Анимации** — `present` transform в сцене (сделано); `on_frame` всё ещё
+   может вернуть `rect`, если нужно намеренно изменить committed geometry.
+   Отдельная presentation-геометрия (rect/scale) пока не реализована.
 4. **Computed style** — единственный источник рендера; инспектор видит всю
    схему.
 5. **Декомпозиция** — `Workspace`, `behavior`, `config`, `scene_builder`,

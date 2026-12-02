@@ -26,7 +26,7 @@ use ouroboroswm_style::{
     ComputedStyle, Layer, PropertyDefinition, Rule, Selector, StyleEngine, StyleSheet,
 };
 use ouroboroswm_ui::{
-    ActionTarget, BehaviorOutcome, BehaviorRuntime, EventKind, GestureInput, KeyMods,
+    ActionTarget, BehaviorOutcome, BehaviorRuntime, EventKind, GestureInput, KeyMods, Presentation,
     SessionAction, StyleMeta, StyleRuntime, UiConfig, UiDrawCommand, UiImage,
 };
 use ouroboroswm_ui_ir::{
@@ -181,6 +181,8 @@ pub struct Workspace {
     visibility_changes: Vec<VisibilityChange>,
     history: Vec<InspectorChange>,
     redo: Vec<InspectorChange>,
+    /// Presentation-only transforms keyed by object; never part of the tree.
+    presentations: HashMap<ObjectId, Presentation>,
     frames: FrameClock,
     timers: TimerClock,
 }
@@ -397,6 +399,7 @@ impl Workspace {
             visibility_changes: Vec::new(),
             history: Vec::new(),
             redo: Vec::new(),
+            presentations: HashMap::new(),
             frames: FrameClock::default(),
             timers: TimerClock::default(),
         };
@@ -756,6 +759,7 @@ impl Workspace {
                 self.frames.next_due.remove(&id);
                 self.frames.last.remove(&id);
                 self.frames.finished.insert(id);
+                self.presentations.remove(&id);
                 continue;
             };
             ran = true;
@@ -764,8 +768,12 @@ impl Workspace {
             self.frames
                 .next_due
                 .insert(id, now + std::time::Duration::from_millis(interval));
+            let has_presentation = outcome.presentation.is_some();
             let stop = outcome.stop || !outcome.errors.is_empty();
             let failed = self.apply_outcome(id, outcome).is_err();
+            if !has_presentation || stop || failed {
+                self.presentations.remove(&id);
+            }
             if stop || failed {
                 self.frames.active.remove(&id);
                 self.frames.next_due.remove(&id);
@@ -1021,6 +1029,28 @@ impl Workspace {
                 .copied()
                 .filter(|object| self.tree.contains(*object)),
         }
+    }
+
+    /// Cumulative presentation transform for an object and its ancestors.
+    ///
+    /// This is frame-only: it never touches `ObjectTree::rect` or xdg state.
+    fn presentation_for(&self, object: ObjectId) -> Presentation {
+        let mut out = Presentation {
+            opacity: 1.0,
+            x: 0.0,
+            y: 0.0,
+        };
+        let mut current = Some(object);
+        while let Some(id) = current {
+            if let Some(presentation) = self.presentations.get(&id) {
+                out.opacity *= presentation.opacity;
+                out.x += presentation.x;
+                out.y += presentation.y;
+            }
+            current = self.tree.object(id).ok().and_then(|node| node.parent());
+        }
+        out.opacity = out.opacity.clamp(0.0, 1.0);
+        out
     }
 
     /// Topmost visible bound object under a scene point, ordered by `(z, id)`.
@@ -1448,6 +1478,9 @@ impl Workspace {
             }
         }
         self.write_geometry(&geometry)?;
+        if let Some(presentation) = outcome.presentation {
+            self.presentations.insert(target, presentation);
+        }
 
         if relayout
             && let Some(root) = self.tree.object(self.root).ok().map(|node| node.rect())

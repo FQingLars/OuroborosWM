@@ -313,21 +313,8 @@ function ui()
         return "#" .. hex:sub(1, 6) .. string.format("%02x", value)
     end
 
-    -- Multiplies the alpha channel that is already present in a colour (or
-    -- adds one when the hex string is #rrggbb). Used to fade a whole draw
-    -- command list without touching every visual constant.
-    local function multiply_alpha(hex, factor)
-        hex = tostring(hex or "#ffffff"):gsub("#", "")
-        if #hex < 6 then
-            return "#ffffff"
-        end
-        local value = #hex >= 8 and tonumber(hex:sub(7, 8), 16) or 255
-        value = math.floor((value or 255) * math.max(0, math.min(1, factor)) + 0.5)
-        return "#" .. hex:sub(1, 6) .. string.format("%02x", value)
-    end
-
     -- Animations are Lua-only policy: the tree keeps the final rectangle, so
-    -- xdg configure is sent once, and `draw` applies the transient fade/slide.
+    -- xdg configure is sent once, and `on_frame` emits a presentation transform.
     local function start_animation(key, duration, from_alpha, to_alpha, from_dy, to_dy, kind)
         animations[key] = {
             elapsed = 0,
@@ -384,26 +371,6 @@ function ui()
             return anim, true
         end
         return anim, false
-    end
-
-    local function transform_commands(cmds, anim)
-        if anim == nil then
-            return cmds
-        end
-        local alpha = math.max(0, math.min(1, anim.alpha or 1))
-        local dy = anim.dy or 0
-        for _, command in ipairs(cmds) do
-            if command.color ~= nil then
-                command.color = multiply_alpha(command.color, alpha)
-            end
-            if command.tint ~= nil then
-                command.tint = multiply_alpha(command.tint, alpha)
-            end
-            if dy ~= 0 and command.y ~= nil then
-                command.y = command.y + dy
-            end
-        end
-        return cmds
     end
 
     local function gradient_rects(x, y, width, height, top, bottom, z, steps)
@@ -1265,12 +1232,12 @@ function ui()
                 color = a.muted or "#7f849c",
                 z = 2,
             }
-            return transform_commands(cmds, animations["session"])
+            return cmds
         end,
         on_frame = function(self, event)
-            local _, done = step_animation("session", event.dt_ms)
+            local anim, done = step_animation("session", event.dt_ms)
             if not done then
-                return true
+                return { present = { opacity = anim.alpha, y = anim.dy } }
             end
             animations["session"] = nil
             if session_closing then
@@ -2027,12 +1994,12 @@ function ui()
                 color = a.hint_color or "#6c7086",
                 z = 2,
             }
-            return transform_commands(cmds, animations["launcher"])
+            return cmds
         end,
         on_frame = function(self, event)
-            local _, done = step_animation("launcher", event.dt_ms)
+            local anim, done = step_animation("launcher", event.dt_ms)
             if not done then
-                return true
+                return { present = { opacity = anim.alpha, y = anim.dy } }
             end
             animations["launcher"] = nil
             if launcher_closing then
@@ -2248,13 +2215,13 @@ function ui()
                 cmds[#cmds + 1] = { x = 0, y = 0, width = bw, height = h, color = color, z = 4 }
                 cmds[#cmds + 1] = { x = w - bw, y = 0, width = bw, height = h, color = color, z = 4 }
             end
-            return transform_commands(cmds, animations[window_key(self.id)])
+            return cmds
         end,
         on_frame = function(self, event)
             local key = window_key(self.id)
             local anim, done = step_animation(key, event.dt_ms)
             if not done then
-                return true
+                return { present = { opacity = anim.alpha, y = anim.dy } }
             end
             animations[key] = nil
             if anim ~= nil and anim.kind == "close" then

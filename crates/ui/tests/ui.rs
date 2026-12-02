@@ -1394,3 +1394,41 @@ fn global_on_frame_is_rejected_in_favor_of_object_handlers() {
     "#;
     assert!(UiConfig::load(source).is_err());
 }
+
+#[test]
+fn presentation_is_parsed_from_handler_outcomes() {
+    let source = r##"
+        function ui()
+            wm.type("probe", {
+                attributes = {},
+                on_click = function(self)
+                    return { present = { opacity = 0.4, x = 3, y = -2 } }
+                end,
+            })
+            wm.spawn("probe", nil, {
+                name = "p",
+                rect = { x = 0, y = 0, width = 10, height = 10 },
+            })
+        end
+    "##;
+    let config = UiConfig::load(source).unwrap();
+    let (mut tree, mut shell, root) = tree_and_shell();
+    let applied = config.apply(&mut tree, &mut shell, root).unwrap();
+    let probe = applied.by_name["p"];
+    let outcome = applied.behavior.dispatch(
+        &tree,
+        shell.inspector(),
+        Some(&applied.styles),
+        &names(&applied),
+        EventKind::Click,
+        probe,
+        1.0,
+        1.0,
+        Some(1),
+        None,
+    );
+    let presentation = outcome.presentation.expect("presentation is parsed");
+    assert!((presentation.opacity - 0.4).abs() < 0.001);
+    assert!((presentation.x - 3.0).abs() < 0.001);
+    assert!((presentation.y + 2.0).abs() < 0.001);
+}

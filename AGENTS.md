@@ -152,7 +152,8 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   существующий тип, включая встроенные `window` и `popup`; неизвестный тип —
   ошибка на apply. Сигнатура `function(self, event)`; `self.attributes` —
   effective-стиль, `self.focused` — фокус дерева. Верни `true` или
-  `{ consume, capture, set = { property = value }, focus, raise, close, rect = {...} }`.
+  `{ consume, capture, set = { property = value }, focus, raise, close,
+  rect = {...}, present = { opacity, x, y } }`.
   `Workspace::apply_outcome` переводит это намерение в `ui-ir::EffectBatch` +
   `GeometryBatch` по `StableKey`/`ObjectPath`, валидирует всю пачку против
   `TreeSpec` и применяет только после успешной проверки; невалидный эффект
@@ -199,6 +200,15 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   остаётся статическим, поэтому обои на 30 fps и окно на 60 fps не мешают друг
   другу. `Workspace::finish_animations()` прогоняет очередь для offscreen
   `--dump-frame`/`--capture`, где нет presentation loop.
+- **`present` — presentation-only анимация.** `on_frame` может вернуть
+  `present = { opacity = 0..1, x = number, y = number }`; это кадровый
+  transform, который `Workspace` применяет при сборке сцены. Canonical
+  `tree.rect`, layout, hit-test, xdg configure, ObjectPath и autosave не
+  меняются. Transform накапливается по родителям (opacity перемножается,
+  offset складывается) и очищается, когда `on_frame` завершился/не вернул
+  `present`. Для анимации открытия/закрытия/minimize/restore используй
+  `present`, а не `rect`: `rect` — это настоящая геометрия, которая вызовет
+  configure.
 - **`wm.command`/`wm.exec` — allowlist для своих команд; лаунчер идёт через
   `wm.apps`/`wm.launch_app`.** `wm.command(name, argv)` объявляет программу,
   `wm.exec(name)` запускает уже объявленную и возвращает pid. `argv` — непустая
