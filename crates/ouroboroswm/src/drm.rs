@@ -792,8 +792,23 @@ impl DrmApp {
             }
         };
         if let Err(error) = result {
-            eprintln!("DRM presentation failed: {error}");
-            self.pause();
+            let failure = crate::recovery::vulkan_failure(&error);
+            match crate::recovery::vulkan_disposition(&error) {
+                crate::recovery::Disposition::Shutdown => {
+                    eprintln!(
+                        "fatal DRM presentation failure ({:?}): {}",
+                        failure.scope, failure.message
+                    );
+                    self.terminate.store(true, Ordering::Relaxed);
+                }
+                crate::recovery::Disposition::Recover => {
+                    eprintln!(
+                        "DRM presentation failed, rebuilding outputs ({:?}): {}",
+                        failure.scope, failure.message
+                    );
+                    self.pause();
+                }
+            }
             return;
         }
 

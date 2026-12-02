@@ -12,6 +12,7 @@ mod idle;
 mod ipc;
 mod layer;
 mod presenter;
+mod recovery;
 mod screencopy;
 mod settings;
 mod window;

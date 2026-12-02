@@ -63,6 +63,7 @@ pub fn run(desktop: &DesktopConfig, config: &ConfigInput) -> Result<(), Box<dyn 
         window: None,
         gpu: None,
         presenter: Presenter::default(),
+        fatal: false,
     };
     event_loop.run_app(&mut app)?;
     Ok(())
@@ -142,6 +143,7 @@ struct App {
     window: Option<Window>,
     gpu: Option<Gpu>,
     presenter: Presenter,
+    fatal: bool,
 }
 
 impl ApplicationHandler<AppEvent> for App {
@@ -275,6 +277,10 @@ impl App {
     ///
     /// Called both before winit sleeps and when the fd proxy reports activity.
     fn poll_sources(&mut self, event_loop: &ActiveEventLoop) {
+        if self.fatal {
+            event_loop.exit();
+            return;
+        }
         if let Err(error) = self.protocol.poll_config() {
             eprintln!("config reload failed: {error}");
         }
@@ -308,6 +314,7 @@ impl App {
             window,
             gpu,
             presenter,
+            fatal,
         } = self;
         let (Some(window), Some(gpu)) = (window.as_ref(), gpu.as_mut()) else {
             return;
@@ -338,7 +345,24 @@ impl App {
                         let _ = gpu.swapchain.resize(size.width, size.height);
                     }
                 }
-                Err(other) => eprintln!("cannot present frame: {other}"),
+                Err(other) => {
+                    let failure = crate::recovery::vulkan_failure(&other);
+                    match crate::recovery::vulkan_disposition(&other) {
+                        crate::recovery::Disposition::Shutdown => {
+                            eprintln!(
+                                "fatal presentation failure ({:?}): {}",
+                                failure.scope, failure.message
+                            );
+                            *fatal = true;
+                        }
+                        crate::recovery::Disposition::Recover => {
+                            eprintln!(
+                                "cannot present frame ({:?}): {}",
+                                failure.scope, failure.message
+                            );
+                        }
+                    }
+                }
             }
         }
         // Screencopy renders the same composed scene offscreen; do it after

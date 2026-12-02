@@ -492,7 +492,15 @@ impl Protocol {
                 .handle()
                 .insert_client(stream, Arc::new(ClientState::default()))?;
         }
-        self.display.dispatch_clients(&mut self.state)?;
+        if let Err(error) = self.display.dispatch_clients(&mut self.state) {
+            // A protocol error belongs to one client; keep the compositor and
+            // the other clients alive.
+            let failure = crate::recovery::wayland_dispatch(error.to_string());
+            eprintln!(
+                "Wayland client failure ({:?}): {}",
+                failure.scope, failure.message
+            );
+        }
         self.drain_pending_client_drag();
         self.state.screencopy.prune();
         // Lua handlers only enqueue `wm.session`; run the fixed command here on

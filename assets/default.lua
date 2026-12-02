@@ -1927,6 +1927,10 @@ function ui()
             push_quad(cmds, 0, 0, 1, height, a.border or "#45475a", 1)
             push_quad(cmds, width - 1, 0, 1, height, a.border or "#45475a", 1)
             push_quad(cmds, padding, title_height - 16, width - padding * 2, 1, "#ffffff14", 1)
+            -- A short accent underline anchors the header without a second
+            -- widget; the footer gets a matching hairline.
+            push_quad(cmds, padding, title_height - 1, 44, 2, with_alpha(a.accent or "#89b4fa", 0.75), 1)
+            push_quad(cmds, padding, height - footer_height - 1, width - padding * 2, 1, "#ffffff10", 1)
 
             -- Header: accent bar + title + item count.
             push_quad(cmds, padding, 21, 3, 18, a.accent or "#89b4fa", 2)
