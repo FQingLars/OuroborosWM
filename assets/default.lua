@@ -912,11 +912,33 @@ function ui()
         return close_session_menu(close_launcher(windows))
     end
 
+    -- Handler results use the typed effect grammar. Window actions stay plain
+    -- tables because the same helpers build them for workspace/minimize/
+    -- maximize; this adapter turns them into `wm.effect.window` entries.
+    local function window_effects(actions)
+        local effects = {}
+        for _, action in ipairs(actions or {}) do
+            effects[#effects + 1] = wm.effect.window(action.id, {
+                visible = action.visible,
+                rect = action.rect,
+                set = action.set,
+                focus = action.focus,
+                raise = action.raise,
+                close = action.close,
+                animate = action.animate,
+            })
+        end
+        return effects
+    end
+
     local function dismiss_launcher(result)
         if result == nil then
             return nil
         end
-        result.windows = close_overlays(result.windows)
+        result.effects = result.effects or {}
+        for _, effect in ipairs(window_effects(close_overlays({}))) do
+            result.effects[#result.effects + 1] = effect
+        end
         return result
     end
 
@@ -956,7 +978,7 @@ function ui()
             -- Focus the root so a hidden client does not keep keyboard focus.
             actions[#actions + 1] = { id = 0, focus = true }
         end
-        return { consume = true, windows = close_overlays(actions) }
+        return { consume = true, effects = window_effects(close_overlays(actions)) }
     end
 
     local function cycle_windows(event, step)
@@ -975,14 +997,14 @@ function ui()
         start_window_animation(target.id, "restore", 170, 0.0, 1.0, 10, 0)
         return {
             consume = true,
-            windows = { {
+            effects = window_effects({ {
                 id = target.id,
                 visible = true,
                 focus = true,
                 raise = true,
                 animate = true,
                 set = { minimized = false },
-            } },
+            } }),
         }
     end
 
@@ -1016,7 +1038,7 @@ function ui()
             action.set = { maximized = true, restore_rect = format_rect(target.rect) }
         end
         start_window_animation(id, "snap", 120, 0.86, 1.0, 0, 0, from_rect, action.rect)
-        return { consume = true, windows = { action } }
+        return { consume = true, effects = window_effects({ action }) }
     end
 
     -- Fullscreen is a Lua policy like maximize: the engine only mirrors the
@@ -1075,7 +1097,7 @@ function ui()
             from_rect,
             action.rect
         )
-        return { consume = true, windows = { action } }
+        return { consume = true, effects = window_effects({ action }) }
     end
 
     local function minimize_window(event, target)
@@ -1102,7 +1124,7 @@ function ui()
         else
             actions[#actions + 1] = { id = 0, focus = true }
         end
-        return { consume = true, windows = actions }
+        return { consume = true, effects = window_effects(actions) }
     end
 
     -- Session controls are ordinary scene objects. The button only sets
@@ -1162,7 +1184,7 @@ function ui()
         on_click = function(self, event)
             local windows = close_launcher({})
             if session_open then
-                return { consume = true, windows = close_session_menu(windows) }
+                return { consume = true, effects = window_effects(close_session_menu(windows)) }
             end
             session_open = true
             session_closing = false
@@ -1174,7 +1196,7 @@ function ui()
                     animate = true,
                 }
             end
-            return { consume = true, windows = windows }
+            return { consume = true, effects = window_effects(windows) }
         end,
     })
 
@@ -1300,7 +1322,7 @@ function ui()
                 if session_menu_id ~= nil then
                     windows[#windows + 1] = { id = session_menu_id, visible = false }
                 end
-                return { windows = windows, stop = true }
+                return { effects = window_effects(windows), stop = true }
             end
             return false
         end,
@@ -1354,7 +1376,7 @@ function ui()
             end
             session_hover = nil
             wm.session(row.entry.action)
-            return { consume = true, windows = close_session_menu({}) }
+            return { consume = true, effects = window_effects(close_session_menu({})) }
         end,
     })
 
@@ -1767,20 +1789,20 @@ function ui()
                     start_window_animation(item.id, "restore", 170, 0.0, 1.0, 10, 0)
                     return {
                         consume = true,
-                        windows = close_overlays({ {
+                        effects = window_effects(close_overlays({ {
                             id = item.id,
                             visible = true,
                             focus = true,
                             raise = true,
                             animate = true,
                             set = { minimized = false },
-                        } }),
+                        } })),
                     }
                 end
             end
             -- Empty list space is still "outside" both menus.
             if launcher_open or session_open then
-                return { consume = true, windows = close_overlays({}) }
+                return { consume = true, effects = window_effects(close_overlays({})) }
             end
             return { consume = true }
         end,
@@ -1811,7 +1833,7 @@ function ui()
             return { consume = true }
         end,
         on_click = function(self, event)
-            return { consume = true, windows = close_launcher({}) }
+            return { consume = true, effects = window_effects(close_launcher({})) }
         end,
     })
 
@@ -2065,7 +2087,7 @@ function ui()
                 if launcher_scrim_id ~= nil then
                     windows[#windows + 1] = { id = launcher_scrim_id, visible = false }
                 end
-                return { windows = windows, stop = true }
+                return { effects = window_effects(windows), stop = true }
             end
             return false
         end,
@@ -2118,7 +2140,7 @@ function ui()
                 -- Clicks on the title/padding keep the modal open.
                 return { consume = true }
             end
-            return { consume = true, windows = close_launcher({}) }
+            return { consume = true, effects = window_effects(close_launcher({})) }
         end,
     })
 
@@ -2281,17 +2303,17 @@ function ui()
             if anim ~= nil and anim.kind == "close" then
                 window_close_allowed[self.id] = true
                 return {
-                    windows = { { id = self.id, close = true } },
+                    effects = { wm.effect.close(self.id) },
                     stop = true,
                 }
             end
             if anim ~= nil and anim.kind == "minimize" then
                 return {
-                    windows = { {
+                    effects = window_effects({ {
                         id = self.id,
                         visible = false,
                         set = { minimized = true },
-                    } },
+                    } }),
                     stop = true,
                 }
             end
@@ -2300,19 +2322,24 @@ function ui()
         on_window_open = function(self, event)
             start_window_animation(self.id, "open", 160, 0.0, 1.0, 14, 0)
             return {
-                rect = place_window(event, self),
-                focus = true,
-                raise = true,
-                request_frame = true,
-                set = {
-                    workspace = current_workspace,
-                    minimized = false,
-                    maximized = false,
-                    fullscreen = false,
-                    restore_rect = "",
-                    fullscreen_restore = "",
+                effects = {
+                    wm.effect.window(self.id, {
+                        rect = place_window(event, self),
+                        visible = true,
+                        focus = true,
+                        raise = true,
+                        animate = true,
+                        set = {
+                            workspace = current_workspace,
+                            minimized = false,
+                            maximized = false,
+                            fullscreen = false,
+                            restore_rect = "",
+                            fullscreen_restore = "",
+                        },
+                    }),
+                    wm.effect.request_frame(self.id),
                 },
-                windows = { { id = self.id, visible = true, animate = true } },
             }
         end,
         on_window_restore = function(self, event)
@@ -2341,7 +2368,7 @@ function ui()
                     and { id = next_window.id, focus = true, raise = true }
                     or { id = 0, focus = true }
             end
-            return { windows = actions }
+            return { effects = window_effects(actions) }
         end,
         -- Close is also animated in Lua. The first request is vetoed and
         -- starts a fade; `on_frame` asks for the real close when the fade
@@ -2356,7 +2383,7 @@ function ui()
                 return { consume = true }
             end
             start_window_animation(self.id, "close", 130, 1.0, 0.0, 0, 10)
-            return { consume = true, request_frame = true }
+            return { consume = true, effects = { wm.effect.request_frame(self.id) } }
         end,
         -- Client-initiated minimize (e.g. X11 WM_CHANGE_STATE). Policy lives
         -- here, not in Rust: reuse the same action as Alt+F9 / titlebar.
@@ -2376,9 +2403,11 @@ function ui()
             }
             return dismiss_launcher({
                 consume = true,
-                capture = true,
-                focus = true,
-                raise = true,
+                effects = {
+                    wm.effect.capture(self.id, true),
+                    wm.effect.focus(self.id),
+                    wm.effect.raise(self.id),
+                },
             })
         end,
         on_window_resize_request = function(self, event)
@@ -2396,9 +2425,11 @@ function ui()
             }
             return dismiss_launcher({
                 consume = true,
-                capture = true,
-                focus = true,
-                raise = true,
+                effects = {
+                    wm.effect.capture(self.id, true),
+                    wm.effect.focus(self.id),
+                    wm.effect.raise(self.id),
+                },
             })
         end,
         on_pointer_down = function(self, event)
@@ -2419,7 +2450,10 @@ function ui()
                 -- Press only arms the control; the action fires on
                 -- `on_click` so a drag off the button cancels it.
                 window_button_pressed = { id = self.id, kind = button.kind }
-                return dismiss_launcher({ consume = true, focus = true, raise = true })
+                return dismiss_launcher({
+                    consume = true,
+                    effects = { wm.effect.focus(self.id), wm.effect.raise(self.id) },
+                })
             end
             window_button_pressed = nil
 
@@ -2436,9 +2470,11 @@ function ui()
                 }
                 return dismiss_launcher({
                     consume = true,
-                    capture = true,
-                    focus = true,
-                    raise = true,
+                    effects = {
+                        wm.effect.capture(self.id, true),
+                        wm.effect.focus(self.id),
+                        wm.effect.raise(self.id),
+                    },
                 })
             end
             if title > 0 and y < title then
@@ -2451,13 +2487,17 @@ function ui()
                 }
                 return dismiss_launcher({
                     consume = true,
-                    capture = true,
-                    focus = true,
-                    raise = true,
+                    effects = {
+                        wm.effect.capture(self.id, true),
+                        wm.effect.focus(self.id),
+                        wm.effect.raise(self.id),
+                    },
                 })
             end
             -- Client content: focus/raise, but let the press reach the surface.
-            return dismiss_launcher({ focus = true, raise = true })
+            return dismiss_launcher({
+                effects = { wm.effect.focus(self.id), wm.effect.raise(self.id) },
+            })
         end,
         on_pointer_move = function(self, event)
             local d = window_drag
@@ -2500,7 +2540,9 @@ function ui()
             end
             return {
                 consume = true,
-                rect = { x = x, y = y, width = w, height = h },
+                effects = {
+                    wm.effect.rect(self.id, { x = x, y = y, width = w, height = h }),
+                },
             }
         end,
         on_pointer_up = function(self, event)
@@ -2538,7 +2580,7 @@ function ui()
             end
             return dismiss_launcher({
                 consume = true,
-                windows = { { id = self.id, close = true } },
+                effects = { wm.effect.close(self.id) },
             })
         end,
     })
@@ -2581,12 +2623,12 @@ function ui()
             -- Escape dismisses any open overlay even with no modifier. It is
             -- consumed only while a dropdown/menu is open.
             if key == 1 and session_open then
-                return { consume = true, windows = close_overlays({}) }
+                return { consume = true, effects = window_effects(close_overlays({})) }
             end
             -- Super (left/right) toggles the application launcher.
             if key == 125 or key == 126 then
                 local windows = close_session_menu({})
-                return { consume = true, windows = set_launcher(windows, not launcher_open) }
+                return { consume = true, effects = window_effects(set_launcher(windows, not launcher_open)) }
             end
             -- While the launcher is open it owns the keyboard: typing filters,
             -- arrows move the selection, Enter launches and Backspace edits.
@@ -2597,7 +2639,7 @@ function ui()
                         launcher_index = 1
                         launcher_scroll = 0
                     else
-                        return { consume = true, windows = close_launcher({}) }
+                        return { consume = true, effects = window_effects(close_launcher({})) }
                     end
                     return { consume = true }
                 end
@@ -2612,7 +2654,7 @@ function ui()
                 if key == 28 or key == 96 then
                     local entry = launcher_filtered(launcher_query)[launcher_index]
                     if launch_launcher_entry(entry) then
-                        return { consume = true, windows = close_launcher({}) }
+                        return { consume = true, effects = window_effects(close_launcher({})) }
                     end
                     return { consume = true }
                 end
@@ -2661,7 +2703,7 @@ function ui()
             if key == 62 then
                 local target = focused_window(event)
                 if target then
-                    return { consume = true, windows = { { id = target.id, close = true } } }
+                    return { consume = true, effects = { wm.effect.close(target.id) } }
                 end
                 return false
             end
@@ -2842,7 +2884,7 @@ function ui()
         end,
         on_pointer_down = function(self, event)
             if launcher_open or session_open then
-                return { consume = true, windows = close_overlays({}) }
+                return { consume = true, effects = window_effects(close_overlays({})) }
             end
             return { consume = true }
         end,
@@ -2878,7 +2920,7 @@ function ui()
         -- hit first, so this never steals their clicks.
         on_pointer_down = function(self, event)
             if launcher_open or session_open then
-                return { consume = true, windows = close_overlays({}) }
+                return { consume = true, effects = window_effects(close_overlays({})) }
             end
             return false
         end,
@@ -2971,7 +3013,7 @@ function ui()
         -- Opening it closes the session dropdown and vice versa.
         on_click = function(self, event)
             local windows = close_session_menu({})
-            return { consume = true, windows = set_launcher(windows, not launcher_open) }
+            return { consume = true, effects = window_effects(set_launcher(windows, not launcher_open)) }
         end,
     })
 
