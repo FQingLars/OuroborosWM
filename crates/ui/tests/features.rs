@@ -3,7 +3,8 @@ use std::collections::HashMap;
 use ouroboroswm_core::{ObjectId, ObjectTree, Rect};
 use ouroboroswm_shell::Shell;
 use ouroboroswm_ui::{
-    ActionTarget, EventKind, GestureInput, GestureKind, GesturePhase, UiConfig, UiDrawCommand,
+    ActionTarget, EffectIntent, EventKind, GestureInput, GestureKind, GesturePhase, UiConfig,
+    UiDrawCommand,
 };
 use serde_json::json;
 
@@ -23,6 +24,23 @@ fn names(applied: &ouroboroswm_ui::AppliedUi) -> HashMap<ObjectId, String> {
         .collect()
 }
 
+fn sets(
+    outcome: &ouroboroswm_ui::BehaviorOutcome,
+) -> Vec<(ActionTarget, String, serde_json::Value)> {
+    outcome
+        .effects
+        .iter()
+        .filter_map(|effect| match effect {
+            EffectIntent::SetAttribute {
+                target,
+                property,
+                value,
+            } => Some((target.clone(), property.clone(), value.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
 const COMMAND_SOURCE: &str = r##"
 function ui()
     wm.command("true", { "/bin/true" })
@@ -35,7 +53,7 @@ function ui()
         name = "good",
         rect = { x = 0, y = 0, width = 10, height = 10 },
         on_click = function(self, event)
-            return { consume = true, set = { status = tostring(wm.exec("true")) } }
+            return { consume = true, effects = { wm.effect.set(self.id, "status", tostring(wm.exec("true"))) } }
         end,
     })
     wm.spawn("runner", nil, {
@@ -70,11 +88,10 @@ fn declared_commands_execute_from_a_handler() {
         None,
     );
     assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
-    let status = outcome
-        .mutations
-        .iter()
-        .find(|(id, property, _)| *id == good && property == "status")
-        .map(|(_, _, value)| value.clone())
+    let status = sets(&outcome)
+        .into_iter()
+        .find(|(target, property, _)| *target == ActionTarget::Object(good) && property == "status")
+        .map(|(_, _, value)| value)
         .expect("handler stored the spawned pid");
     let pid: u32 = status.as_str().unwrap().parse().unwrap();
     assert!(pid > 0);
@@ -106,8 +123,7 @@ fn unknown_command_is_a_non_fatal_handler_error() {
             .any(|error| error.contains("unknown command `missing`"))
     );
     assert!(
-        !outcome
-            .mutations
+        !sets(&outcome)
             .iter()
             .any(|(_, property, _)| property == "status")
     );
@@ -169,7 +185,7 @@ fn on_timer_is_registered_and_uses_the_normal_outcome() {
     let (tree, shell, applied) = apply_timer_source(
         "250",
         r##"function(self, event)
-            return { set = { phase = (self.attributes.phase or 0) + event.dt_ms } }
+            return { effects = { wm.effect.set(self.id, "phase", (self.attributes.phase or 0) + event.dt_ms) } }
         end"##,
         "",
     );
@@ -197,8 +213,12 @@ fn on_timer_is_registered_and_uses_the_normal_outcome() {
     assert!(!outcome.stop);
     assert!(outcome.errors.is_empty());
     assert_eq!(
-        outcome.mutations,
-        vec![(ticker, "phase".to_owned(), json!(250.0))]
+        sets(&outcome),
+        vec![(
+            ActionTarget::Object(ticker),
+            "phase".to_owned(),
+            json!(250.0)
+        )]
     );
 }
 
@@ -283,7 +303,7 @@ fn timer_events_carry_local_wall_clock_time() {
         "1000",
         r#"function(self, event)
             local time = event.time or {}
-            return { set = { phase = (time.hour or -1) + (time.minute or 0) / 100 } }
+            return { effects = { wm.effect.set(self.id, "phase", (time.hour or -1) + (time.minute or 0) / 100) } }
         end"#,
         "",
     );
@@ -300,7 +320,7 @@ fn timer_events_carry_local_wall_clock_time() {
         )
         .unwrap();
     assert!(outcome.errors.is_empty());
-    let phase = outcome.mutations[0].2.as_f64().unwrap();
+    let phase = sets(&outcome)[0].2.as_f64().unwrap();
     assert!(
         (0.0..24.0).contains(&phase),
         "local hour/minute out of range: {phase}"
@@ -441,17 +461,17 @@ function ui()
         on_gesture = function(event)
             return {
                 consume = event.phase == "begin",
-                set = {
-                    gesture = event.gesture,
-                    phase = event.phase,
-                    fingers = event.fingers,
-                    dx = event.dx,
-                    dy = event.dy,
-                    scale = event.scale,
-                    rotation = event.rotation,
-                    cancelled = event.cancelled,
+                effects = {
+                    wm.effect.set("probe", "gesture", event.gesture),
+                    wm.effect.set("probe", "phase", event.phase),
+                    wm.effect.set("probe", "fingers", event.fingers),
+                    wm.effect.set("probe", "dx", event.dx),
+                    wm.effect.set("probe", "dy", event.dy),
+                    wm.effect.set("probe", "scale", event.scale),
+                    wm.effect.set("probe", "rotation", event.rotation),
+                    wm.effect.set("probe", "cancelled", event.cancelled),
+                    event.phase == "end" and wm.effect.focus(0) or nil,
                 },
-                windows = event.phase == "end" and { { id = 0, focus = true } } or nil,
             }
         end,
     })
@@ -467,11 +487,10 @@ fn applied_gesture_source() -> (ObjectTree, Shell, ouroboroswm_ui::AppliedUi) {
 }
 
 fn mutation(outcome: &ouroboroswm_ui::BehaviorOutcome, property: &str) -> serde_json::Value {
-    outcome
-        .mutations
-        .iter()
+    sets(outcome)
+        .into_iter()
         .find(|(_, name, _)| name == property)
-        .map(|(_, _, value)| value.clone())
+        .map(|(_, _, value)| value)
         .unwrap_or_else(|| panic!("missing mutation `{property}`"))
 }
 
@@ -555,12 +574,12 @@ fn on_gesture_receives_payload_and_actions() {
     assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
     assert_eq!(mutation(&outcome, "phase"), json!("end"));
     assert_eq!(mutation(&outcome, "cancelled"), json!(true));
-    assert_eq!(outcome.windows.len(), 1);
-    assert_eq!(
-        outcome.windows[0].id,
-        ActionTarget::Object(ObjectId::from_raw(0))
-    );
-    assert!(outcome.windows[0].focus);
+    assert!(outcome.effects.iter().any(|effect| matches!(
+        effect,
+        EffectIntent::Focus {
+            target: Some(ActionTarget::Object(id))
+        } if id.get() == 0
+    )));
 }
 
 #[test]

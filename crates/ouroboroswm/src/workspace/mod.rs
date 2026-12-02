@@ -1415,7 +1415,7 @@ impl Workspace {
         // Handlers express intent; the adapter converts it into the typed
         // effect/geometry contract and validates the whole batch before any
         // state is touched.
-        let (effects, geometry) = self.effects_for_outcome(target, &outcome)?;
+        let (effects, geometry) = self.effects_for_outcome(&outcome)?;
         let tree = self.effect_tree()?;
         let validator = Validator::new(self.shell.inspector().registry().clone())?;
         if let Err(error) = validator
@@ -1429,7 +1429,10 @@ impl Workspace {
             });
         }
 
-        let relayout = !outcome.windows.is_empty();
+        let relayout = outcome
+            .effects
+            .iter()
+            .any(|effect| matches!(effect, EffectIntent::Window(_) | EffectIntent::Rect { .. }));
         let mut capture = false;
         for effect in effects.effects() {
             match effect {
@@ -1537,12 +1540,10 @@ impl Workspace {
 
     fn effects_for_outcome(
         &self,
-        target: ObjectId,
         outcome: &BehaviorOutcome,
     ) -> Result<(EffectBatch, GeometryBatch), Box<dyn Error>> {
         let mut effects = EffectBatch::new();
         let mut geometry = GeometryBatch::new();
-        let target_key = self.effect_key(target)?;
 
         for intent in &outcome.effects {
             match intent {
@@ -1620,49 +1621,6 @@ impl Workspace {
             }
         }
 
-        for (object, property, value) in &outcome.mutations {
-            effects.push(Effect::SetAttribute {
-                target: self.effect_key(*object)?,
-                property: property.clone(),
-                value: value.clone(),
-            });
-        }
-        if outcome.focus {
-            effects.push(Effect::Focus {
-                target: Some(target_key.clone()),
-            });
-        }
-        if outcome.raise {
-            effects.push(Effect::Raise {
-                target: target_key.clone(),
-            });
-        }
-        if outcome.close {
-            effects.push(Effect::Close {
-                target: target_key.clone(),
-            });
-        }
-        if outcome.request_frame {
-            effects.push(Effect::RequestFrame {
-                target: target_key.clone(),
-            });
-        }
-        if outcome.capture {
-            effects.push(Effect::CapturePointer {
-                target: target_key.clone(),
-                capture: true,
-            });
-        }
-        if let Some(rect) = outcome.rect {
-            geometry.push(GeometryProposal {
-                target: target_key.clone(),
-                rect,
-            });
-        }
-
-        for action in &outcome.windows {
-            self.push_window_action(action, &mut effects, &mut geometry)?;
-        }
         Ok((effects, geometry))
     }
 

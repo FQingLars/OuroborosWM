@@ -152,17 +152,23 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   существующий тип, включая встроенные `window` и `popup`; неизвестный тип —
   ошибка на apply. Сигнатура `function(self, event)`; `self.attributes` —
   effective-стиль, `self.focused` — фокус дерева. Верни `true` или
-  `{ consume, capture, set = { property = value }, focus, raise, close,
-  rect = {...}, present = { opacity, x, y } }`.
-  `Workspace::apply_outcome` переводит это намерение в `ui-ir::EffectBatch` +
+  `{ consume, stop, present = { opacity, x, y, rect = {...} },
+  effects = { wm.effect.* } }`. Доступны `wm.effect.set(id, property, value)`,
+  `rect(id, rect)`, `focus(id)`, `raise(id)`, `close(id)`,
+  `request_frame(id)`, `capture(id, bool)` и `window(id, options)`; target —
+  числовой `ObjectId` (`self.id`, `event.windows`, `0` = root) или строковый
+  `StableKey` из `wm.spawn`. Старые поля `set`/`windows`/`focus`/`raise`/
+  `close`/`capture`/`rect`/`request_frame` удалены: handler с ними получает
+  ошибку, а не тихий no-op.
+  `Workspace::apply_outcome` переводит `effects` в `ui-ir::EffectBatch` +
   `GeometryBatch` по `StableKey`/`ObjectPath`, валидирует всю пачку против
   `TreeSpec` и применяет только после успешной проверки; невалидный эффект
-  отменяет весь batch (никаких частичных правок). `set` идёт через
-  `set_style_attribute` (inline + autosave), `rect` применяется
-  к объекту, `capture` удерживает pointer-события за объектом до `pointer_up`,
-  `close` проходит через `Workspace::request_close`: сначала
+  отменяет весь batch (никаких частичных правок). `wm.effect.set` идёт через
+  `set_style_attribute` (inline + autosave), `wm.effect.rect` применяется
+  к объекту, `wm.effect.capture` удерживает pointer-события за объектом до
+  `pointer_up`, `wm.effect.close` проходит через `Workspace::request_close`: сначала
   `on_window_close_request` (direct, без всплытия) может отменить закрытие
-  `consume`/`set`, иначе объект попадает в `take_close_requests`. События
+  `consume`/эффекты, иначе объект попадает в `take_close_requests`. События
   всплывают от topmost-объекта к родителям до первого consumed; consumed
   pointer/key не уходят клиенту. `pointer_up`/`click` адресуются объекту,
   получившему `pointer_down`; `window_open` — новому клиентскому окну;
@@ -170,7 +176,7 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   Lua скрыл окна чужого workspace/minimized и поправил фокус. `window_restore`
   не эмитится при повторном присвоении того же имени.
   `on_focus` — direct-событие старому (`self.focused=false`) и новому
-  (`true`) объекту при смене `tree.focus`; правки из него применяются обычным
+  (`true`) объекту при смене `tree.focus`; эффекты из него применяются обычным
   outcome, но вложенная смена фокуса не запускает вторую цепочку.
   В событии есть `x`/`y`, `local_x`/`local_y`, `screen {width,height}`,
   `button`, `key`, `alt`, `ctrl`, `shift`, `super`, `text`, `windows`; не
@@ -183,8 +189,8 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   `on_frame = function(self, event) ... end`; обработчик не всплывает и получает
   `event.dt_ms` — реальное время с предыдущего анимационного кадра, первый кадр
   после простоя получает `0`, значения клампятся до 100 мс. Результат идёт через
-  обычный outcome (`set`, `rect`, `windows`, `focus`, `raise`, `close`,
-  `consume`) плюс `stop = true`; `nil`/`false` тоже останавливают объект.
+  обычный outcome (`effects`, `present`, `consume`, `stop`); `nil`/`false`
+  тоже останавливают объект.
   `Workspace::tick_frame` вызывается из `Presenter::prepare` до damage-гейта, а
   `needs_frame`/`prepare` учитывают `animations_active(now)`: кадры запрашиваются,
   только пока есть незавершённые `on_frame` и подошёл их срок, плюс один
@@ -195,8 +201,9 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   Глобальный `wm.global` не принимает `on_frame` — анимация принадлежит объекту.
   Обработчик, который завершил анимацию, возвращает `false`/`{ stop = true }`
   и больше не стоит в очереди кадров. Чтобы запустить её снова из события,
-  верни `request_frame = true` в outcome или `animate = true` в window action;
-  это снимает объект из `finished` и снова ставит в очередь. `frame_interval`
+  верни `wm.effect.request_frame(self.id)` или `animate = true` в
+  `wm.effect.window(...)`; это снимает объект из `finished` и снова ставит в
+  очередь. `frame_interval`
   остаётся статическим, поэтому обои на 30 fps и окно на 60 fps не мешают друг
   другу. `Workspace::finish_animations()` прогоняет очередь для offscreen
   `--dump-frame`/`--capture`, где нет presentation loop.

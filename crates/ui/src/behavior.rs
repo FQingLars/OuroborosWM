@@ -355,25 +355,12 @@ pub struct BehaviorOutcome {
     pub consumed: bool,
     /// Typed effects returned through the `effects = { ... }` grammar.
     pub effects: Vec<EffectIntent>,
-    /// Attribute edits requested by `set = { ... }` in a handler result.
-    pub mutations: Mutations,
     /// Non-fatal handler errors, already logged by the runtime caller.
     pub errors: Vec<String>,
-    /// Requested window policy actions.
-    pub focus: bool,
-    pub raise: bool,
-    pub close: bool,
-    /// Keep receiving pointer move/up/click for this object until release.
-    pub capture: bool,
-    pub rect: Option<Rect>,
     /// Presentation-only transform for this frame; never changes canonical geometry.
     pub presentation: Option<Presentation>,
-    /// Multiple window actions for workspace/minimize/focus-stack policy.
-    pub windows: Vec<WindowAction>,
     /// Stop running this object's `on_frame` handler after this result.
     pub stop: bool,
-    /// Re-arm this object's `on_frame` handler for a Lua-driven transition.
-    pub request_frame: bool,
 }
 
 /// Per-object behavior metadata.
@@ -753,24 +740,14 @@ impl BehaviorRuntime {
         // further frames are requested for this object until the config is
         // rebuilt. Timers keep running because they are periodic by nature.
         let stop = nil_stops && matches!(value, Value::Nil | Value::Boolean(false));
-        match parse_handler_result(target, value) {
+        match parse_handler_result(value) {
             Ok(result) => {
                 outcome.consumed |= result.consumed;
                 outcome.effects.extend(result.effects);
-                outcome.mutations.extend(result.mutations);
-                outcome.focus |= result.focus;
-                outcome.raise |= result.raise;
-                outcome.close |= result.close;
-                outcome.capture |= result.capture;
-                outcome.windows.extend(result.windows);
                 if let Some(presentation) = result.presentation {
                     outcome.presentation = Some(presentation);
                 }
-                outcome.request_frame |= result.request_frame;
                 outcome.stop = stop || result.stop;
-                if let Some(rect) = result.rect {
-                    outcome.rect = Some(rect);
-                }
             }
             Err(error) => {
                 outcome.errors.push(error.to_string());
@@ -999,21 +976,11 @@ impl BehaviorRuntime {
                 }
             };
 
-            match parse_handler_result(id, value) {
+            match parse_handler_result(value) {
                 Ok(result) => {
                     outcome.effects.extend(result.effects);
-                    outcome.mutations.extend(result.mutations);
-                    outcome.focus |= result.focus;
-                    outcome.raise |= result.raise;
-                    outcome.close |= result.close;
-                    outcome.capture |= result.capture;
-                    outcome.windows.extend(result.windows);
                     if let Some(presentation) = result.presentation {
                         outcome.presentation = Some(presentation);
-                    }
-                    outcome.request_frame |= result.request_frame;
-                    if let Some(rect) = result.rect {
-                        outcome.rect = Some(rect);
                     }
                     if result.consumed {
                         outcome.consumed = true;
@@ -1130,21 +1097,11 @@ impl BehaviorRuntime {
                 return outcome;
             }
         };
-        match parse_handler_result(target, value) {
+        match parse_handler_result(value) {
             Ok(result) => {
                 outcome.effects.extend(result.effects);
-                outcome.mutations.extend(result.mutations);
-                outcome.focus |= result.focus;
-                outcome.raise |= result.raise;
-                outcome.close |= result.close;
-                outcome.capture |= result.capture;
-                outcome.windows.extend(result.windows);
                 if let Some(presentation) = result.presentation {
                     outcome.presentation = Some(presentation);
-                }
-                outcome.request_frame |= result.request_frame;
-                if let Some(rect) = result.rect {
-                    outcome.rect = Some(rect);
                 }
                 outcome.consumed = result.consumed;
             }
@@ -1545,25 +1502,15 @@ pub(crate) fn spawn_detached(argv: &[String]) -> Result<u32, String> {
     Ok(pid)
 }
 
-pub type Mutations = Vec<(ObjectId, String, JsonValue)>;
-
 #[derive(Default)]
 struct HandlerResult {
     consumed: bool,
     effects: Vec<EffectIntent>,
-    mutations: Mutations,
-    focus: bool,
-    raise: bool,
-    close: bool,
-    capture: bool,
-    rect: Option<Rect>,
     presentation: Option<Presentation>,
-    windows: Vec<WindowAction>,
     stop: bool,
-    request_frame: bool,
 }
 
-fn parse_handler_result(object: ObjectId, value: Value) -> Result<HandlerResult, ConfigError> {
+fn parse_handler_result(value: Value) -> Result<HandlerResult, ConfigError> {
     match value {
         Value::Nil | Value::Boolean(false) => Ok(HandlerResult::default()),
         Value::Boolean(true) => Ok(HandlerResult {
@@ -1571,41 +1518,34 @@ fn parse_handler_result(object: ObjectId, value: Value) -> Result<HandlerResult,
             ..HandlerResult::default()
         }),
         Value::Table(table) => {
-            let mut result = HandlerResult {
-                consumed: table.get::<Option<bool>>("consume")?.unwrap_or(false),
-                focus: table.get::<Option<bool>>("focus")?.unwrap_or(false),
-                raise: table.get::<Option<bool>>("raise")?.unwrap_or(false),
-                close: table.get::<Option<bool>>("close")?.unwrap_or(false),
-                capture: table.get::<Option<bool>>("capture")?.unwrap_or(false),
-                stop: table.get::<Option<bool>>("stop")?.unwrap_or(false),
-                request_frame: table.get::<Option<bool>>("request_frame")?.unwrap_or(false),
-                ..HandlerResult::default()
-            };
-            if let Some(set) = table.get::<Option<Table>>("set")? {
-                for pair in set.pairs::<String, Value>() {
-                    let (name, value) = pair?;
-                    if name.trim().is_empty() {
-                        return Err(ConfigError::Lua(mlua::Error::runtime(
-                            "handler `set` keys must not be empty",
-                        )));
+            for pair in table.clone().pairs::<Value, Value>() {
+                let (key, _) = pair?;
+                if let Value::String(key) = key {
+                    let key = key.to_str()?;
+                    if matches!(
+                        key.as_ref(),
+                        "set"
+                            | "windows"
+                            | "focus"
+                            | "raise"
+                            | "close"
+                            | "capture"
+                            | "rect"
+                            | "request_frame"
+                    ) {
+                        return Err(ConfigError::Lua(mlua::Error::runtime(format!(
+                            "handler field `{key}` was removed; return typed effects with `effects = {{ wm.effect.* }}`"
+                        ))));
                     }
-                    let value = ConfigRuntime::value_to_json(value)?;
-                    result.mutations.push((object, name, value));
                 }
             }
-            if let Some(rect) = table.get::<Option<Table>>("rect")? {
-                let rect = rect_from_table(&rect).map_err(|error| {
-                    ConfigError::Lua(mlua::Error::runtime(format!(
-                        "handler `rect` is invalid: {error}"
-                    )))
-                })?;
-                result.rect = Some(rect);
-            }
+            let mut result = HandlerResult {
+                consumed: table.get::<Option<bool>>("consume")?.unwrap_or(false),
+                stop: table.get::<Option<bool>>("stop")?.unwrap_or(false),
+                ..HandlerResult::default()
+            };
             if let Some(effects) = table.get::<Option<Table>>("effects")? {
                 result.effects = parse_effects(&effects)?;
-            }
-            if let Some(windows) = table.get::<Option<Table>>("windows")? {
-                result.windows = parse_window_actions(&windows)?;
             }
             if let Some(present) = table.get::<Option<Table>>("present")? {
                 let opacity = present.get::<Option<f64>>("opacity")?.unwrap_or(1.0);
@@ -1701,14 +1641,6 @@ fn parse_window_action(item: &Table) -> Result<WindowAction, ConfigError> {
         close: item.get::<Option<bool>>("close")?.unwrap_or(false),
         animate: item.get::<Option<bool>>("animate")?.unwrap_or(false),
     })
-}
-
-fn parse_window_actions(table: &Table) -> Result<Vec<WindowAction>, ConfigError> {
-    let mut actions = Vec::new();
-    for item in table.sequence_values::<Table>() {
-        actions.push(parse_window_action(&item?)?);
-    }
-    Ok(actions)
 }
 
 fn parse_effect_intent(item: &Table) -> Result<EffectIntent, ConfigError> {

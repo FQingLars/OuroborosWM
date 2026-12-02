@@ -16,6 +16,41 @@ fn tree_and_shell() -> (ObjectTree, Shell, ouroboroswm_core::ObjectId) {
     (tree, Shell::new().unwrap(), root)
 }
 
+fn sets(
+    outcome: &ouroboroswm_ui::BehaviorOutcome,
+) -> Vec<(ActionTarget, String, serde_json::Value)> {
+    outcome
+        .effects
+        .iter()
+        .filter_map(|effect| match effect {
+            EffectIntent::SetAttribute {
+                target,
+                property,
+                value,
+            } => Some((target.clone(), property.clone(), value.clone())),
+            _ => None,
+        })
+        .collect()
+}
+
+fn actions(outcome: &ouroboroswm_ui::BehaviorOutcome) -> Vec<ouroboroswm_ui::WindowAction> {
+    outcome
+        .effects
+        .iter()
+        .filter_map(|effect| match effect {
+            EffectIntent::Window(action) => Some(action.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn has_effect(
+    outcome: &ouroboroswm_ui::BehaviorOutcome,
+    predicate: impl Fn(&EffectIntent) -> bool,
+) -> bool {
+    outcome.effects.iter().any(predicate)
+}
+
 const UI_SOURCE: &str = r##"
     function ui()
         wm.type("badge", {
@@ -252,13 +287,13 @@ fn node_handler_wins_and_bubbles_to_type_handler() {
             wm.type("row", {
                 attributes = { { name = "background", kind = "color", default = "#000000" } },
                 on_click = function(self, event)
-                    return { consume = true, set = { background = "#00ff00" } }
+                    return { consume = true, effects = { wm.effect.set(self.id, "background", "#00ff00") } }
                 end,
             })
             wm.type("badge", {
                 attributes = { { name = "label", kind = "string", default = "x" } },
                 on_click = function(self, event)
-                    return { consume = true, set = { background = "#ff0000" } }
+                    return { consume = true, effects = { wm.effect.set(self.id, "background", "#ff0000") } }
                 end,
             })
             local row = wm.spawn("row", nil, { name = "row", rect = { x = 0, y = 0, width = 40, height = 20 } })
@@ -292,8 +327,12 @@ fn node_handler_wins_and_bubbles_to_type_handler() {
     );
     assert!(outcome.consumed);
     assert_eq!(
-        outcome.mutations,
-        vec![(row, "background".to_owned(), json!("#00ff00"))]
+        sets(&outcome),
+        vec![(
+            ActionTarget::Object(row),
+            "background".to_owned(),
+            json!("#00ff00")
+        )]
     );
 }
 
@@ -381,11 +420,11 @@ fn builtin_window_behavior_controls_open_draw_and_keys() {
                     return { { texture = true, x = 1, y = 2, width = 10, height = 20, z = 3 } }
                 end,
                 on_window_open = function(self, event)
-                    return { rect = { x = 7, y = 8, width = 300, height = 200 }, focus = true, raise = true }
+                    return { effects = { wm.effect.rect(self.id, { x = 7, y = 8, width = 300, height = 200 }), wm.effect.focus(self.id), wm.effect.raise(self.id) } }
                 end,
                 on_key_down = function(self, event)
                     if event.alt and event.key == 62 then
-                        return { close = true, consume = true }
+                        return { consume = true, effects = { wm.effect.close(self.id) } }
                     end
                 end,
             })
@@ -413,9 +452,18 @@ fn builtin_window_behavior_controls_open_draw_and_keys() {
         None,
         None,
     );
-    assert!(opened.focus);
-    assert!(opened.raise);
-    assert_eq!(opened.rect, Some(Rect::new(7.0, 8.0, 300.0, 200.0)));
+    assert!(has_effect(
+        &opened,
+        |effect| matches!(effect, EffectIntent::Focus { target: Some(ActionTarget::Object(id)) } if *id == window)
+    ));
+    assert!(has_effect(
+        &opened,
+        |effect| matches!(effect, EffectIntent::Raise { target: ActionTarget::Object(id) } if *id == window)
+    ));
+    assert!(has_effect(
+        &opened,
+        |effect| matches!(effect, EffectIntent::Rect { target: ActionTarget::Object(id), rect } if *id == window && *rect == Rect::new(7.0, 8.0, 300.0, 200.0))
+    ));
 
     let commands = applied
         .behavior
@@ -450,7 +498,10 @@ fn builtin_window_behavior_controls_open_draw_and_keys() {
         },
     );
     assert!(keyed.consumed);
-    assert!(keyed.close);
+    assert!(has_effect(&keyed, |effect| matches!(
+        effect,
+        EffectIntent::Close { .. }
+    )));
 }
 
 #[test]
@@ -462,7 +513,7 @@ fn window_minimize_request_is_parsed_dispatched_and_does_not_bubble() {
                 rect = { x = 0, y = 0, width = 100, height = 100 },
                 on_window_minimize_request = function(self, event)
                     -- Must not run: the request belongs to the window object.
-                    return { close = true, consume = true }
+                    return { consume = true, effects = { wm.effect.close(self.id) } }
                 end,
             })
             wm.spawn("window", panel, {
@@ -471,8 +522,8 @@ fn window_minimize_request_is_parsed_dispatched_and_does_not_bubble() {
                 on_window_minimize_request = function(self, event)
                     return {
                         consume = true,
-                        windows = {
-                            { id = self.id, visible = false, set = { minimized = true } },
+                        effects = {
+                            wm.effect.window(self.id, { visible = false, set = { minimized = true } }),
                         },
                     }
                 end,
@@ -509,13 +560,17 @@ fn window_minimize_request_is_parsed_dispatched_and_does_not_bubble() {
     );
     assert!(outcome.consumed);
     assert!(
-        !outcome.close,
+        !has_effect(&outcome, |effect| matches!(
+            effect,
+            EffectIntent::Close { .. }
+        )),
         "the panel handler must not receive the event"
     );
-    assert_eq!(outcome.windows.len(), 1);
-    assert_eq!(outcome.windows[0].id, ActionTarget::Object(window));
-    assert_eq!(outcome.windows[0].visible, Some(false));
-    assert_eq!(outcome.windows[0].set.get("minimized"), Some(&json!(true)));
+    let actions = actions(&outcome);
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].id, ActionTarget::Object(window));
+    assert_eq!(actions[0].visible, Some(false));
+    assert_eq!(actions[0].set.get("minimized"), Some(&json!(true)));
 }
 
 #[test]
@@ -531,10 +586,10 @@ fn global_handlers_receive_windows_and_return_actions() {
                     local first = event.windows[1]
                     return {
                         consume = true,
-                        focus = true,
-                        windows = {
-                            { id = first.id, visible = false },
-                            { id = 0, focus = true },
+                        effects = {
+                            wm.effect.focus(first.id),
+                            wm.effect.window(first.id, { visible = false }),
+                            wm.effect.focus(0),
                         },
                     }
                 end,
@@ -564,15 +619,18 @@ fn global_handlers_receive_windows_and_return_actions() {
         },
     );
     assert!(outcome.consumed);
-    assert!(outcome.focus);
-    assert_eq!(outcome.windows.len(), 2);
-    assert_eq!(outcome.windows[0].id, ActionTarget::Object(window));
-    assert_eq!(outcome.windows[0].visible, Some(false));
-    assert_eq!(
-        outcome.windows[1].id,
-        ActionTarget::Object(ObjectId::from_raw(0))
-    );
-    assert!(outcome.windows[1].focus);
+    assert!(has_effect(
+        &outcome,
+        |effect| matches!(effect, EffectIntent::Focus { target: Some(ActionTarget::Object(id)) } if *id == window)
+    ));
+    let actions = actions(&outcome);
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].id, ActionTarget::Object(window));
+    assert_eq!(actions[0].visible, Some(false));
+    assert!(has_effect(
+        &outcome,
+        |effect| matches!(effect, EffectIntent::Focus { target: Some(ActionTarget::Object(id)) } if id.get() == 0)
+    ));
 }
 
 #[test]
@@ -588,7 +646,7 @@ fn window_actions_accept_stable_spawn_keys() {
                 on_key_down = function(event)
                     return {
                         consume = true,
-                        windows = { { id = "target", visible = false } },
+                        effects = { wm.effect.window("target", { visible = false }) },
                     }
                 end,
             })
@@ -614,9 +672,10 @@ fn window_actions_accept_stable_spawn_keys() {
         Some(15),
         KeyMods::default(),
     );
-    assert_eq!(outcome.windows.len(), 1);
+    let actions = actions(&outcome);
+    assert_eq!(actions.len(), 1);
     assert_eq!(
-        outcome.windows[0].id,
+        actions[0].id,
         ActionTarget::Key(StableKey::new("target").unwrap())
     );
     assert_eq!(
@@ -639,14 +698,13 @@ fn global_handlers_see_shift_and_window_attributes_and_return_sets() {
                     local first = event.windows[1]
                     return {
                         consume = event.shift,
-                        windows = {
-                            {
-                                id = first.id,
+                        effects = {
+                            wm.effect.window(first.id, {
                                 set = {
                                     workspace = first.attributes.workspace + 1,
                                     minimized = not first.attributes.minimized,
                                 },
-                            },
+                            }),
                         },
                     }
                 end,
@@ -676,10 +734,11 @@ fn global_handlers_see_shift_and_window_attributes_and_return_sets() {
         },
     );
     assert!(outcome.consumed);
-    assert_eq!(outcome.windows.len(), 1);
-    assert_eq!(outcome.windows[0].id, ActionTarget::Object(window));
-    assert_eq!(outcome.windows[0].set.get("workspace"), Some(&json!(3)));
-    assert_eq!(outcome.windows[0].set.get("minimized"), Some(&json!(false)));
+    let actions = actions(&outcome);
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].id, ActionTarget::Object(window));
+    assert_eq!(actions[0].set.get("workspace"), Some(&json!(3)));
+    assert_eq!(actions[0].set.get("minimized"), Some(&json!(false)));
 }
 
 #[test]
@@ -690,8 +749,10 @@ fn global_handler_results_parse_request_frame_and_animate() {
                 on_key_down = function(event)
                     return {
                         consume = true,
-                        request_frame = true,
-                        windows = { { id = 0, visible = false, animate = true } },
+                        effects = {
+                            wm.effect.request_frame(0),
+                            wm.effect.window(0, { visible = false, animate = true }),
+                        },
                     }
                 end,
             })
@@ -714,9 +775,13 @@ fn global_handler_results_parse_request_frame_and_animate() {
         KeyMods::default(),
     );
     assert!(outcome.consumed);
-    assert!(outcome.request_frame);
-    assert_eq!(outcome.windows.len(), 1);
-    assert!(outcome.windows[0].animate);
+    assert!(has_effect(&outcome, |effect| matches!(
+        effect,
+        EffectIntent::RequestFrame { .. }
+    )));
+    let actions = actions(&outcome);
+    assert_eq!(actions.len(), 1);
+    assert!(actions[0].animate);
 }
 
 #[test]
@@ -825,9 +890,11 @@ fn pointer_capture_and_screen_size_reach_lua_handlers() {
                 },
                 on_pointer_down = function(self, event)
                     return {
-                        capture = true,
                         consume = true,
-                        set = { seen_width = event.screen.width },
+                        effects = {
+                            wm.effect.capture(event.target, true),
+                            wm.effect.set(event.target, "seen_width", event.screen.width),
+                        },
                     }
                 end,
             })
@@ -856,9 +923,13 @@ fn pointer_capture_and_screen_size_reach_lua_handlers() {
         None,
     );
     assert!(outcome.consumed);
-    assert!(outcome.capture);
-    assert_eq!(outcome.mutations.len(), 1);
-    assert_eq!(outcome.mutations[0].2, json!(100.0));
+    assert!(has_effect(&outcome, |effect| matches!(
+        effect,
+        EffectIntent::Capture { capture: true, .. }
+    )));
+    let sets = sets(&outcome);
+    assert_eq!(sets.len(), 1);
+    assert_eq!(sets[0].2, json!(100.0));
 }
 
 #[test]
@@ -1160,7 +1231,7 @@ fn apply_frame_source(handler: &str) -> (ObjectTree, Shell, ouroboroswm_ui::Appl
 fn on_frame_is_registered_for_types_and_nodes_and_receives_dt() {
     let (tree, shell, applied) = apply_frame_source(
         r##"function(self, event)
-            return { set = { phase = (self.attributes.phase or 0) + event.dt_ms } }
+            return { effects = { wm.effect.set(self.id, "phase", (self.attributes.phase or 0) + event.dt_ms) } }
         end"##,
     );
     let ticker = applied.by_name["ticker"];
@@ -1181,8 +1252,12 @@ fn on_frame_is_registered_for_types_and_nodes_and_receives_dt() {
     assert!(!outcome.stop);
     assert!(outcome.errors.is_empty());
     assert_eq!(
-        outcome.mutations,
-        vec![(ticker, "phase".to_owned(), json!(16.5))]
+        sets(&outcome),
+        vec![(
+            ActionTarget::Object(ticker),
+            "phase".to_owned(),
+            json!(16.5)
+        )]
     );
 }
 
@@ -1228,8 +1303,10 @@ fn on_frame_table_reuses_outcome_fields_and_stop_flag() {
             return {
                 stop = true,
                 consume = true,
-                rect = { x = 3, y = 4, width = 10, height = 10 },
-                set = { phase = 7 },
+                effects = {
+                    wm.effect.rect(self.id, { x = 3, y = 4, width = 10, height = 10 }),
+                    wm.effect.set(self.id, "phase", 7),
+                },
             }
         end"##,
     );
@@ -1247,10 +1324,13 @@ fn on_frame_table_reuses_outcome_fields_and_stop_flag() {
         .unwrap();
     assert!(outcome.stop);
     assert!(outcome.consumed);
-    assert_eq!(outcome.rect, Some(Rect::new(3.0, 4.0, 10.0, 10.0)));
+    assert!(has_effect(
+        &outcome,
+        |effect| matches!(effect, EffectIntent::Rect { rect, .. } if *rect == Rect::new(3.0, 4.0, 10.0, 10.0))
+    ));
     assert_eq!(
-        outcome.mutations,
-        vec![(ticker, "phase".to_owned(), json!(7))]
+        sets(&outcome),
+        vec![(ActionTarget::Object(ticker), "phase".to_owned(), json!(7))]
     );
 }
 
@@ -1261,7 +1341,7 @@ fn window_resize_requests_reach_lua_with_edges_and_do_not_bubble() {
             wm.type("grip", {
                 attributes = { { name = "edges", kind = "string", default = "" } },
                 on_window_resize_request = function(self, event)
-                    return { consume = true, set = { edges = event.edges } }
+                    return { consume = true, effects = { wm.effect.set(self.id, "edges", event.edges) } }
                 end,
             })
             wm.spawn("grip", nil, { name = "grip", rect = { x = 0, y = 0, width = 10, height = 10 } })
@@ -1285,8 +1365,12 @@ fn window_resize_requests_reach_lua_with_edges_and_do_not_bubble() {
     );
     assert!(outcome.consumed);
     assert_eq!(
-        outcome.mutations,
-        vec![(grip, "edges".to_owned(), json!("bottom_right"))]
+        sets(&outcome),
+        vec![(
+            ActionTarget::Object(grip),
+            "edges".to_owned(),
+            json!("bottom_right")
+        )]
     );
 }
 
@@ -1332,13 +1416,13 @@ fn touch_handlers_see_the_slot_and_pointer_handlers_are_a_fallback() {
             wm.type("pad", {
                 attributes = { { name = "tone", kind = "string", default = "idle" } },
                 on_touch_down = function(self, event)
-                    return { consume = true, set = { tone = "touch:" .. event.touch_id } }
+                    return { consume = true, effects = { wm.effect.set(self.id, "tone", "touch:" .. event.touch_id) } }
                 end,
             })
             wm.type("legacy", {
                 attributes = { { name = "tone", kind = "string", default = "idle" } },
                 on_pointer_down = function(self, event)
-                    return { consume = true, set = { tone = "pointer" } }
+                    return { consume = true, effects = { wm.effect.set(self.id, "tone", "pointer") } }
                 end,
             })
             wm.spawn("pad", nil, { name = "pad", rect = { x = 0, y = 0, width = 40, height = 20 } })
@@ -1365,8 +1449,12 @@ fn touch_handlers_see_the_slot_and_pointer_handlers_are_a_fallback() {
     );
     assert!(direct.consumed);
     assert_eq!(
-        direct.mutations,
-        vec![(pad, "tone".to_owned(), json!("touch:7"))]
+        sets(&direct),
+        vec![(
+            ActionTarget::Object(pad),
+            "tone".to_owned(),
+            json!("touch:7")
+        )]
     );
 
     let fallback = applied.behavior.dispatch_touch(
@@ -1382,8 +1470,12 @@ fn touch_handlers_see_the_slot_and_pointer_handlers_are_a_fallback() {
     );
     assert!(fallback.consumed);
     assert_eq!(
-        fallback.mutations,
-        vec![(legacy, "tone".to_owned(), json!("pointer"))]
+        sets(&fallback),
+        vec![(
+            ActionTarget::Object(legacy),
+            "tone".to_owned(),
+            json!("pointer")
+        )]
     );
 }
 
@@ -1535,4 +1627,44 @@ fn presentation_rect_must_have_positive_size() {
         .errors
         .join(" ");
     assert!(error.contains("present.rect"), "{error}");
+}
+
+#[test]
+fn legacy_handler_fields_are_rejected() {
+    let source = r##"
+        function ui()
+            wm.spawn("panel", nil, {
+                name = "panel",
+                rect = { x = 0, y = 0, width = 10, height = 10 },
+                on_click = function(self, event)
+                    return { consume = true, set = { background = "#ff0000" } }
+                end,
+            })
+        end
+    "##;
+    let config = UiConfig::load(source).unwrap();
+    let (mut tree, mut shell, root) = tree_and_shell();
+    let applied = config.apply(&mut tree, &mut shell, root).unwrap();
+    let panel = applied.by_name["panel"];
+    let outcome = applied.behavior.dispatch(
+        &tree,
+        shell.inspector(),
+        Some(&applied.styles),
+        &names(&applied),
+        EventKind::Click,
+        panel,
+        5.0,
+        5.0,
+        None,
+        None,
+    );
+    assert!(
+        outcome
+            .errors
+            .iter()
+            .any(|error| error.contains("handler field `set` was removed")),
+        "{:?}",
+        outcome.errors
+    );
+    assert!(outcome.effects.is_empty());
 }

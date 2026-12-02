@@ -6,8 +6,8 @@ use crate::settings::Overrides;
 use ouroboroswm_core::{ObjectId, Rect};
 use ouroboroswm_inspect::AttributeKind;
 use ouroboroswm_ui::{
-    ActionTarget, BehaviorOutcome, EventKind, GestureInput, GestureKind, GesturePhase, KeyMods,
-    Presentation,
+    ActionTarget, BehaviorOutcome, EffectIntent, EventKind, GestureInput, GestureKind,
+    GesturePhase, KeyMods, Presentation,
 };
 use serde_json::json;
 
@@ -184,7 +184,7 @@ fn lua_click_mutates_the_object_style() {
                     rect = { x = 4, y = 4, width = 40, height = 24 },
                     attributes = { label = "Menu" },
                     on_click = function(self, event)
-                        return { consume = true, set = { background = "#ff0000" } }
+                        return { consume = true, effects = { wm.effect.set(self.id, "background", "#ff0000") } }
                     end,
                 })
             end
@@ -798,7 +798,7 @@ fn lua_focus_handler_runs_when_tree_focus_changes() {
             wm.behavior("window", {{
                 on_focus = function(self, event)
                     if self.focused then
-                        return {{ set = {{ title = "Focused" }} }}
+                        return {{ effects = {{ wm.effect.set(self.id, "title", "Focused") }} }}
                     end
                 end,
             }})
@@ -834,7 +834,7 @@ fn lua_close_request_handler_can_veto_a_close() {
         function ui()
             wm.behavior("window", {{
                 on_window_close_request = function(self, event)
-                    return {{ consume = true, set = {{ title = "Kept" }} }}
+                    return {{ consume = true, effects = {{ wm.effect.set(self.id, "title", "Kept") }} }}
                 end,
             }})
             wm.spawn("window", nil, {{
@@ -875,9 +875,17 @@ fn an_invalid_effect_rejects_the_whole_handler_batch() {
 
     let outcome = BehaviorOutcome {
         consumed: true,
-        mutations: vec![
-            (window, "title".to_owned(), json!("Changed")),
-            (window, "no_such_property".to_owned(), json!(1)),
+        effects: vec![
+            EffectIntent::SetAttribute {
+                target: ActionTarget::Object(window),
+                property: "title".to_owned(),
+                value: json!("Changed"),
+            },
+            EffectIntent::SetAttribute {
+                target: ActionTarget::Object(window),
+                property: "no_such_property".to_owned(),
+                value: json!(1),
+            },
         ],
         ..BehaviorOutcome::default()
     };
@@ -2498,17 +2506,19 @@ fn request_frame_rearms_a_finished_window_animation() {
             wm.behavior("window", {
                 on_window_open = function(self, event)
                     return {
-                        rect = { x = 0, y = 0, width = 100, height = 100 },
-                        request_frame = true,
-                        set = { opacity = 0 },
+                        effects = {
+                            wm.effect.rect(self.id, { x = 0, y = 0, width = 100, height = 100 }),
+                            wm.effect.request_frame(self.id),
+                            wm.effect.set(self.id, "opacity", 0),
+                        },
                     }
                 end,
                 on_frame = function(self, event)
                     local phase = (self.attributes.opacity or 0) + event.dt_ms
                     if phase >= 30 then
-                        return { stop = true, set = { opacity = phase } }
+                        return { stop = true, effects = { wm.effect.set(self.id, "opacity", phase) } }
                     end
-                    return { set = { opacity = phase } }
+                    return { effects = { wm.effect.set(self.id, "opacity", phase) } }
                 end,
             })
         end
@@ -2551,9 +2561,9 @@ fn on_frame_uses_real_elapsed_time_and_stops_when_idle() {
         r##"function(self, event)
             local phase = (self.attributes.phase or 0) + event.dt_ms
             if phase >= 60 then
-                return { stop = true, set = { phase = phase } }
+                return { stop = true, effects = { wm.effect.set(self.id, "phase", phase) } }
             end
-            return { set = { phase = phase } }
+            return { effects = { wm.effect.set(self.id, "phase", phase) } }
         end"##,
     );
     let mut workspace = Workspace::with_layout(&desktop(), &source).unwrap();
@@ -2585,7 +2595,7 @@ fn frame_interval_throttles_dispatch_without_stopping_the_animation() {
                 },
                 frame_interval = 33,
                 on_frame = function(self, event)
-                    return { set = { phase = (self.attributes.phase or 0) + event.dt_ms } }
+                    return { effects = { wm.effect.set(self.id, "phase", (self.attributes.phase or 0) + event.dt_ms) } }
                 end,
             })
             wm.spawn("ticker", nil, {
@@ -2617,7 +2627,7 @@ fn on_frame_false_runs_once_and_does_not_rearm() {
 
     let source = ticker_source(
         r##"function(self, event)
-            return { stop = true, set = { phase = (self.attributes.phase or 0) + 1 } }
+            return { stop = true, effects = { wm.effect.set(self.id, "phase", (self.attributes.phase or 0) + 1) } }
         end"##,
     );
     let mut workspace = Workspace::with_layout(&desktop(), &source).unwrap();
@@ -2650,7 +2660,7 @@ fn on_frame_errors_isolate_to_the_failing_object() {
                 name = "good",
                 rect = { x = 0, y = 12, width = 10, height = 10 },
                 on_frame = function(self, event)
-                    return { set = { phase = (self.attributes.phase or 0) + event.dt_ms } }
+                    return { effects = { wm.effect.set(self.id, "phase", (self.attributes.phase or 0) + event.dt_ms) } }
                 end,
             })
         end
@@ -2705,7 +2715,7 @@ fn timers_gate_frames_by_interval_and_first_tick_reports_the_interval() {
     let source = timer_source(
         1000,
         r##"function(self, event)
-            return { set = { phase = (self.attributes.phase or 0) + event.dt_ms } }
+            return { effects = { wm.effect.set(self.id, "phase", (self.attributes.phase or 0) + event.dt_ms) } }
         end"##,
     );
     let mut workspace = Workspace::with_layout(&desktop(), &source).unwrap();
@@ -2744,7 +2754,7 @@ fn next_wakeup_reports_the_earliest_timer_deadline() {
     let source = timer_source(
         1000,
         r##"function(self, event)
-            return { set = { phase = (self.attributes.phase or 0) + 1 } }
+            return { effects = { wm.effect.set(self.id, "phase", (self.attributes.phase or 0) + 1) } }
         end"##,
     );
     let mut workspace = Workspace::with_layout(&desktop(), &source).unwrap();
@@ -2771,7 +2781,7 @@ fn timer_stop_disarms_the_object_until_reload() {
     let source = timer_source(
         1000,
         r##"function(self, event)
-            return { stop = true, set = { phase = (self.attributes.phase or 0) + 1 } }
+            return { stop = true, effects = { wm.effect.set(self.id, "phase", (self.attributes.phase or 0) + 1) } }
         end"##,
     );
     let mut workspace = Workspace::with_layout(&desktop(), &source).unwrap();
@@ -2806,7 +2816,7 @@ fn timer_errors_isolate_to_the_failing_object() {
                 name = "good",
                 rect = { x = 0, y = 12, width = 10, height = 10 },
                 on_timer = function(self, event)
-                    return { set = { phase = (self.attributes.phase or 0) + event.dt_ms } }
+                    return { effects = { wm.effect.set(self.id, "phase", (self.attributes.phase or 0) + event.dt_ms) } }
                 end,
             })
         end
