@@ -26,8 +26,8 @@ use ouroboroswm_style::{
     ComputedStyle, Layer, PropertyDefinition, Rule, Selector, StyleEngine, StyleSheet,
 };
 use ouroboroswm_ui::{
-    BehaviorOutcome, BehaviorRuntime, EventKind, GestureInput, KeyMods, SessionAction, StyleMeta,
-    StyleRuntime, UiConfig, UiDrawCommand, UiImage,
+    ActionTarget, BehaviorOutcome, BehaviorRuntime, EventKind, GestureInput, KeyMods,
+    SessionAction, StyleMeta, StyleRuntime, UiConfig, UiDrawCommand, UiImage,
 };
 use ouroboroswm_ui_ir::{
     Effect, EffectBatch, GeometryBatch, GeometryProposal, NodeSpec, StableKey, TreeSpec, Validator,
@@ -154,7 +154,7 @@ pub struct Workspace {
     pub panel_style: ComputedStyle,
     styles: StyleRuntime,
     /// Declaration key from `wm.spawn` to the object created at apply time.
-    declarations: HashMap<u64, ObjectId>,
+    declarations: HashMap<StableKey, ObjectId>,
     behavior: BehaviorRuntime,
     material_ids: HashMap<String, Option<MaterialId>>,
     /// Ordered shader parameter names per material, used to resolve style maps.
@@ -1006,19 +1006,21 @@ impl Workspace {
             .unwrap_or(false)
     }
 
-    /// Resolves a Lua-supplied id: declaration keys win, then real objects.
+    /// Resolves a Lua-supplied target: stable declaration key or runtime object.
     ///
-    /// `wm.spawn` returns a 1-based declaration key, while `event.windows`
-    /// exposes real `ObjectId`s. They often coincide by accident, so actions
-    /// from `ui()` must resolve the declaration map explicitly.
+    /// `wm.spawn` returns a stable key, while `event.windows` exposes real
+    /// `ObjectId`s. Both are accepted so overlay ids from `ui()` and window
+    /// actions from handlers can use the same grammar.
     #[must_use]
-    pub fn resolve_object(&self, raw: ObjectId) -> Option<ObjectId> {
-        if let Some(object) = self.declarations.get(&raw.get())
-            && self.tree.contains(*object)
-        {
-            return Some(*object);
+    pub fn resolve_target(&self, target: &ActionTarget) -> Option<ObjectId> {
+        match target {
+            ActionTarget::Object(raw) => self.tree.contains(*raw).then_some(*raw),
+            ActionTarget::Key(key) => self
+                .declarations
+                .get(key)
+                .copied()
+                .filter(|object| self.tree.contains(*object)),
         }
-        self.tree.contains(raw).then_some(raw)
     }
 
     /// Topmost visible bound object under a scene point, ordered by `(z, id)`.
@@ -1514,7 +1516,7 @@ impl Workspace {
         }
 
         for action in &outcome.windows {
-            let Some(object) = self.resolve_object(action.id) else {
+            let Some(object) = self.resolve_target(&action.id) else {
                 continue;
             };
             let key = self.effect_key(object)?;

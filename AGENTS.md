@@ -138,10 +138,12 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   computed-стиль пересчитывается каскадом и не сохраняется.
 - **`ui()` выполняется только в config-рантайме.** `layout`-рантайм исполняет тот
   же исходник, но глобальный `ui()` не вызывает; UI-декларации держи внутри
-  `ui()`, иначе они применятся дважды. `wm.spawn` возвращает 1-based ключ,
-  `parent=nil` — корень. В `windows`/`set`/`rect`-действиях `id` сначала
-  резолвится через карту declaration key (`Workspace::resolve_object`), потом
-  как реальный `ObjectId`; не полагайся на случайное совпадение чисел.
+  `ui()`, иначе они применятся дважды. `wm.spawn` возвращает `StableKey` —
+  строку, стабильную между hot reload; `parent` принимает такую же строку,
+  `parent=nil` — корень. Дубликат ключа и ссылка вперёд — ошибка загрузки.
+  В `windows`-действиях `id` может быть числовым `ObjectId` (`event.windows`,
+  `self.id`, `0` = root) или строковым declaration key; `Workspace::resolve_target`
+  различает их явно. Не полагайся на случайное совпадение чисел.
 - **Поведение Lua: тип + override объекта.** `wm.type`, `wm.spawn` и
   `wm.behavior(type, spec)` принимают `draw` и
   `on_click`/`on_pointer_down|up|move`/`on_key_down|up`/`on_window_open`/

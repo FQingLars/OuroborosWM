@@ -2,7 +2,8 @@ use std::collections::HashMap;
 
 use ouroboroswm_core::{ObjectId, ObjectTree, Rect};
 use ouroboroswm_shell::Shell;
-use ouroboroswm_ui::{EventKind, KeyMods, SessionAction, UiConfig, UiDrawCommand};
+use ouroboroswm_ui::{ActionTarget, EventKind, KeyMods, SessionAction, UiConfig, UiDrawCommand};
+use ouroboroswm_ui_ir::StableKey;
 use serde_json::{Value, json};
 
 fn tree_and_shell() -> (ObjectTree, Shell, ouroboroswm_core::ObjectId) {
@@ -43,7 +44,11 @@ fn loads_and_applies_types_nodes_and_styles() {
     let config = UiConfig::load(UI_SOURCE).unwrap();
     assert!(!config.is_empty());
     assert_eq!(config.nodes.len(), 2);
-    assert_eq!(config.nodes[1].parent, Some(1));
+    assert_eq!(config.nodes[0].key.as_str(), "panel");
+    assert_eq!(
+        config.nodes[1].parent,
+        Some(StableKey::new("panel").unwrap())
+    );
 
     let (mut tree, mut shell, root) = tree_and_shell();
     let applied = config.apply(&mut tree, &mut shell, root).unwrap();
@@ -506,7 +511,7 @@ fn window_minimize_request_is_parsed_dispatched_and_does_not_bubble() {
         "the panel handler must not receive the event"
     );
     assert_eq!(outcome.windows.len(), 1);
-    assert_eq!(outcome.windows[0].id, window);
+    assert_eq!(outcome.windows[0].id, ActionTarget::Object(window));
     assert_eq!(outcome.windows[0].visible, Some(false));
     assert_eq!(outcome.windows[0].set.get("minimized"), Some(&json!(true)));
 }
@@ -559,10 +564,63 @@ fn global_handlers_receive_windows_and_return_actions() {
     assert!(outcome.consumed);
     assert!(outcome.focus);
     assert_eq!(outcome.windows.len(), 2);
-    assert_eq!(outcome.windows[0].id, window);
+    assert_eq!(outcome.windows[0].id, ActionTarget::Object(window));
     assert_eq!(outcome.windows[0].visible, Some(false));
-    assert_eq!(outcome.windows[1].id, ObjectId::from_raw(0));
+    assert_eq!(
+        outcome.windows[1].id,
+        ActionTarget::Object(ObjectId::from_raw(0))
+    );
     assert!(outcome.windows[1].focus);
+}
+
+#[test]
+fn window_actions_accept_stable_spawn_keys() {
+    let source = r##"
+        function ui()
+            wm.type("probe", { attributes = {} })
+            wm.spawn("probe", nil, {
+                name = "target",
+                rect = { x = 3, y = 4, width = 50, height = 40 },
+            })
+            wm.global({
+                on_key_down = function(event)
+                    return {
+                        consume = true,
+                        windows = { { id = "target", visible = false } },
+                    }
+                end,
+            })
+        end
+    "##;
+    let config = UiConfig::load(source).unwrap();
+    let (mut tree, mut shell, root) = tree_and_shell();
+    let applied = config.apply(&mut tree, &mut shell, root).unwrap();
+    let target = applied.by_name["target"];
+    assert!(
+        applied
+            .declarations
+            .contains_key(&StableKey::new("target").unwrap())
+    );
+    let outcome = applied.behavior.dispatch_global(
+        &tree,
+        shell.inspector(),
+        &names(&applied),
+        EventKind::KeyDown,
+        10.0,
+        10.0,
+        None,
+        Some(15),
+        KeyMods::default(),
+    );
+    assert_eq!(outcome.windows.len(), 1);
+    assert_eq!(
+        outcome.windows[0].id,
+        ActionTarget::Key(StableKey::new("target").unwrap())
+    );
+    assert_eq!(
+        applied.declarations.get(&StableKey::new("target").unwrap()),
+        Some(&target)
+    );
 }
 
 #[test]
@@ -617,7 +675,7 @@ fn global_handlers_see_shift_and_window_attributes_and_return_sets() {
     );
     assert!(outcome.consumed);
     assert_eq!(outcome.windows.len(), 1);
-    assert_eq!(outcome.windows[0].id, window);
+    assert_eq!(outcome.windows[0].id, ActionTarget::Object(window));
     assert_eq!(outcome.windows[0].set.get("workspace"), Some(&json!(3)));
     assert_eq!(outcome.windows[0].set.get("minimized"), Some(&json!(false)));
 }

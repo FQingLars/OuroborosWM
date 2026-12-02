@@ -170,7 +170,6 @@ begin → validate → prepare → commit → reconcile
 
 | Исключение | Правило удаления |
 | --- | --- |
-| `wm.spawn` возвращает declaration key, возможна коллизия с `ObjectId` | Перевести на `StableKey`/`resolve_object` и удалить числовой key |
 | `set_computed` доступен как обход каскада | Оставить только внутреннему style engine |
 | Геометрию меняют layout, actions, drag, restore, fullscreen | Один `GeometryProposal`-путь |
 | Lua handler всё ещё возвращает ad-hoc таблицу `{consume,capture,set,rect,...}`; adapter переводит её в `EffectBatch` | Типизированный Lua outcome/прямой `EffectBatch` без промежуточной таблицы |

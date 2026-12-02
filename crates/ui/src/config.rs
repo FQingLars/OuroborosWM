@@ -27,8 +27,9 @@ use crate::{BehaviorRuntime, StyleMeta, StyleRuntime, UiError};
 /// One object declared by `wm.spawn`.
 #[derive(Clone, Debug)]
 pub struct UiNode {
-    pub key: u64,
-    pub parent: Option<u64>,
+    /// Durable declaration key, returned by `wm.spawn`.
+    pub key: StableKey,
+    pub parent: Option<StableKey>,
     pub type_name: String,
     pub name: Option<String>,
     pub rect: Rect,
@@ -114,7 +115,7 @@ pub struct UiConfig {
     variables: Vec<UiVariable>,
     type_behaviors: BehaviorMap,
     behaviors: BehaviorMap,
-    node_behaviors: HashMap<u64, BehaviorOverride>,
+    node_behaviors: HashMap<StableKey, BehaviorOverride>,
     global: BehaviorOverride,
     materials: Vec<UiMaterial>,
     images: Vec<UiImage>,
@@ -159,8 +160,8 @@ pub struct AppliedUi {
     pub nodes: Vec<ObjectId>,
     /// Objects that declared a `name`, keyed by it.
     pub by_name: HashMap<String, ObjectId>,
-    /// Declaration key (1-based `wm.spawn` value) to the object it created.
-    pub declarations: HashMap<u64, ObjectId>,
+    /// Declaration key returned by `wm.spawn` to the object it created.
+    pub declarations: HashMap<StableKey, ObjectId>,
     /// Cascade and computed style state for the created objects.
     pub styles: StyleRuntime,
     /// Lua handlers, draw functions and materials.
@@ -174,12 +175,13 @@ struct UiBuilder {
     types: Vec<ObjectType>,
     type_names: HashSet<String>,
     nodes: Vec<UiNode>,
+    node_keys: HashSet<StableKey>,
     names: HashSet<String>,
     rules: Vec<UiStyleRule>,
     variables: Vec<UiVariable>,
     type_behaviors: BehaviorMap,
     behaviors: BehaviorMap,
-    node_behaviors: HashMap<u64, BehaviorOverride>,
+    node_behaviors: HashMap<StableKey, BehaviorOverride>,
     global: BehaviorOverride,
     materials: Vec<UiMaterialSpec>,
     material_names: HashSet<String>,
@@ -221,11 +223,17 @@ impl UiBuilder {
                 }
             }
             UiEvent::Spawn { node, behavior } => {
-                if let Some(parent) = node.parent
-                    && (parent == 0 || parent as usize > self.nodes.len())
+                if let Some(parent) = &node.parent
+                    && !self.node_keys.contains(parent)
                 {
                     return Err(lua_error(format!(
-                        "parent key {parent} does not refer to an earlier object"
+                        "parent key `{parent}` does not refer to an earlier object"
+                    )));
+                }
+                if !self.node_keys.insert(node.key.clone()) {
+                    return Err(lua_error(format!(
+                        "declaration key `{}` is declared twice",
+                        node.key
                     )));
                 }
                 if let Some(name) = &node.name
@@ -234,7 +242,7 @@ impl UiBuilder {
                     return Err(lua_error(format!("object name `{name}` is declared twice")));
                 }
                 if has_functions(&behavior) {
-                    self.node_behaviors.insert(node.key, behavior);
+                    self.node_behaviors.insert(node.key.clone(), behavior);
                 }
                 self.nodes.push(node);
             }
@@ -487,17 +495,26 @@ impl UiConfig {
             }
         }
 
-        let mut ids = Vec::with_capacity(nodes.len());
         let mut by_name = HashMap::new();
         let mut meta = HashMap::new();
         let mut behavior_nodes = HashMap::new();
         let mut declarations = HashMap::new();
+        let mut applied_nodes = Vec::with_capacity(nodes.len());
 
         for node in &nodes {
             let type_id = shell.inspector().registry().id_by_name(&node.type_name)?;
-            let parent = node
-                .parent
-                .map_or(Some(root), |key| Some(ids[(key - 1) as usize]));
+            let parent = match &node.parent {
+                Some(key) => {
+                    let id = declarations.get(key).copied().ok_or_else(|| {
+                        UiError::Invalid(format!(
+                            "declaration `{}` references missing parent `{key}`",
+                            node.key
+                        ))
+                    })?;
+                    Some(id)
+                }
+                None => Some(root),
+            };
             let id = shell.spawn(tree, type_id, parent, node.rect)?;
             {
                 let inspector = shell.inspector_mut();
@@ -508,8 +525,8 @@ impl UiConfig {
             tree.set_z(id, node.z)?;
             tree.set_visible(id, node.visible)?;
 
-            ids.push(id);
-            declarations.insert(node.key, id);
+            applied_nodes.push(id);
+            declarations.insert(node.key.clone(), id);
             if let Some(name) = &node.name {
                 by_name.insert(name.clone(), id);
             }
@@ -533,7 +550,7 @@ impl UiConfig {
         styles.compute(tree, shell.inspector_mut())?;
 
         Ok(AppliedUi {
-            nodes: ids,
+            nodes: applied_nodes,
             by_name,
             declarations,
             styles,
@@ -559,34 +576,12 @@ fn validate_declarations(
     rules: &[UiStyleRule],
     registry: ouroboroswm_inspect::TypeRegistry,
 ) -> Result<(), UiError> {
-    let mut keys = Vec::with_capacity(nodes.len());
-    for node in nodes {
-        let key = node
-            .name
-            .clone()
-            .unwrap_or_else(|| format!("decl:{}", node.key));
-        keys.push(StableKey::new(key)?);
-    }
-
     let mut tree = TreeSpec::new();
-    for (node, key) in nodes.iter().zip(keys.iter()) {
-        let parent = match node.parent {
-            Some(declaration) => {
-                let index = usize::try_from(declaration.saturating_sub(1))
-                    .map_err(|_| UiError::Invalid("declaration parent is out of range".into()))?;
-                let parent = keys.get(index).ok_or_else(|| {
-                    UiError::Invalid(format!(
-                        "declaration `{key}` references a parent that was not declared earlier"
-                    ))
-                })?;
-                Some(parent.clone())
-            }
-            None => None,
-        };
+    for node in nodes {
         tree.push(NodeSpec {
-            key: key.clone(),
+            key: node.key.clone(),
             type_name: node.type_name.clone(),
-            parent,
+            parent: node.parent.clone(),
             rect: Some(node.rect),
             attributes: node.attributes.clone(),
             classes: node.classes.clone(),
@@ -640,8 +635,13 @@ fn install(
     wm.set(
         "spawn",
         lua.create_function(
-            move |lua, (type_name, parent, props): (String, Option<u64>, Option<Table>)| {
+            move |lua, (type_name, parent, props): (String, Option<String>, Option<Table>)| {
                 let mut builder = spawn_state.borrow_mut();
+                let parent = parent
+                    .map(|parent| {
+                        StableKey::new(parent).map_err(|error| lua_error(error.to_string()))
+                    })
+                    .transpose()?;
                 spawn_node(lua, &mut builder, type_name, parent, props)
             },
         )?,
@@ -1016,9 +1016,9 @@ fn spawn_node(
     lua: &mlua::Lua,
     builder: &mut UiBuilder,
     type_name: String,
-    parent: Option<u64>,
+    parent: Option<StableKey>,
     props: Option<Table>,
-) -> mlua::Result<u64> {
+) -> mlua::Result<String> {
     let props = match props {
         Some(props) => props,
         None => lua.create_table()?,
@@ -1036,6 +1036,11 @@ fn spawn_node(
     }
 
     let name = props.get::<Option<String>>("name")?;
+    let key = StableKey::new(
+        name.clone()
+            .unwrap_or_else(|| format!("decl:{}", builder.nodes.len() + 1)),
+    )
+    .map_err(|error| lua_error(error.to_string()))?;
 
     let mut attributes = BTreeMap::new();
     if let Some(table) = props.get::<Option<Table>>("attributes")? {
@@ -1059,10 +1064,9 @@ fn spawn_node(
     };
     let visible = props.get::<Option<bool>>("visible")?.unwrap_or(true);
 
-    let key = builder.nodes.len() as u64 + 1;
     let behavior = parse_behavior(lua, &props, false)?;
     let node = UiNode {
-        key,
+        key: key.clone(),
         parent,
         type_name,
         name,
@@ -1074,7 +1078,7 @@ fn spawn_node(
         states: strings(&props, "states")?,
     };
     builder.apply(UiEvent::Spawn { node, behavior })?;
-    Ok(key)
+    Ok(key.as_str().to_owned())
 }
 
 fn add_style(

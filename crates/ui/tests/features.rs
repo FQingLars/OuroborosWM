@@ -2,7 +2,9 @@ use std::collections::HashMap;
 
 use ouroboroswm_core::{ObjectId, ObjectTree, Rect};
 use ouroboroswm_shell::Shell;
-use ouroboroswm_ui::{EventKind, GestureInput, GestureKind, GesturePhase, UiConfig, UiDrawCommand};
+use ouroboroswm_ui::{
+    ActionTarget, EventKind, GestureInput, GestureKind, GesturePhase, UiConfig, UiDrawCommand,
+};
 use serde_json::json;
 
 fn tree_and_shell() -> (ObjectTree, Shell, ObjectId) {
@@ -554,7 +556,10 @@ fn on_gesture_receives_payload_and_actions() {
     assert_eq!(mutation(&outcome, "phase"), json!("end"));
     assert_eq!(mutation(&outcome, "cancelled"), json!(true));
     assert_eq!(outcome.windows.len(), 1);
-    assert_eq!(outcome.windows[0].id, ObjectId::from_raw(0));
+    assert_eq!(
+        outcome.windows[0].id,
+        ActionTarget::Object(ObjectId::from_raw(0))
+    );
     assert!(outcome.windows[0].focus);
 }
 

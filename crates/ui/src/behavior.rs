@@ -17,6 +17,7 @@ use mlua::{Function, RegistryKey, Table, Value};
 use ouroboroswm_config::{ConfigError, ConfigRuntime};
 use ouroboroswm_core::{ObjectId, ObjectTree, Point, Rect};
 use ouroboroswm_inspect::{AttributeKind, Inspector};
+use ouroboroswm_ui_ir::StableKey;
 use serde_json::Value as JsonValue;
 
 use crate::StyleRuntime;
@@ -285,9 +286,17 @@ impl fmt::Debug for BehaviorOverride {
 /// workspace switching, minimize/restore and maximize operate on more than the
 /// event target. The engine only applies the requested state; policy stays in
 /// Lua.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ActionTarget {
+    /// A runtime object, as exposed by `event.windows`.
+    Object(ObjectId),
+    /// A declaration key returned by `wm.spawn`.
+    Key(StableKey),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct WindowAction {
-    pub id: ObjectId,
+    pub id: ActionTarget,
     pub visible: Option<bool>,
     pub rect: Option<Rect>,
     /// Attribute edits that persist this action (workspace, minimized, ...).
@@ -1549,12 +1558,26 @@ fn parse_window_actions(table: &Table) -> Result<Vec<WindowAction>, ConfigError>
     let mut actions = Vec::new();
     for item in table.sequence_values::<Table>() {
         let item = item?;
-        let id: i64 = item.get("id")?;
-        let id = u64::try_from(id).ok().ok_or_else(|| {
-            ConfigError::Lua(mlua::Error::runtime(
-                "window action `id` must be a non-negative object id",
-            ))
-        })?;
+        let id = match item.get::<Value>("id")? {
+            Value::Integer(id) => {
+                let id = u64::try_from(id).map_err(|_| {
+                    ConfigError::Lua(mlua::Error::runtime(
+                        "window action `id` must be a non-negative object id",
+                    ))
+                })?;
+                ActionTarget::Object(ObjectId::from_raw(id))
+            }
+            Value::String(id) => ActionTarget::Key(
+                StableKey::new(id.to_str()?.as_ref())
+                    .map_err(|error| ConfigError::Lua(mlua::Error::runtime(error.to_string())))?,
+            ),
+            other => {
+                return Err(ConfigError::Lua(mlua::Error::runtime(format!(
+                    "window action `id` must be an object id or stable key, got {}",
+                    other.type_name()
+                ))));
+            }
+        };
         let rect = match item.get::<Option<Table>>("rect")? {
             Some(rect) => Some(rect_from_table(&rect).map_err(|error| {
                 ConfigError::Lua(mlua::Error::runtime(format!(
@@ -1576,7 +1599,7 @@ fn parse_window_actions(table: &Table) -> Result<Vec<WindowAction>, ConfigError>
             }
         }
         actions.push(WindowAction {
-            id: ObjectId::from_raw(id),
+            id,
             visible: item.get::<Option<bool>>("visible")?,
             rect,
             set,

@@ -6,7 +6,7 @@ use crate::settings::Overrides;
 use ouroboroswm_core::{ObjectId, Rect};
 use ouroboroswm_inspect::AttributeKind;
 use ouroboroswm_ui::{
-    BehaviorOutcome, EventKind, GestureInput, GestureKind, GesturePhase, KeyMods,
+    ActionTarget, BehaviorOutcome, EventKind, GestureInput, GestureKind, GesturePhase, KeyMods,
 };
 use serde_json::json;
 
@@ -3419,11 +3419,15 @@ fn declaration_keys_resolve_to_the_objects_they_created() {
         .declarations
         .iter()
         .next()
-        .map(|(key, object)| (*key, *object))
+        .map(|(key, object)| (key.clone(), *object))
         .unwrap();
     assert_eq!(
-        workspace.resolve_object(ObjectId::from_raw(key)),
+        workspace.resolve_target(&ActionTarget::Key(key)),
         Some(object)
+    );
+    assert_eq!(
+        workspace.resolve_target(&ActionTarget::Object(ObjectId::from_raw(999_999))),
+        None
     );
 }
 
