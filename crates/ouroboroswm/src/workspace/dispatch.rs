@@ -62,7 +62,8 @@ impl Workspace {
             })
     }
 
-    /// Dispatches a pointer event to the topmost Lua object.
+    /// Dispatches a pointer event to the topmost Lua object (test helper).
+    #[cfg(test)]
     pub fn dispatch_pointer(
         &mut self,
         kind: EventKind,

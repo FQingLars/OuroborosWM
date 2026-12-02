@@ -298,6 +298,8 @@ pub(crate) struct Protocol {
     lua_pressed: Option<ObjectId>,
     /// Object that requested `capture` and must get move/up until release.
     pointer_capture: Option<ObjectId>,
+    /// Last object that received `pointer_move`; leaving it fires `pointer_leave`.
+    lua_hover: Option<ObjectId>,
     /// Touch slots whose gesture is owned by Lua instead of a client.
     touch_lua: HashMap<i32, TouchLua>,
     /// Keys whose `key_down` was consumed by Lua; their release stays local.

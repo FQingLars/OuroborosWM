@@ -151,7 +151,7 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   различает их явно. Не полагайся на случайное совпадение чисел.
 - **Поведение Lua: тип + override объекта.** `wm.type`, `wm.spawn` и
   `wm.behavior(type, spec)` принимают `draw` и
-  `on_click`/`on_pointer_down|up|move`/`on_key_down|up`/`on_window_open`/
+  `on_click`/`on_pointer_down|up|move|leave`/`on_key_down|up`/`on_window_open`/
   `on_window_restore`/`on_window_close_request`/`on_focus`. `wm.behavior`
   навешивает поведение на уже
   существующий тип, включая встроенные `window` и `popup`; неизвестный тип —
@@ -180,6 +180,10 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   `window_restore` — после применения persisted-атрибутов в `name_object`, чтобы
   Lua скрыл окна чужого workspace/minimized и поправил фокус. `window_restore`
   не эмитится при повторном присвоении того же имени.
+  `pointer_leave` — direct-событие объекту, который последним получил
+  `pointer_move`; движок шлёт его один раз при уходе курсора (в пустоту,
+  на инспектор или при popup grab) и сбрасывает hover. Используй его для
+  снятия hover-подсветок, не жди следующего `pointer_move` по другому виджету.
   `on_focus` — direct-событие старому (`self.focused=false`) и новому
   (`true`) объекту при смене `tree.focus`; эффекты из него применяются обычным
   outcome, но вложенная смена фокуса не запускает вторую цепочку.

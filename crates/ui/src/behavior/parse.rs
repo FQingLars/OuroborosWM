@@ -577,6 +577,7 @@ pub(crate) fn parse_behavior(
         EventKind::PointerDown,
         EventKind::PointerUp,
         EventKind::PointerMove,
+        EventKind::PointerLeave,
         EventKind::TouchDown,
         EventKind::TouchMove,
         EventKind::TouchUp,

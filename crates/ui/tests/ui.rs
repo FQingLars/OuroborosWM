@@ -1668,3 +1668,46 @@ fn legacy_handler_fields_are_rejected() {
     );
     assert!(outcome.effects.is_empty());
 }
+
+#[test]
+fn pointer_leave_is_parsed_and_dispatched_to_the_previous_object() {
+    let source = r#"
+        function ui()
+            wm.type("probe", {
+                attributes = { { name = "state", kind = "string", default = "" } },
+                on_pointer_leave = function(self, event)
+                    return { effects = { wm.effect.set(self.id, "state", "left") } }
+                end,
+            })
+            wm.spawn("probe", nil, {
+                name = "probe",
+                rect = { x = 0, y = 0, width = 50, height = 50 },
+            })
+        end
+    "#;
+    let config = UiConfig::load(source).unwrap();
+    let (mut tree, mut shell, root) = tree_and_shell();
+    let applied = config.apply(&mut tree, &mut shell, root).unwrap();
+    let probe = applied.by_name["probe"];
+    let outcome = applied.behavior.dispatch(
+        &tree,
+        shell.inspector(),
+        Some(&applied.styles),
+        &names(&applied),
+        EventKind::PointerLeave,
+        probe,
+        10.0,
+        10.0,
+        None,
+        None,
+    );
+    assert!(outcome.errors.is_empty(), "{:?}", outcome.errors);
+    assert!(matches!(
+        &outcome.effects[0],
+        EffectIntent::SetAttribute {
+            target: ActionTarget::Object(id),
+            property,
+            value,
+        } if *id == probe && property == "state" && value == &json!("left")
+    ));
+}

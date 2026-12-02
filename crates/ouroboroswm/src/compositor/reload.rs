@@ -132,6 +132,8 @@ impl Protocol {
         self.gesture_route = GestureRoute::Idle;
         // Touch slots point at old ObjectIds; a new tree cannot resume them.
         self.touch_lua.clear();
+        // Hover state belongs to the old tree as well.
+        self.lua_hover = None;
         self.config_modified = Some(modified);
         self.reloaded = true;
         // Restored windows get fresh object ids and the persisted `visible`

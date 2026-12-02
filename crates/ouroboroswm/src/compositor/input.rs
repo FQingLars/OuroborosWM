@@ -209,6 +209,30 @@ impl Protocol {
         );
     }
 
+    /// Updates the object that owns hover. Leaving the previous object fires
+    /// `pointer_leave` once, so Lua can clear hover visuals without waiting for
+    /// the pointer to move onto another widget.
+    fn set_lua_hover(&mut self, target: Option<ObjectId>) {
+        if self.lua_hover == target {
+            return;
+        }
+        if let Some(previous) = self.lua_hover.take()
+            && self.state.workspace.tree.contains(previous)
+        {
+            let (x, y) = self.state.cursor;
+            if let Err(error) = self.state.workspace.dispatch_pointer_to(
+                EventKind::PointerLeave,
+                previous,
+                x,
+                y,
+                None,
+            ) {
+                eprintln!("lua pointer_leave failed: {error}");
+            }
+        }
+        self.lua_hover = target;
+    }
+
     /// Moves the pointer and sends enter/motion/leave to the surface under it.
     ///
     /// An active client constraint is applied before the event reaches Smithay,
@@ -222,6 +246,7 @@ impl Protocol {
                 self.pointer_capture = None;
             } else {
                 self.state.cursor = (x, y);
+                self.set_lua_hover(Some(target));
                 if let Err(error) = self.state.workspace.dispatch_pointer_to(
                     EventKind::PointerMove,
                     target,
@@ -253,16 +278,21 @@ impl Protocol {
             PointerMotion::Frozen => return,
         };
         self.state.cursor = (location.x, location.y);
-        let lua_handled = if popup_grab_active
+        let hover_target = if popup_grab_active
             || self
                 .state
                 .workspace
                 .inspector_contains(location.x, location.y)
         {
-            false
+            None
         } else {
-            match self.state.workspace.dispatch_pointer(
+            self.state.workspace.object_at(location.x, location.y)
+        };
+        self.set_lua_hover(hover_target);
+        let lua_handled = match hover_target {
+            Some(target) => match self.state.workspace.dispatch_pointer_to(
                 EventKind::PointerMove,
+                target,
                 location.x,
                 location.y,
                 None,
@@ -272,7 +302,8 @@ impl Protocol {
                     eprintln!("lua pointer_move failed: {error}");
                     false
                 }
-            }
+            },
+            None => false,
         };
         let serial = self.next_serial();
         let event = MotionEvent {
@@ -499,6 +530,11 @@ impl Protocol {
                 self.configure_window(target);
             }
             self.state.configured_windows.remove(&target);
+            if self.lua_hover == Some(target)
+                && self.state.workspace.object_at(cursor_x, cursor_y) != Some(target)
+            {
+                self.set_lua_hover(None);
+            }
             self.drain_window_requests();
             self.sync_keyboard_focus_if_changed(focus_before);
             return;
@@ -522,6 +558,11 @@ impl Protocol {
                 )
             {
                 eprintln!("lua click failed: {error}");
+            }
+            if self.lua_hover == Some(target)
+                && self.state.workspace.object_at(cursor_x, cursor_y) != Some(target)
+            {
+                self.set_lua_hover(None);
             }
             self.drain_window_requests();
             self.sync_keyboard_focus_if_changed(focus_before);

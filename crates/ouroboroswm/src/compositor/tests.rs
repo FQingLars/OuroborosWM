@@ -485,6 +485,48 @@ fn pointer_click_on_lua_menu_toggles_the_launcher() {
 }
 
 #[test]
+fn pointer_motion_leaves_the_previous_lua_object() {
+    let desktop = DesktopConfig {
+        name: "test".to_owned(),
+        width: 640.0,
+        height: 480.0,
+        panel_height: 32.0,
+        background: "#000000".to_owned(),
+        panel_background: "#111111".to_owned(),
+        panel_foreground: "#ffffff".to_owned(),
+        focus_border: "#89b4fa".to_owned(),
+        focus_width: 2.0,
+        scale: 1.0,
+        output_scales: std::collections::BTreeMap::new(),
+        wallpaper: None,
+    };
+    let mut protocol = Protocol::new(&desktop, false).unwrap();
+    let menu = protocol
+        .state
+        .workspace
+        .tree
+        .preorder()
+        .into_iter()
+        .find(|id| protocol.state.workspace.object_name(*id) == Some("menu"))
+        .expect("default UI has a menu button");
+    let rect = protocol.state.workspace.tree.object(menu).unwrap().rect();
+    let x = f64::from(rect.x + rect.width / 2.0);
+    let y = f64::from(rect.y + rect.height / 2.0);
+
+    protocol.pointer_motion(x, y);
+    assert_eq!(protocol.lua_hover, Some(menu));
+
+    let empty = protocol
+        .state
+        .workspace
+        .object_at(320.0, 240.0)
+        .expect("the desktop object covers empty space");
+    assert_ne!(empty, menu);
+    protocol.pointer_motion(320.0, 240.0);
+    assert_eq!(protocol.lua_hover, Some(empty));
+}
+
+#[test]
 fn touch_tap_on_lua_menu_toggles_the_launcher() {
     let desktop = DesktopConfig {
         name: "test".to_owned(),

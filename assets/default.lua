@@ -1181,6 +1181,12 @@ function ui()
             session_hover = "button"
             return { consume = true }
         end,
+        on_pointer_leave = function(self, event)
+            if session_hover == "button" then
+                session_hover = nil
+            end
+            return {}
+        end,
         on_click = function(self, event)
             local windows = close_launcher({})
             if session_open then
@@ -1337,6 +1343,11 @@ function ui()
                 end
             end
             return { consume = true }
+        end,
+        on_pointer_leave = function(self, event)
+            session_hover = nil
+            session_pressed = nil
+            return {}
         end,
         on_pointer_down = function(self, event)
             local x, y = event.local_x, event.local_y
@@ -1780,6 +1791,10 @@ function ui()
             session_hover = nil
             return { consume = true }
         end,
+        on_pointer_leave = function(self, event)
+            taskbar_hover = nil
+            return {}
+        end,
         on_pointer_down = function(self, event)
             local x = event.local_x
             for _, item in ipairs(taskbar_items) do
@@ -2106,6 +2121,10 @@ function ui()
             end
             taskbar_hover = nil
             return { consume = true }
+        end,
+        on_pointer_leave = function(self, event)
+            launcher_hover = nil
+            return {}
         end,
         on_pointer_down = function(self, event)
             launcher_pressed = nil
@@ -2545,6 +2564,15 @@ function ui()
                 },
             }
         end,
+        on_pointer_leave = function(self, event)
+            if window_button_hover ~= nil and window_button_hover.id == self.id then
+                window_button_hover = nil
+            end
+            taskbar_hover = nil
+            launcher_hover = nil
+            session_hover = nil
+            return {}
+        end,
         on_pointer_up = function(self, event)
             if window_drag ~= nil and window_drag.id == self.id then
                 window_drag = nil
@@ -2894,6 +2922,12 @@ function ui()
             session_hover = nil
             return { consume = true }
         end,
+        on_pointer_leave = function(self, event)
+            taskbar_hover = nil
+            launcher_hover = nil
+            session_hover = nil
+            return {}
+        end,
         -- The sea shader reads time from the renderer push constant, but the
         -- presenter still needs a reason to schedule animation frames.
         -- `frame_interval` above throttles dispatch to ~30 fps; returning true
@@ -2927,6 +2961,12 @@ function ui()
         -- Moves that reach the panel (over its title, clock or empty space)
         -- clear widget highlights; there is no pointer-leave event.
         on_pointer_move = function(self, event)
+            taskbar_hover = nil
+            launcher_hover = nil
+            session_hover = nil
+            return false
+        end,
+        on_pointer_leave = function(self, event)
             taskbar_hover = nil
             launcher_hover = nil
             session_hover = nil
