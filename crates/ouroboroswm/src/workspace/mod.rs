@@ -27,7 +27,10 @@ use ouroboroswm_style::{
 };
 use ouroboroswm_ui::{
     BehaviorOutcome, BehaviorRuntime, EventKind, GestureInput, KeyMods, SessionAction, StyleMeta,
-    StyleRuntime, UiConfig, UiDrawCommand, UiImage, WindowAction,
+    StyleRuntime, UiConfig, UiDrawCommand, UiImage,
+};
+use ouroboroswm_ui_ir::{
+    Effect, EffectBatch, GeometryBatch, GeometryProposal, NodeSpec, StableKey, TreeSpec, Validator,
 };
 
 use crate::settings::Overrides;
@@ -440,7 +443,8 @@ impl Workspace {
         Ok(())
     }
 
-    /// Focuses and raises a client window.
+    /// Test helper: focus and raise in one step.
+    #[cfg(test)]
     pub fn focus_window(&mut self, object: ObjectId) -> Result<(), Box<dyn Error>> {
         self.set_focus(Some(object))?;
         self.raise_window(object)?;
@@ -1367,38 +1371,86 @@ impl Workspace {
         target: ObjectId,
         outcome: BehaviorOutcome,
     ) -> Result<DispatchOutcome, Box<dyn Error>> {
-        let result = DispatchOutcome {
-            consumed: outcome.consumed,
-            capture: outcome.capture,
-        };
-        for error in outcome.errors {
+        for error in &outcome.errors {
             eprintln!("lua handler: {error}");
         }
-        for (object, property, value) in outcome.mutations {
-            self.set_style_attribute(object, &property, value)?;
+
+        // Handlers express intent; the adapter converts it into the typed
+        // effect/geometry contract and validates the whole batch before any
+        // state is touched.
+        let (effects, geometry) = self.effects_for_outcome(target, &outcome)?;
+        let tree = self.effect_tree()?;
+        let validator = Validator::new(self.shell.inspector().registry().clone())?;
+        if let Err(error) = validator
+            .validate_effects(&tree, &effects)
+            .and_then(|()| validator.validate_geometry(&tree, &geometry))
+        {
+            eprintln!("lua handler: {error}");
+            return Ok(DispatchOutcome {
+                consumed: outcome.consumed,
+                capture: false,
+            });
         }
-        if outcome.focus && outcome.raise {
-            self.focus_window(target)?;
-        } else {
-            if outcome.focus {
-                self.set_focus(Some(target))?;
-            }
-            if outcome.raise {
-                self.raise_window(target)?;
-            }
-        }
-        if let Some(rect) = outcome.rect {
-            self.tree.set_rect(target, rect)?;
-            self.note_resize(target);
-        }
-        if outcome.close && !self.close_request_active {
-            self.request_close(target)?;
-        }
-        if outcome.request_frame {
-            self.frames.request(target);
-        }
+
         let relayout = !outcome.windows.is_empty();
-        self.apply_window_actions(outcome.windows)?;
+        let mut capture = false;
+        for effect in effects.effects() {
+            match effect {
+                Effect::SetAttribute {
+                    target,
+                    property,
+                    value,
+                } => {
+                    let object = self.object_for_effect(target)?;
+                    self.set_style_attribute(object, property, value.clone())?;
+                    if property == "maximized" || property == "fullscreen" {
+                        // The state must reach the client even when Lua kept
+                        // the same geometry (for example a screen-sized app).
+                        self.note_resize(object);
+                    }
+                }
+                Effect::SetVisible { target, visible } => {
+                    let object = self.object_for_effect(target)?;
+                    let changed = self
+                        .tree
+                        .object(object)
+                        .is_ok_and(|node| node.visible() != *visible);
+                    self.tree.set_visible(object, *visible)?;
+                    if changed {
+                        self.note_visibility(object, *visible);
+                    }
+                }
+                Effect::Focus { target } => {
+                    let next = target
+                        .as_ref()
+                        .map(|key| self.object_for_effect(key))
+                        .transpose()?;
+                    self.set_focus(next)?;
+                }
+                Effect::Raise { target } => {
+                    let object = self.object_for_effect(target)?;
+                    if object != self.root {
+                        self.raise_window(object)?;
+                    }
+                }
+                Effect::Close { target } => {
+                    let object = self.object_for_effect(target)?;
+                    if !self.close_request_active {
+                        self.request_close(object)?;
+                    }
+                }
+                Effect::RequestFrame { target } => {
+                    self.frames.request(self.object_for_effect(target)?);
+                }
+                Effect::CapturePointer { capture: value, .. } => capture = *value,
+            }
+        }
+        for proposal in geometry.proposals() {
+            let object = self.object_for_effect(&proposal.target)?;
+            self.tree.set_rect(object, proposal.rect)?;
+            self.note_resize(object);
+        }
+
         if relayout
             && let Some(root) = self.tree.object(self.root).ok().map(|node| node.rect())
             && root.width > 0.0
@@ -1406,57 +1458,171 @@ impl Workspace {
         {
             self.relayout(root.width, root.height)?;
         }
-        Ok(result)
+        Ok(DispatchOutcome {
+            consumed: outcome.consumed,
+            capture,
+        })
     }
 
-    fn apply_window_actions(&mut self, actions: Vec<WindowAction>) -> Result<(), Box<dyn Error>> {
-        for action in actions {
+    fn effects_for_outcome(
+        &self,
+        target: ObjectId,
+        outcome: &BehaviorOutcome,
+    ) -> Result<(EffectBatch, GeometryBatch), Box<dyn Error>> {
+        let mut effects = EffectBatch::new();
+        let mut geometry = GeometryBatch::new();
+        let target_key = self.effect_key(target)?;
+
+        for (object, property, value) in &outcome.mutations {
+            effects.push(Effect::SetAttribute {
+                target: self.effect_key(*object)?,
+                property: property.clone(),
+                value: value.clone(),
+            });
+        }
+        if outcome.focus {
+            effects.push(Effect::Focus {
+                target: Some(target_key.clone()),
+            });
+        }
+        if outcome.raise {
+            effects.push(Effect::Raise {
+                target: target_key.clone(),
+            });
+        }
+        if outcome.close {
+            effects.push(Effect::Close {
+                target: target_key.clone(),
+            });
+        }
+        if outcome.request_frame {
+            effects.push(Effect::RequestFrame {
+                target: target_key.clone(),
+            });
+        }
+        if outcome.capture {
+            effects.push(Effect::CapturePointer {
+                target: target_key.clone(),
+                capture: true,
+            });
+        }
+        if let Some(rect) = outcome.rect {
+            geometry.push(GeometryProposal {
+                target: target_key.clone(),
+                rect,
+            });
+        }
+
+        for action in &outcome.windows {
             let Some(object) = self.resolve_object(action.id) else {
                 continue;
             };
+            let key = self.effect_key(object)?;
             if action.animate {
-                self.frames.request(object);
+                effects.push(Effect::RequestFrame {
+                    target: key.clone(),
+                });
             }
-            let mut configure_state_changed = false;
-            for (property, value) in action.set {
-                if property == "maximized" || property == "fullscreen" {
-                    configure_state_changed = true;
-                }
-                self.set_style_attribute(object, &property, value)?;
+            for (property, value) in &action.set {
+                effects.push(Effect::SetAttribute {
+                    target: key.clone(),
+                    property: property.clone(),
+                    value: value.clone(),
+                });
             }
             if let Some(visible) = action.visible {
-                let changed = self
-                    .tree
-                    .object(object)
-                    .is_ok_and(|node| node.visible() != visible);
-                self.tree.set_visible(object, visible)?;
-                if changed {
-                    self.note_visibility(object, visible);
-                }
+                effects.push(Effect::SetVisible {
+                    target: key.clone(),
+                    visible,
+                });
             }
             if let Some(rect) = action.rect {
-                self.tree.set_rect(object, rect)?;
-                self.note_resize(object);
-            } else if configure_state_changed {
-                // A maximized-attribute change must reach the client even when
-                // Lua kept the same geometry (for example a screen-sized app).
-                self.note_resize(object);
+                geometry.push(GeometryProposal {
+                    target: key.clone(),
+                    rect,
+                });
             }
-            if action.focus && action.raise && object != self.root {
-                self.focus_window(object)?;
-            } else {
-                if action.focus {
-                    self.set_focus(Some(object))?;
-                }
-                if action.raise {
-                    self.raise_window(object)?;
-                }
+            if action.focus {
+                effects.push(Effect::Focus {
+                    target: Some(key.clone()),
+                });
             }
-            if action.close && !self.close_request_active {
-                self.request_close(object)?;
+            if action.raise {
+                effects.push(Effect::Raise {
+                    target: key.clone(),
+                });
+            }
+            if action.close {
+                effects.push(Effect::Close { target: key });
             }
         }
-        Ok(())
+        Ok((effects, geometry))
+    }
+
+    fn effect_key(&self, object: ObjectId) -> Result<StableKey, Box<dyn Error>> {
+        if object == self.root {
+            return Ok(StableKey::new("root")?);
+        }
+        Ok(StableKey::new(self.object_path_key(object)?)?)
+    }
+
+    fn object_for_effect(&self, key: &StableKey) -> Result<ObjectId, Box<dyn Error>> {
+        if key.as_str() == "root" {
+            return Ok(self.root);
+        }
+        // Top-level names may contain a colon (`window:kitty`). ObjectPath's
+        // canonical key keeps that name verbatim, but parsing it as
+        // `type:name` would split it and look for the wrong child. Resolve the
+        // explicit name first, then fall back to the structured path.
+        if let Some((object, _)) = self
+            .names
+            .iter()
+            .find(|(_, name)| name.as_str() == key.as_str())
+            && self.tree.contains(*object)
+        {
+            return Ok(*object);
+        }
+        let path = ObjectPath::parse(key.as_str())
+            .ok_or_else(|| format!("invalid object path: {}", key.as_str()))?;
+        self.object_by_path(&path)
+    }
+
+    fn effect_tree(&self) -> Result<TreeSpec, Box<dyn Error>> {
+        let mut tree = TreeSpec::new();
+        let root = self.tree.object(self.root)?;
+        tree.push(NodeSpec {
+            key: StableKey::new("root")?,
+            type_name: "root".to_owned(),
+            parent: None,
+            rect: Some(root.rect()),
+            attributes: BTreeMap::new(),
+            classes: Vec::new(),
+            states: Vec::new(),
+            z: root.z(),
+            visible: root.visible(),
+        });
+        for object in self.tree.preorder() {
+            if object == self.root {
+                continue;
+            }
+            let node = self.tree.object(object)?;
+            let parent = node
+                .parent()
+                .map(|parent| self.effect_key(parent))
+                .transpose()?;
+            tree.push(NodeSpec {
+                key: self.effect_key(object)?,
+                type_name: self.object_type_name(object),
+                parent,
+                rect: Some(node.rect()),
+                attributes: BTreeMap::new(),
+                classes: Vec::new(),
+                states: Vec::new(),
+                z: node.z(),
+                visible: node.visible(),
+            });
+        }
+        Ok(tree)
     }
 
     fn note_resize(&mut self, object: ObjectId) {

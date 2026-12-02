@@ -150,8 +150,12 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   существующий тип, включая встроенные `window` и `popup`; неизвестный тип —
   ошибка на apply. Сигнатура `function(self, event)`; `self.attributes` —
   effective-стиль, `self.focused` — фокус дерева. Верни `true` или
-  `{ consume, capture, set = { property = value }, focus, raise, close, rect = {...} }`;
-  `set` идёт через `set_style_attribute` (inline + autosave), `rect` применяется
+  `{ consume, capture, set = { property = value }, focus, raise, close, rect = {...} }`.
+  `Workspace::apply_outcome` переводит это намерение в `ui-ir::EffectBatch` +
+  `GeometryBatch` по `StableKey`/`ObjectPath`, валидирует всю пачку против
+  `TreeSpec` и применяет только после успешной проверки; невалидный эффект
+  отменяет весь batch (никаких частичных правок). `set` идёт через
+  `set_style_attribute` (inline + autosave), `rect` применяется
   к объекту, `capture` удерживает pointer-события за объектом до `pointer_up`,
   `close` проходит через `Workspace::request_close`: сначала
   `on_window_close_request` (direct, без всплытия) может отменить закрытие

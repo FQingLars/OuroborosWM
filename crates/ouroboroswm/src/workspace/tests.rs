@@ -5,7 +5,9 @@ use super::{
 use crate::settings::Overrides;
 use ouroboroswm_core::{ObjectId, Rect};
 use ouroboroswm_inspect::AttributeKind;
-use ouroboroswm_ui::{EventKind, GestureInput, GestureKind, GesturePhase, KeyMods};
+use ouroboroswm_ui::{
+    BehaviorOutcome, EventKind, GestureInput, GestureKind, GesturePhase, KeyMods,
+};
 use serde_json::json;
 
 #[test]
@@ -857,6 +859,38 @@ fn lua_close_request_handler_can_veto_a_close() {
             .get_computed(window, "title")
             .unwrap(),
         json!("Kept")
+    );
+}
+
+#[test]
+fn an_invalid_effect_rejects_the_whole_handler_batch() {
+    let mut workspace = super::Workspace::new(&desktop()).unwrap();
+    let window = opened_window(&mut workspace);
+    let before = workspace
+        .shell
+        .inspector()
+        .get_computed(window, "title")
+        .unwrap();
+
+    let outcome = BehaviorOutcome {
+        consumed: true,
+        mutations: vec![
+            (window, "title".to_owned(), json!("Changed")),
+            (window, "no_such_property".to_owned(), json!(1)),
+        ],
+        ..BehaviorOutcome::default()
+    };
+    let result = workspace.apply_outcome(window, outcome).unwrap();
+
+    assert!(result.consumed);
+    assert!(!result.capture);
+    assert_eq!(
+        workspace
+            .shell
+            .inspector()
+            .get_computed(window, "title")
+            .unwrap(),
+        before
     );
 }
 

@@ -139,6 +139,13 @@ begin → validate → prepare → commit → reconcile
 `ValidatedChangeSet` в `ui-ir` — пример такого токена: его нельзя получить без
 успешной валидации.
 
+Практический адаптер уже включён: `Workspace::apply_outcome` переводит
+`BehaviorOutcome` (Lua-намерение) в `EffectBatch` + `GeometryBatch`, строит
+снимок `TreeSpec` по `ObjectPath`/`StableKey`, проверяет его `Validator`-ом и
+только затем применяет эффекты. Невалидный эффект отменяет всю пачку — частичных
+изменений нет. Legacy-путь остаётся только в грамматике Lua-таблицы
+(`consume/capture/set/rect/...`), а не в применении.
+
 ## 7. Идентичность и persistence
 
 - `StableKey` — человекочитаемый ключ объявления.
@@ -166,7 +173,7 @@ begin → validate → prepare → commit → reconcile
 | `wm.spawn` возвращает declaration key, возможна коллизия с `ObjectId` | Перевести на `StableKey`/`resolve_object` и удалить числовой key |
 | `set_computed` доступен как обход каскада | Оставить только внутреннему style engine |
 | Геометрию меняют layout, actions, drag, restore, fullscreen | Один `GeometryProposal`-путь |
-| Handler outcome — ad-hoc таблица `{consume,capture,set,rect,...}` | `EffectBatch` + typed outcome |
+| Lua handler всё ещё возвращает ad-hoc таблицу `{consume,capture,set,rect,...}`; adapter переводит её в `EffectBatch` | Типизированный Lua outcome/прямой `EffectBatch` без промежуточной таблицы |
 | `wm.behavior` заменяет поведение целиком | Явный merge с версионированием |
 | `Workspace` ~2k строк, `behavior.rs` ~1.9k, `default.lua` ~3.2k | Разрезать по ответственности после IR-адаптера |
 | IR-адаптер пока валидирует `spawn/style`, но legacy pre-validation и ad-hoc эффекты ещё рядом | Удалить legacy-путь после перевода handlers на `EffectBatch` |

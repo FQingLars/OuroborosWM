@@ -2254,6 +2254,7 @@ dependencies = [
  "ouroboroswm-shell",
  "ouroboroswm-style",
  "ouroboroswm-ui",
+ "ouroboroswm-ui-ir",
  "rustix 1.1.6",
  "serde",
  "serde_json",

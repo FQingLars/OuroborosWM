@@ -671,7 +671,10 @@ fn style_offset(style: &ComputedStyle, name: &str) -> Option<(f32, f32)> {
 /// malformed value is reported once and ignored, leaving the flat background.
 fn style_gradient(assets: &SceneAssets<'_>, style: &ComputedStyle) -> Option<(Color, Color)> {
     let value = style.get("background_gradient")?;
-    if value.is_null() {
+    if value.is_null()
+        || value.as_array().is_some_and(Vec::is_empty)
+        || value.as_object().is_some_and(serde_json::Map::is_empty)
+    {
         return None;
     }
     let parse =
