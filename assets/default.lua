@@ -505,9 +505,9 @@ function ui()
     local current_workspace = 1
     local workspace_limit = 9
     -- Touchpad gestures are policy too. A claimed 3/4-finger swipe
-    -- accumulates libinput units between begin and end and switches
-    -- workspace on release. 150 units filters accidental short swipes.
-    local gesture_swipe_threshold = 150
+    -- accumulates libinput units between begin and end; the release decides
+    -- whether it was a workspace switch (horizontal) or maximize/minimize
+    -- (vertical). The thresholds scale with output height.
     local gesture_dx = 0
     local gesture_dy = 0
     local gesture_fingers = 0
@@ -2757,9 +2757,12 @@ function ui()
             end
             return false
         end,
-        -- Three- and four-finger swipes switch workspaces. The `begin` claim
+        -- Three- and four-finger swipes drive shell policy. The `begin` claim
         -- is what routes the rest of the sequence to Lua; an unclaimed gesture
         -- (pinch, two-finger swipe) is forwarded to the focused client.
+        -- Up maximizes the focused window, down minimizes it; horizontal
+        -- swipes switch workspaces. The threshold scales with output height,
+        -- so the same gesture feels equal on 1080p and 1600p panels.
         on_gesture = function(event)
             if event.gesture ~= "swipe" or event.fingers < 3 then
                 return false
@@ -2783,9 +2786,20 @@ function ui()
             if event.cancelled then
                 return { consume = true }
             end
-            -- Dominant horizontal direction: swipe left moves to the next
-            -- workspace, swipe right to the previous one.
-            if math.abs(gesture_dx) >= gesture_swipe_threshold
+            local height = (event.screen and event.screen.height) or 1080
+            local threshold = math.max(120, math.min(260, height * 0.14))
+            if math.abs(gesture_dy) >= threshold
+                and math.abs(gesture_dy) > math.abs(gesture_dx) then
+                local focused = focused_window(event)
+                if focused == nil then
+                    return { consume = true }
+                end
+                if gesture_dy < 0 then
+                    return toggle_maximize(event, focused)
+                end
+                return minimize_window(event, focused)
+            end
+            if math.abs(gesture_dx) >= threshold
                 and math.abs(gesture_dx) >= math.abs(gesture_dy) then
                 local step = gesture_dx < 0 and 1 or -1
                 return switch_workspace(event, current_workspace + step)

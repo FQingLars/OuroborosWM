@@ -680,9 +680,12 @@ popup grab имеет приоритет. IME реализован: `zwp_text_in
   `parse_behavior` отвергает `on_gesture` на `wm.type`/`wm.spawn`/`wm.behavior`.
   `Workspace::dispatch_gesture` берёт focused → object_at → root и применяет
   outcome, поэтому `windows`-действия работают. `default.lua` claim'ит только
-  `swipe` с `fingers >= 3`: копит `dx`/`dy` в Lua-upvalue, на end при пороге
-  150 libinput units переключает workspace по доминирующему горизонтальному
-  направлению; 2-finger pinch/swipe не claim'ятся и уходят клиенту.
+  `swipe` с `fingers >= 3`: копит `dx`/`dy` в Lua-upvalue, на end сравнивает с
+  порогом, который масштабируется от высоты выхода (`clamp(height * 0.14, 120,
+  260)`, а не сырые 150 units). Горизонтальный свайп переключает workspace
+  (влево — следующий, вправо — предыдущий); вертикальный вверх максимизирует
+  focused-окно, вниз — сворачивает. 2-finger pinch/swipe не claim'ятся и уходят
+  клиенту.
   `zwp_pointer_gestures_v1` регистрируется в `State` (`_pointer_gestures_state`).
   В `--window`/`--compositor` touchpad-жестов нет: libinput есть только у `--drm`.
 - **Tablet/stylus — только инструмент, pad не поддержан Smithay.**

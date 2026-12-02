@@ -3606,6 +3606,50 @@ fn three_finger_swipe_switches_workspace() {
 }
 
 #[test]
+fn vertical_three_finger_swipe_maximizes_and_minimizes() {
+    let mut workspace = super::Workspace::new(&desktop()).unwrap();
+    let window = opened_window(&mut workspace);
+    assert!(!workspace.window_maximized(window));
+
+    workspace
+        .dispatch_gesture(swipe(GesturePhase::Begin, 3, 0.0, 0.0), 0.0, 0.0)
+        .unwrap();
+    workspace
+        .dispatch_gesture(swipe(GesturePhase::Update, 3, 4.0, -300.0), 0.0, 0.0)
+        .unwrap();
+    let end = workspace
+        .dispatch_gesture(swipe(GesturePhase::End, 3, 0.0, 0.0), 0.0, 0.0)
+        .unwrap();
+    assert!(end.consumed);
+    assert!(
+        workspace.window_maximized(window),
+        "swipe up must maximize the focused window"
+    );
+    assert_eq!(workspace.tree.object(window).unwrap().rect().width, 1920.0);
+
+    workspace
+        .dispatch_gesture(swipe(GesturePhase::Begin, 3, 0.0, 0.0), 0.0, 0.0)
+        .unwrap();
+    workspace
+        .dispatch_gesture(swipe(GesturePhase::Update, 3, 0.0, 300.0), 0.0, 0.0)
+        .unwrap();
+    workspace
+        .dispatch_gesture(swipe(GesturePhase::End, 3, 0.0, 0.0), 0.0, 0.0)
+        .unwrap();
+    settle_animations(&mut workspace);
+    assert!(!workspace.tree.object(window).unwrap().visible());
+    assert_eq!(
+        workspace
+            .shell
+            .inspector()
+            .get_computed(window, "minimized")
+            .unwrap(),
+        json!(true),
+        "swipe down must minimize the focused window"
+    );
+}
+
+#[test]
 fn two_finger_pinch_is_not_claimed_by_the_workspace() {
     let mut workspace = super::Workspace::new(&desktop()).unwrap();
     let window = opened_window(&mut workspace);
