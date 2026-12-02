@@ -26,8 +26,9 @@ use ouroboroswm_style::{
     ComputedStyle, Layer, PropertyDefinition, Rule, Selector, StyleEngine, StyleSheet,
 };
 use ouroboroswm_ui::{
-    ActionTarget, BehaviorOutcome, BehaviorRuntime, EventKind, GestureInput, KeyMods, Presentation,
-    SessionAction, StyleMeta, StyleRuntime, UiConfig, UiDrawCommand, UiImage,
+    ActionTarget, BehaviorOutcome, BehaviorRuntime, EffectIntent, EventKind, GestureInput, KeyMods,
+    Presentation, SessionAction, StyleMeta, StyleRuntime, UiConfig, UiDrawCommand, UiImage,
+    WindowAction,
 };
 use ouroboroswm_ui_ir::{
     Effect, EffectBatch, GeometryBatch, GeometryProposal, NodeSpec, StableKey, TreeSpec, Validator,
@@ -1543,6 +1544,82 @@ impl Workspace {
         let mut geometry = GeometryBatch::new();
         let target_key = self.effect_key(target)?;
 
+        for intent in &outcome.effects {
+            match intent {
+                EffectIntent::SetAttribute {
+                    target,
+                    property,
+                    value,
+                } => {
+                    let object = self
+                        .resolve_target(target)
+                        .ok_or_else(|| format!("effect target does not exist: {target:?}"))?;
+                    effects.push(Effect::SetAttribute {
+                        target: self.effect_key(object)?,
+                        property: property.clone(),
+                        value: value.clone(),
+                    });
+                }
+                EffectIntent::Rect { target, rect } => {
+                    let object = self
+                        .resolve_target(target)
+                        .ok_or_else(|| format!("effect target does not exist: {target:?}"))?;
+                    geometry.push(GeometryProposal {
+                        target: self.effect_key(object)?,
+                        rect: *rect,
+                    });
+                }
+                EffectIntent::Focus { target } => {
+                    let target = target
+                        .as_ref()
+                        .map(|target| {
+                            self.resolve_target(target)
+                                .map(|object| self.effect_key(object))
+                                .transpose()
+                        })
+                        .transpose()?
+                        .flatten();
+                    effects.push(Effect::Focus { target });
+                }
+                EffectIntent::Raise { target } => {
+                    let object = self
+                        .resolve_target(target)
+                        .ok_or_else(|| format!("effect target does not exist: {target:?}"))?;
+                    effects.push(Effect::Raise {
+                        target: self.effect_key(object)?,
+                    });
+                }
+                EffectIntent::Close { target } => {
+                    let object = self
+                        .resolve_target(target)
+                        .ok_or_else(|| format!("effect target does not exist: {target:?}"))?;
+                    effects.push(Effect::Close {
+                        target: self.effect_key(object)?,
+                    });
+                }
+                EffectIntent::RequestFrame { target } => {
+                    let object = self
+                        .resolve_target(target)
+                        .ok_or_else(|| format!("effect target does not exist: {target:?}"))?;
+                    effects.push(Effect::RequestFrame {
+                        target: self.effect_key(object)?,
+                    });
+                }
+                EffectIntent::Capture { target, capture } => {
+                    let object = self
+                        .resolve_target(target)
+                        .ok_or_else(|| format!("effect target does not exist: {target:?}"))?;
+                    effects.push(Effect::CapturePointer {
+                        target: self.effect_key(object)?,
+                        capture: *capture,
+                    });
+                }
+                EffectIntent::Window(action) => {
+                    self.push_window_action(action, &mut effects, &mut geometry)?;
+                }
+            }
+        }
+
         for (object, property, value) in &outcome.mutations {
             effects.push(Effect::SetAttribute {
                 target: self.effect_key(*object)?,
@@ -1584,49 +1661,59 @@ impl Workspace {
         }
 
         for action in &outcome.windows {
-            let Some(object) = self.resolve_target(&action.id) else {
-                continue;
-            };
-            let key = self.effect_key(object)?;
-            if action.animate {
-                effects.push(Effect::RequestFrame {
-                    target: key.clone(),
-                });
-            }
-            for (property, value) in &action.set {
-                effects.push(Effect::SetAttribute {
-                    target: key.clone(),
-                    property: property.clone(),
-                    value: value.clone(),
-                });
-            }
-            if let Some(visible) = action.visible {
-                effects.push(Effect::SetVisible {
-                    target: key.clone(),
-                    visible,
-                });
-            }
-            if let Some(rect) = action.rect {
-                geometry.push(GeometryProposal {
-                    target: key.clone(),
-                    rect,
-                });
-            }
-            if action.focus {
-                effects.push(Effect::Focus {
-                    target: Some(key.clone()),
-                });
-            }
-            if action.raise {
-                effects.push(Effect::Raise {
-                    target: key.clone(),
-                });
-            }
-            if action.close {
-                effects.push(Effect::Close { target: key });
-            }
+            self.push_window_action(action, &mut effects, &mut geometry)?;
         }
         Ok((effects, geometry))
+    }
+
+    fn push_window_action(
+        &self,
+        action: &WindowAction,
+        effects: &mut EffectBatch,
+        geometry: &mut GeometryBatch,
+    ) -> Result<(), Box<dyn Error>> {
+        let Some(object) = self.resolve_target(&action.id) else {
+            return Ok(());
+        };
+        let key = self.effect_key(object)?;
+        if action.animate {
+            effects.push(Effect::RequestFrame {
+                target: key.clone(),
+            });
+        }
+        for (property, value) in &action.set {
+            effects.push(Effect::SetAttribute {
+                target: key.clone(),
+                property: property.clone(),
+                value: value.clone(),
+            });
+        }
+        if let Some(visible) = action.visible {
+            effects.push(Effect::SetVisible {
+                target: key.clone(),
+                visible,
+            });
+        }
+        if let Some(rect) = action.rect {
+            geometry.push(GeometryProposal {
+                target: key.clone(),
+                rect,
+            });
+        }
+        if action.focus {
+            effects.push(Effect::Focus {
+                target: Some(key.clone()),
+            });
+        }
+        if action.raise {
+            effects.push(Effect::Raise {
+                target: key.clone(),
+            });
+        }
+        if action.close {
+            effects.push(Effect::Close { target: key });
+        }
+        Ok(())
     }
 
     fn effect_key(&self, object: ObjectId) -> Result<StableKey, Box<dyn Error>> {

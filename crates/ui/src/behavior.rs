@@ -319,10 +319,42 @@ pub struct Presentation {
     pub rect: Option<Rect>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub enum EffectIntent {
+    SetAttribute {
+        target: ActionTarget,
+        property: String,
+        value: JsonValue,
+    },
+    Rect {
+        target: ActionTarget,
+        rect: Rect,
+    },
+    Focus {
+        target: Option<ActionTarget>,
+    },
+    Raise {
+        target: ActionTarget,
+    },
+    Close {
+        target: ActionTarget,
+    },
+    RequestFrame {
+        target: ActionTarget,
+    },
+    Capture {
+        target: ActionTarget,
+        capture: bool,
+    },
+    Window(WindowAction),
+}
+
 /// Result of dispatching one event.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct BehaviorOutcome {
     pub consumed: bool,
+    /// Typed effects returned through the `effects = { ... }` grammar.
+    pub effects: Vec<EffectIntent>,
     /// Attribute edits requested by `set = { ... }` in a handler result.
     pub mutations: Mutations,
     /// Non-fatal handler errors, already logged by the runtime caller.
@@ -724,6 +756,7 @@ impl BehaviorRuntime {
         match parse_handler_result(target, value) {
             Ok(result) => {
                 outcome.consumed |= result.consumed;
+                outcome.effects.extend(result.effects);
                 outcome.mutations.extend(result.mutations);
                 outcome.focus |= result.focus;
                 outcome.raise |= result.raise;
@@ -968,6 +1001,7 @@ impl BehaviorRuntime {
 
             match parse_handler_result(id, value) {
                 Ok(result) => {
+                    outcome.effects.extend(result.effects);
                     outcome.mutations.extend(result.mutations);
                     outcome.focus |= result.focus;
                     outcome.raise |= result.raise;
@@ -1098,6 +1132,7 @@ impl BehaviorRuntime {
         };
         match parse_handler_result(target, value) {
             Ok(result) => {
+                outcome.effects.extend(result.effects);
                 outcome.mutations.extend(result.mutations);
                 outcome.focus |= result.focus;
                 outcome.raise |= result.raise;
@@ -1515,6 +1550,7 @@ pub type Mutations = Vec<(ObjectId, String, JsonValue)>;
 #[derive(Default)]
 struct HandlerResult {
     consumed: bool,
+    effects: Vec<EffectIntent>,
     mutations: Mutations,
     focus: bool,
     raise: bool,
@@ -1565,6 +1601,9 @@ fn parse_handler_result(object: ObjectId, value: Value) -> Result<HandlerResult,
                 })?;
                 result.rect = Some(rect);
             }
+            if let Some(effects) = table.get::<Option<Table>>("effects")? {
+                result.effects = parse_effects(&effects)?;
+            }
             if let Some(windows) = table.get::<Option<Table>>("windows")? {
                 result.windows = parse_window_actions(&windows)?;
             }
@@ -1609,62 +1648,131 @@ fn parse_handler_result(object: ObjectId, value: Value) -> Result<HandlerResult,
     }
 }
 
+fn parse_target(value: Value, context: &str) -> Result<ActionTarget, ConfigError> {
+    match value {
+        Value::Integer(id) => {
+            let id = u64::try_from(id).map_err(|_| {
+                ConfigError::Lua(mlua::Error::runtime(format!(
+                    "{context} `id` must be a non-negative object id"
+                )))
+            })?;
+            Ok(ActionTarget::Object(ObjectId::from_raw(id)))
+        }
+        Value::String(id) => Ok(ActionTarget::Key(
+            StableKey::new(id.to_str()?.as_ref())
+                .map_err(|error| ConfigError::Lua(mlua::Error::runtime(error.to_string())))?,
+        )),
+        other => Err(ConfigError::Lua(mlua::Error::runtime(format!(
+            "{context} `id` must be an object id or stable key, got {}",
+            other.type_name()
+        )))),
+    }
+}
+
+fn parse_window_action(item: &Table) -> Result<WindowAction, ConfigError> {
+    let id = parse_target(item.get::<Value>("id")?, "window action")?;
+    let rect = match item.get::<Option<Table>>("rect")? {
+        Some(rect) => Some(rect_from_table(&rect).map_err(|error| {
+            ConfigError::Lua(mlua::Error::runtime(format!(
+                "window action `rect` is invalid: {error}"
+            )))
+        })?),
+        None => None,
+    };
+    let mut set = BTreeMap::new();
+    if let Some(values) = item.get::<Option<Table>>("set")? {
+        for pair in values.pairs::<String, Value>() {
+            let (name, value) = pair?;
+            if name.trim().is_empty() {
+                return Err(ConfigError::Lua(mlua::Error::runtime(
+                    "window action `set` keys must not be empty",
+                )));
+            }
+            set.insert(name, ConfigRuntime::value_to_json(value)?);
+        }
+    }
+    Ok(WindowAction {
+        id,
+        visible: item.get::<Option<bool>>("visible")?,
+        rect,
+        set,
+        focus: item.get::<Option<bool>>("focus")?.unwrap_or(false),
+        raise: item.get::<Option<bool>>("raise")?.unwrap_or(false),
+        close: item.get::<Option<bool>>("close")?.unwrap_or(false),
+        animate: item.get::<Option<bool>>("animate")?.unwrap_or(false),
+    })
+}
+
 fn parse_window_actions(table: &Table) -> Result<Vec<WindowAction>, ConfigError> {
     let mut actions = Vec::new();
     for item in table.sequence_values::<Table>() {
-        let item = item?;
-        let id = match item.get::<Value>("id")? {
-            Value::Integer(id) => {
-                let id = u64::try_from(id).map_err(|_| {
-                    ConfigError::Lua(mlua::Error::runtime(
-                        "window action `id` must be a non-negative object id",
-                    ))
-                })?;
-                ActionTarget::Object(ObjectId::from_raw(id))
-            }
-            Value::String(id) => ActionTarget::Key(
-                StableKey::new(id.to_str()?.as_ref())
-                    .map_err(|error| ConfigError::Lua(mlua::Error::runtime(error.to_string())))?,
-            ),
-            other => {
-                return Err(ConfigError::Lua(mlua::Error::runtime(format!(
-                    "window action `id` must be an object id or stable key, got {}",
-                    other.type_name()
-                ))));
-            }
-        };
-        let rect = match item.get::<Option<Table>>("rect")? {
-            Some(rect) => Some(rect_from_table(&rect).map_err(|error| {
-                ConfigError::Lua(mlua::Error::runtime(format!(
-                    "window action `rect` is invalid: {error}"
-                )))
-            })?),
-            None => None,
-        };
-        let mut set = BTreeMap::new();
-        if let Some(values) = item.get::<Option<Table>>("set")? {
-            for pair in values.pairs::<String, Value>() {
-                let (name, value) = pair?;
-                if name.trim().is_empty() {
-                    return Err(ConfigError::Lua(mlua::Error::runtime(
-                        "window action `set` keys must not be empty",
-                    )));
-                }
-                set.insert(name, ConfigRuntime::value_to_json(value)?);
-            }
-        }
-        actions.push(WindowAction {
-            id,
-            visible: item.get::<Option<bool>>("visible")?,
-            rect,
-            set,
-            focus: item.get::<Option<bool>>("focus")?.unwrap_or(false),
-            raise: item.get::<Option<bool>>("raise")?.unwrap_or(false),
-            close: item.get::<Option<bool>>("close")?.unwrap_or(false),
-            animate: item.get::<Option<bool>>("animate")?.unwrap_or(false),
-        });
+        actions.push(parse_window_action(&item?)?);
     }
     Ok(actions)
+}
+
+fn parse_effect_intent(item: &Table) -> Result<EffectIntent, ConfigError> {
+    let kind: String = item.get("kind")?;
+    match kind.as_str() {
+        "set" => {
+            let target = parse_target(item.get::<Value>("id")?, "effect")?;
+            let property: String = item.get("property")?;
+            if property.trim().is_empty() {
+                return Err(ConfigError::Lua(mlua::Error::runtime(
+                    "effect `set` property must not be empty",
+                )));
+            }
+            let value = ConfigRuntime::value_to_json(item.get::<Value>("value")?)?;
+            Ok(EffectIntent::SetAttribute {
+                target,
+                property,
+                value,
+            })
+        }
+        "rect" => {
+            let target = parse_target(item.get::<Value>("id")?, "effect")?;
+            let table: Table = item.get("rect")?;
+            let rect = rect_from_table(&table).map_err(|error| {
+                ConfigError::Lua(mlua::Error::runtime(format!(
+                    "effect `rect` is invalid: {error}"
+                )))
+            })?;
+            Ok(EffectIntent::Rect { target, rect })
+        }
+        "focus" => {
+            let value = item.get::<Value>("id")?;
+            let target = match value {
+                Value::Nil => None,
+                other => Some(parse_target(other, "effect")?),
+            };
+            Ok(EffectIntent::Focus { target })
+        }
+        "raise" => Ok(EffectIntent::Raise {
+            target: parse_target(item.get::<Value>("id")?, "effect")?,
+        }),
+        "close" => Ok(EffectIntent::Close {
+            target: parse_target(item.get::<Value>("id")?, "effect")?,
+        }),
+        "request_frame" => Ok(EffectIntent::RequestFrame {
+            target: parse_target(item.get::<Value>("id")?, "effect")?,
+        }),
+        "capture" => Ok(EffectIntent::Capture {
+            target: parse_target(item.get::<Value>("id")?, "effect")?,
+            capture: item.get::<Option<bool>>("capture")?.unwrap_or(true),
+        }),
+        "window" => Ok(EffectIntent::Window(parse_window_action(item)?)),
+        other => Err(ConfigError::Lua(mlua::Error::runtime(format!(
+            "unknown effect kind `{other}`"
+        )))),
+    }
+}
+
+fn parse_effects(table: &Table) -> Result<Vec<EffectIntent>, ConfigError> {
+    let mut effects = Vec::new();
+    for item in table.sequence_values::<Table>() {
+        effects.push(parse_effect_intent(&item?)?);
+    }
+    Ok(effects)
 }
 
 fn parse_draw_commands(

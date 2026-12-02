@@ -2,7 +2,9 @@ use std::collections::HashMap;
 
 use ouroboroswm_core::{ObjectId, ObjectTree, Rect};
 use ouroboroswm_shell::Shell;
-use ouroboroswm_ui::{ActionTarget, EventKind, KeyMods, SessionAction, UiConfig, UiDrawCommand};
+use ouroboroswm_ui::{
+    ActionTarget, EffectIntent, EventKind, KeyMods, SessionAction, UiConfig, UiDrawCommand,
+};
 use ouroboroswm_ui_ir::StableKey;
 use serde_json::{Value, json};
 
@@ -1393,6 +1395,62 @@ fn global_on_frame_is_rejected_in_favor_of_object_handlers() {
         end
     "#;
     assert!(UiConfig::load(source).is_err());
+}
+
+#[test]
+fn typed_effects_are_parsed_from_handler_outcomes() {
+    let source = r##"
+        function ui()
+            wm.type("probe", {
+                attributes = {},
+                on_click = function(self)
+                    return {
+                        consume = true,
+                        effects = {
+                            wm.effect.set(self.id, "title", "typed"),
+                            wm.effect.rect(self.id, { x = 1, y = 2, width = 30, height = 40 }),
+                            wm.effect.focus(self.id),
+                        },
+                    }
+                end,
+            })
+            wm.spawn("probe", nil, {
+                name = "p",
+                rect = { x = 0, y = 0, width = 10, height = 10 },
+            })
+        end
+    "##;
+    let config = UiConfig::load(source).unwrap();
+    let (mut tree, mut shell, root) = tree_and_shell();
+    let applied = config.apply(&mut tree, &mut shell, root).unwrap();
+    let probe = applied.by_name["p"];
+    let outcome = applied.behavior.dispatch(
+        &tree,
+        shell.inspector(),
+        Some(&applied.styles),
+        &names(&applied),
+        EventKind::Click,
+        probe,
+        1.0,
+        1.0,
+        Some(1),
+        None,
+    );
+    assert_eq!(outcome.effects.len(), 3);
+    assert!(matches!(
+        &outcome.effects[0],
+        EffectIntent::SetAttribute { target: ActionTarget::Object(id), property, value }
+            if *id == probe && property == "title" && value == &json!("typed")
+    ));
+    assert!(matches!(
+        &outcome.effects[1],
+        EffectIntent::Rect { target: ActionTarget::Object(id), rect }
+            if *id == probe && *rect == Rect::new(1.0, 2.0, 30.0, 40.0)
+    ));
+    assert!(matches!(
+        &outcome.effects[2],
+        EffectIntent::Focus { target: Some(ActionTarget::Object(id)) } if *id == probe
+    ));
 }
 
 #[test]

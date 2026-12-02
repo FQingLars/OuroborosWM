@@ -746,6 +746,78 @@ fn install(
         })?,
     )?;
 
+    // Typed handler effects. Each helper returns a plain table with a `kind`
+    // discriminator; the handler result only accepts these under `effects`.
+    let effect = lua.create_table()?;
+    effect.set(
+        "set",
+        lua.create_function(|lua, (id, property, value): (Value, String, Value)| {
+            let table = lua.create_table()?;
+            table.set("kind", "set")?;
+            table.set("id", id)?;
+            table.set("property", property)?;
+            table.set("value", value)?;
+            Ok(table)
+        })?,
+    )?;
+    effect.set(
+        "rect",
+        lua.create_function(|lua, (id, rect): (Value, Table)| {
+            let table = lua.create_table()?;
+            table.set("kind", "rect")?;
+            table.set("id", id)?;
+            table.set("rect", rect)?;
+            Ok(table)
+        })?,
+    )?;
+    effect.set(
+        "focus",
+        lua.create_function(|lua, id: Value| {
+            let table = lua.create_table()?;
+            table.set("kind", "focus")?;
+            table.set("id", id)?;
+            Ok(table)
+        })?,
+    )?;
+    for kind in ["raise", "close", "request_frame"] {
+        let key = kind.to_owned();
+        effect.set(
+            key.as_str(),
+            lua.create_function(move |lua, id: Value| {
+                let table = lua.create_table()?;
+                table.set("kind", kind)?;
+                table.set("id", id)?;
+                Ok(table)
+            })?,
+        )?;
+    }
+    effect.set(
+        "capture",
+        lua.create_function(|lua, (id, capture): (Value, Option<bool>)| {
+            let table = lua.create_table()?;
+            table.set("kind", "capture")?;
+            table.set("id", id)?;
+            table.set("capture", capture.unwrap_or(true))?;
+            Ok(table)
+        })?,
+    )?;
+    effect.set(
+        "window",
+        lua.create_function(|lua, (id, options): (Value, Option<Table>)| {
+            let table = lua.create_table()?;
+            table.set("kind", "window")?;
+            table.set("id", id)?;
+            if let Some(options) = options {
+                for pair in options.pairs::<Value, Value>() {
+                    let (key, value) = pair?;
+                    table.set(key, value)?;
+                }
+            }
+            Ok(table)
+        })?,
+    )?;
+    wm.set("effect", effect)?;
+
     // `wm.image` resolves PNG bytes through the same asset whitelist as
     // `wm.material`; `builtin:<name>` names images embedded in the binary so
     // the shipped config does not need external files.
