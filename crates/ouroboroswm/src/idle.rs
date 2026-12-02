@@ -31,7 +31,13 @@ pub(crate) fn wait(timeout: Duration, fds: &[BorrowedFd<'_>]) -> io::Result<bool
         tv_sec: timeout.as_secs().min(i64::MAX as u64) as i64,
         tv_nsec: i64::from(timeout.subsec_nanos()),
     };
-    poll(&mut poll_fds, Some(&timeout))?;
+    match poll(&mut poll_fds, Some(&timeout)) {
+        Ok(_) => {}
+        // A signal (SIGTERM/SIGHUP on shutdown) is not a failed wait. Return
+        // without sleeping so the caller can observe its terminate flag.
+        Err(error) if error.kind() == io::ErrorKind::Interrupted => return Ok(false),
+        Err(error) => return Err(error.into()),
+    }
     Ok(poll_fds.iter().any(|fd| !fd.revents().is_empty()))
 }
 

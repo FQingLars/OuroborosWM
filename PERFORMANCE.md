@@ -1,10 +1,10 @@
 # Performance baseline
 
-Measured on 2026-11-30.
+Measured on 2026-11-30 (`--window`) and 2026-12-02 (`--drm`).
 
-Hardware: AMD Radeon 780M (RADV PHOENIX), 2560x1600 panel. Nested `--window`
-runs inside a KDE Wayland session, so GPU/CPU percentages are for the
-OuroborosWM process only, not the whole machine.
+Hardware: AMD Radeon 780M (RADV PHOENIX), 2560x1600 panel. The `--window`
+numbers are from a nested window inside KDE; the `--drm` numbers are a real
+TTY session on the panel. See each section for what the GPU percentage covers.
 
 ## Method
 
@@ -68,6 +68,35 @@ remaining ~3 points are the full-scene composite and swapchain. Scene
 preparation is higher because the low-res pass records and waits on its own
 command buffer, but total CPU is slightly lower and GPU more than halved.
 
+## DRM/KMS result
+
+Real TTY session (`--drm`, eDP-1 at 2560x1600@60.002), no client windows. Each
+variant ran 2 s warm-up plus 10 s sampling. CPU is `/proc/<pid>/stat` ticks
+divided by `CLK_TCK` and wall time (percentage of one core). The compositor's
+`drm-engine-gfx` fdinfo counters stayed at zero with the Vulkan display path,
+so GPU is the system-wide `gpu_busy_percent`; it includes idle Xwayland, hence
+the static row is the useful baseline.
+
+| Variant | FPS | GPU busy | Process CPU | `prepare` avg | `prepare` max |
+|---|---:|---:|---:|---:|---:|
+| `sea30` half-res (default) | 30 | **7.1%** | 9.85% | 2.08 ms | 3.19 ms |
+| `sea30` full-res | 30 | 10.2% | 9.15% | 0.74 ms | 1.44 ms |
+| `sea60` half-res | 60 | 15.9% | 15.81% | 1.72 ms | 2.96 ms |
+| `static` (no desktop `on_frame`) | idle | **0.0%** | 0.60% | — | — |
+
+All animated variants held a stable 14 760 commands and 120/120 full frames per
+stats window. The static desktop presented no frames at all.
+
+Half-resolution saves about 3.1 GPU points (~30%) but costs roughly 0.7 CPU
+points and raises `prepare` max from 1.4 ms to 3.2 ms because it adds an
+offscreen pass and a composition sample. That is still well under the 33 ms
+budget. 60 fps costs about 1.6x GPU and 1.7x CPU versus 30 fps half-res, which is
+not worth it for a decorative wallpaper. The static row confirms the DRM
+`poll(2)` idle loop and animation gating: 0.6% CPU and zero presented frames.
+
+The only shutdown noise is `idle poll failed: Interrupted system call` on
+SIGTERM; there is no KMS restore error or abort.
+
 ## Interpretation
 
 - Throttling to 30 fps and removing the second Voronoi layer took the
@@ -119,9 +148,10 @@ continuously; edge triggering delivers one wake per new batch of data.
 sleeps until the nearest frame/timer/key-repeat deadline, using 16 ms only when
 a frame is due with no scheduled deadline, and caps the wait at 250 ms for
 config mtime and autosave. The unconditional `WaitUntil(8ms)` polling is gone.
-Measured on this machine: an animation-free config presents zero frames and
-uses about 2% CPU; the full `default.lua` with desktop animations removed also
-presents zero frames at about 3.5% CPU.
+Measured on this machine: an animation-free `--window` config presents zero
+frames and uses about 2% CPU; the full `default.lua` with desktop animations
+removed also presents zero frames at about 3.5% CPU. The same static desktop
+under `--drm` uses 0.6% CPU and presents zero frames.
 
 KMS `FB_DAMAGE_CLIPS`/partial scanout is not implemented: `--drm` presents
 through a Vulkan `VK_KHR_display` surface, so RADV owns the KMS framebuffers
