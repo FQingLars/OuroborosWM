@@ -172,7 +172,7 @@ begin → validate → prepare → commit → reconcile
 | --- | --- |
 | `set_computed` доступен как обход каскада | Оставить только внутреннему style engine |
 | `wm.behavior` заменяет поведение целиком | Явный merge с версионированием |
-| `Workspace` ~2k строк, `behavior.rs` ~1.9k, `default.lua` ~3.2k | Разрезать по ответственности после IR-адаптера |
+| `default.lua` ~3.2k строк | Оставить декларативным; выносить только переиспользуемые компоненты |
 
 ## 10. План миграции
 
@@ -192,8 +192,8 @@ legacy-путей в той же серии. Обратная совместим
    committed geometry.
 4. **Computed style** — единственный источник рендера; инспектор видит всю
    схему.
-5. **Декомпозиция** — `Workspace`, `behavior`, `config`, `scene_builder`,
-   `screencopy`, `xwayland` по ответственности.
+5. **Декомпозиция** — `Workspace` и `behavior` разрезаны по ответственности;
+   `config`, `scene_builder`, `screencopy`, `xwayland` — по мере изменений.
 6. **Удаление legacy** — старые API и исключения после того, как конфиг и
    тесты живут на IR.
 

@@ -476,25 +476,6 @@ impl UiConfig {
 
         validate_declarations(&nodes, &rules, shell.inspector().registry().clone())?;
 
-        {
-            let registry = shell.inspector().registry();
-            for node in &nodes {
-                let schema = registry.schema_by_name(&node.type_name)?;
-                for (name, value) in &node.attributes {
-                    let definition = schema
-                        .iter()
-                        .find(|definition| definition.name == *name)
-                        .ok_or_else(|| {
-                            UiError::Invalid(format!(
-                                "type `{}` has no attribute `{name}`",
-                                node.type_name
-                            ))
-                        })?;
-                    definition.validate(value)?;
-                }
-            }
-        }
-
         let mut by_name = HashMap::new();
         let mut meta = HashMap::new();
         let mut behavior_nodes = HashMap::new();

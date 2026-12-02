@@ -58,6 +58,11 @@ API Lua, каскад, протокол инспектора, раскладка
 - **Декомпозиция bin-крейта.** `crates/ouroboroswm/src/compositor.rs` не должен
   оставаться god object: выноси `workspace/`, `inspector/`, `scene_builder.rs` и
   другие связные зоны. Новые функции не добавляй в монолит без необходимости.
+- **Декомпозиция `Workspace`/`behavior`.** `workspace/` уже разделён на
+  `config`, `clocks`, `setup`, `focus`, `assets`, `animation`, `state`,
+  `dispatch`, `effects`, `paths`; `ui/behavior/` — на `types`, `runtime`,
+  `parse`. Не возвращай методы в `mod.rs`/одноимённые файлы и не обходи
+  `Effects`/`ui-ir` ради короткого пути.
 - **Стабильный `ObjectPath`.** Для внешнего инспектора, overrides и IPC нужен
   путь объекта (тип/имя/родитель/индекс), а не `ObjectId`: id меняется при
   hot reload. Не строй долговременную идентичность на `ObjectId`.
