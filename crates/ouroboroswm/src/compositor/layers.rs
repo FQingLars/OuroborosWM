@@ -163,6 +163,7 @@ impl State {
             // On-demand focus is intentionally left to Lua/pointer policy.
             self.set_keyboard_focus(Some(FocusTarget::Wayland(surface.clone())), Serial::from(0));
         }
+        self.sync_fractional_scale(surface);
     }
 }
 

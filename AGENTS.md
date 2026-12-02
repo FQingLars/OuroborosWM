@@ -739,8 +739,12 @@ popup grab имеет приоритет. IME реализован: `zwp_text_in
   `config.outputs.<name>.scale` задаёт per-output override (глобальный
   `config.desktop.scale` — fallback); DRM раскладывает выходы по их logical
   ширине, `OutputInfo.scale` и `wl_output` получают своё значение.
-  `State::preferred_scale` всё ещё берёт первый выход — привязка surface к
-  конкретному output не сделана.
+  Surface привязан к выходу лениво: layer — по протокольному output, клиент —
+  по максимальному пересечению rect с viewport (fallback — output под курсором,
+  затем первый). `State::preferred_scale_for_surface` выдаёт scale этого выхода,
+  `fractional_scales` дедуплицирует `set_preferred_scale`, а `drain_window_requests`,
+  layer commit, resize/hotplug/scale change пересинхронизируют surface. Winit
+  по-прежнему одно-выходной.
 - **XWayland — обычные объекты `window`.** `crates/ouroboroswm/src/xwayland.rs`
   владеет `XWayland`, `X11Wm` и calloop-циклом X11-событий; фронтенды
   (`--compositor`, `--window`, `--drm`) вызывают `Protocol::start_xwayland()` и

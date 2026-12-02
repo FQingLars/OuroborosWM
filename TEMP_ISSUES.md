@@ -47,10 +47,11 @@
 - Hotplug слушает udev-события `drm` и сразу реагирует на `Add|Remove|Change`;
   раз в секунду остаётся fallback-опрос на случай пропущенных событий. При
   ошибке применяется только старый набор, без частичного отката.
-- Per-output scale настраивается (`config.outputs.<name>.scale`, fallback
-  `config.desktop.scale`); preferred fractional scale поверхности всё ещё
-  берётся с первого выхода, без привязки к конкретному output. Per-output
-  damage сверх frame gating и scissor/KMS partial update не сделаны.
+- Per-output scale и привязка surface к выходу реализованы: клиент выбирает
+  output по максимальному пересечению rect, layer — по протокольному output;
+  preferred fractional scale выдаётся per-surface. Winit остаётся
+  одно-выходным. Per-output damage сверх frame gating и scissor/KMS partial
+  update не сделаны.
 - Screencopy только `wl_shm`, без dmabuf. `copy_with_damage` инкрементальный
   (первый кадр/после resize — full), но рендер всегда идёт на весь регион;
   `protocol.dirty()` без региональной атрибуции пока даёт full.

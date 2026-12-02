@@ -358,6 +358,7 @@ impl Protocol {
         for object in self.state.workspace.take_resized_windows() {
             self.configure_window(object);
         }
+        self.state.sync_all_fractional_scales();
     }
 
     /// Mirrors a Lua-driven tree focus change to the Smithay keyboard.

@@ -221,13 +221,11 @@ impl Protocol {
         // Drop trackers of removed outputs and invalidate moved/resized ones;
         // new outputs start with a full-region capture.
         self.state.screencopy.sync_outputs(&self.state.outputs);
-        let preferred_scale = self.state.preferred_scale();
-        for surface in self.state.windows.keys() {
-            apply_fractional_scale(surface, preferred_scale);
-        }
+        self.state.sync_all_fractional_scales();
         self.desktop.width = bounds.width;
         self.desktop.height = bounds.height;
         self.state.workspace.resize(bounds.width, bounds.height)?;
+        self.state.sync_all_fractional_scales();
         self.mark_dirty();
         Ok(())
     }

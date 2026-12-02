@@ -1,4 +1,5 @@
 use super::geometry::{surface_origin, topmost_object};
+use super::scale::output_index_for_rect;
 use super::{
     ActiveConstraint, ConstraintKind, FocusState, OutputInfo, PointerMotion, Protocol,
     apply_layer_attributes, confine_local, constraint_motion, copy_shm, global_bounds,
@@ -248,6 +249,45 @@ fn multi_output_protocol_registers_every_output_as_a_viewport() {
     // original single-output config size.
     assert_eq!(protocol.desktop.width, 1824.0);
     assert_eq!(protocol.desktop.height, 768.0);
+}
+
+#[test]
+fn surface_output_uses_the_largest_overlap_then_the_cursor() {
+    let outputs = [
+        Rect::new(0.0, 0.0, 800.0, 600.0),
+        Rect::new(800.0, 0.0, 1024.0, 768.0),
+    ];
+    // Mostly on the second output despite starting on the first.
+    assert_eq!(
+        output_index_for_rect(&outputs, Rect::new(760.0, 0.0, 100.0, 100.0), (10.0, 10.0)),
+        Some(1)
+    );
+    // Fully on the first.
+    assert_eq!(
+        output_index_for_rect(&outputs, Rect::new(100.0, 100.0, 50.0, 50.0), (900.0, 10.0)),
+        Some(0)
+    );
+    // Off-screen frames fall back to the output under the cursor.
+    assert_eq!(
+        output_index_for_rect(
+            &outputs,
+            Rect::new(5000.0, 5000.0, 10.0, 10.0),
+            (900.0, 10.0)
+        ),
+        Some(1)
+    );
+    assert_eq!(
+        output_index_for_rect(
+            &outputs,
+            Rect::new(5000.0, 5000.0, 10.0, 10.0),
+            (10.0, 10.0)
+        ),
+        Some(0)
+    );
+    assert_eq!(
+        output_index_for_rect(&[], Rect::new(0.0, 0.0, 10.0, 10.0), (0.0, 0.0)),
+        None
+    );
 }
 
 #[test]

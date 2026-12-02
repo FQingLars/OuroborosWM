@@ -122,6 +122,7 @@ impl CompositorHandler for State {
         // Smithay drops constraint data with the surface; drop our parallel
         // bookkeeping (including the frozen lock position) with it.
         self.constraints.remove(surface);
+        self.fractional_scales.remove(surface);
         self.cursor_candidates.remove(surface);
         if matches!(&self.cursor_status, CursorImageStatus::Surface(cursor) if cursor == surface) {
             self.cursor_status = CursorImageStatus::default_named();
@@ -273,6 +274,7 @@ impl XdgShellHandler for State {
         });
         surface.send_configure();
 
+        self.sync_fractional_scale(surface.wl_surface());
         if focused {
             self.set_keyboard_focus(
                 Some(FocusTarget::Wayland(surface.wl_surface().clone())),

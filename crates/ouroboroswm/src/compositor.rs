@@ -380,6 +380,7 @@ impl Protocol {
         }
         // Screencopy damage is output-local, so a resize/move invalidates it.
         self.state.screencopy.sync_outputs(&self.state.outputs);
+        self.state.sync_all_fractional_scales();
         let layers: Vec<(WlSurface, ObjectId)> = self
             .state
             .layers
@@ -395,6 +396,7 @@ impl Protocol {
             self.state
                 .commit_layer(&surface, object, BufferCommit::Unchanged);
         }
+        self.state.sync_all_fractional_scales();
         self.mark_dirty();
     }
 
@@ -423,6 +425,7 @@ impl Protocol {
         );
         // The scale changed, so buffered screencopy damage no longer maps.
         self.state.screencopy.sync_outputs(&self.state.outputs);
+        self.state.sync_all_fractional_scales();
         self.mark_dirty();
     }
 
@@ -618,7 +621,6 @@ use self::constraints::*;
 use self::focus::*;
 use self::layers::*;
 use self::popup::*;
-use self::scale::*;
 use self::selection::{capture_dnd_icon, sync_selection_focus};
 use self::subsurface::*;
 
@@ -661,6 +663,8 @@ pub(crate) struct State {
     /// Toplevel protocol handles for buttons the compositor sends itself.
     toplevels: HashMap<WlSurface, ToplevelSurface>,
     pub(crate) pending: Vec<ShmFrame>,
+    /// Last fractional scale advertised per surface; dedupes protocol events.
+    fractional_scales: HashMap<WlSurface, f64>,
     /// Surfaces that committed a null buffer and must drop their texture.
     pub(crate) pending_removals: HashSet<WlSurface>,
     copy_shm: bool,

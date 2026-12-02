@@ -175,6 +175,7 @@ impl Protocol {
             layers: HashMap::new(),
             toplevels: HashMap::new(),
             pending: Vec::new(),
+            fractional_scales: HashMap::new(),
             pending_removals: HashSet::new(),
             copy_shm,
             cursor: (0.0, 0.0),
