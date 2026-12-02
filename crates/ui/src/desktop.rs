@@ -31,6 +31,15 @@ pub(crate) struct AppSnapshot {
     pub app: DesktopApp,
     pub launch_count: u64,
     pub last_launch_age: u64,
+    pub icon_image: Option<String>,
+}
+
+/// Decoded launcher icon, resized to a stable size before upload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AppIcon {
+    pub width: u32,
+    pub height: u32,
+    pub pixels: Vec<u8>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -43,6 +52,7 @@ struct Usage {
 #[derive(Debug)]
 pub(crate) struct AppIndex {
     apps: OnceCell<Vec<DesktopApp>>,
+    icon_paths: OnceCell<HashMap<String, PathBuf>>,
     usage: RefCell<HashMap<String, Usage>>,
     history_path: Option<PathBuf>,
 }
@@ -55,6 +65,7 @@ impl AppIndex {
             .unwrap_or_default();
         Self {
             apps: OnceCell::new(),
+            icon_paths: OnceCell::new(),
             usage: RefCell::new(usage),
             history_path,
         }
@@ -62,6 +73,7 @@ impl AppIndex {
 
     pub(crate) fn snapshot(&self) -> Vec<AppSnapshot> {
         let now = now_seconds();
+        let icons = self.icon_paths();
         self.entries()
             .iter()
             .map(|app| {
@@ -79,9 +91,25 @@ impl AppIndex {
                     } else {
                         now.saturating_sub(usage.last)
                     },
+                    icon_image: icons
+                        .contains_key(&app.id)
+                        .then(|| format!("app-icon:{}", app.id)),
                 }
             })
             .collect()
+    }
+
+    /// Every resolvable app icon, decoded once and resized for the launcher.
+    pub(crate) fn icon_images(&self) -> Vec<(String, AppIcon)> {
+        let mut out = Vec::new();
+        for (id, path) in self.icon_paths() {
+            match decode_icon(path) {
+                Ok(icon) => out.push((id.clone(), icon)),
+                Err(error) => eprintln!("launcher: cannot load icon {}: {error}", path.display()),
+            }
+        }
+        out.sort_by(|left, right| left.0.cmp(&right.0));
+        out
     }
 
     pub(crate) fn find(&self, id: &str) -> Option<DesktopApp> {
@@ -106,6 +134,133 @@ impl AppIndex {
     fn entries(&self) -> &[DesktopApp] {
         self.apps.get_or_init(scan_system)
     }
+
+    fn icon_paths(&self) -> &HashMap<String, PathBuf> {
+        self.icon_paths.get_or_init(|| {
+            let index = scan_icon_index();
+            let mut resolved = HashMap::new();
+            for app in self.entries() {
+                for candidate in icon_candidates(app) {
+                    if let Some(path) = index.get(&candidate.to_lowercase()) {
+                        resolved.insert(app.id.clone(), path.clone());
+                        break;
+                    }
+                }
+            }
+            resolved
+        })
+    }
+}
+
+/// Candidate icon names, most specific first.
+fn icon_candidates(app: &DesktopApp) -> Vec<String> {
+    let mut candidates = Vec::new();
+    let mut push = |name: &str| {
+        let name = name.trim();
+        if !name.is_empty() && !candidates.iter().any(|item| item == name) {
+            candidates.push(name.to_owned());
+        }
+    };
+    if let Some(icon) = app.icon.as_deref() {
+        push(icon);
+        if let Some((_, tail)) = icon.rsplit_once('.') {
+            push(tail);
+        }
+        if let Some((_, tail)) = icon.rsplit_once('-') {
+            push(tail);
+        }
+    }
+    let id = app.id.rsplit('/').next().unwrap_or(&app.id);
+    if let Some((_, tail)) = id.rsplit_once('.') {
+        push(tail);
+    }
+    push(id);
+    push(&app.name);
+    candidates
+}
+
+/// Walks icon-theme roots once and prefers the 48/64 px PNG for each name.
+fn scan_icon_index() -> HashMap<String, PathBuf> {
+    let mut index = HashMap::new();
+    for root in icon_roots() {
+        collect_icons(&root, 0, &mut index);
+    }
+    index
+}
+
+fn icon_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for data in data_dirs() {
+        roots.push(data.join("icons"));
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
+        roots.push(PathBuf::from(home).join(".icons"));
+    }
+    roots.push(PathBuf::from("/usr/share/pixmaps"));
+    roots
+}
+
+fn collect_icons(dir: &Path, depth: usize, index: &mut HashMap<String, PathBuf>) {
+    if depth > 6 {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        let Ok(file_type) = entry.file_type() else {
+            continue;
+        };
+        if file_type.is_dir() {
+            collect_icons(&path, depth + 1, index);
+            continue;
+        }
+        if path.extension().and_then(|value| value.to_str()) != Some("png") {
+            continue;
+        }
+        let Some(stem) = path.file_stem().and_then(|value| value.to_str()) else {
+            continue;
+        };
+        let key = stem.to_lowercase();
+        let rank = icon_rank(&path);
+        if index
+            .get(&key)
+            .is_none_or(|existing| rank < icon_rank(existing))
+        {
+            index.insert(key, path);
+        }
+    }
+}
+
+fn icon_rank(path: &Path) -> u8 {
+    let text = path.to_string_lossy();
+    if text.contains("48x48") || text.contains("/48/") {
+        0
+    } else if text.contains("64x64") || text.contains("/64/") {
+        1
+    } else if text.contains("32x32") || text.contains("/32/") {
+        2
+    } else if text.contains("128x128") || text.contains("/128/") {
+        3
+    } else if text.contains("256x256") || text.contains("/256/") {
+        4
+    } else {
+        5
+    }
+}
+
+fn decode_icon(path: &Path) -> Result<AppIcon, String> {
+    let bytes = fs::read(path).map_err(|error| error.to_string())?;
+    let image = image::load_from_memory(&bytes)
+        .map_err(|error| error.to_string())?
+        .to_rgba8();
+    let resized = image::imageops::resize(&image, 48, 48, image::imageops::FilterType::Lanczos3);
+    Ok(AppIcon {
+        width: 48,
+        height: 48,
+        pixels: resized.into_raw(),
+    })
 }
 
 /// Scans every XDG data directory in precedence order.
@@ -471,6 +626,24 @@ mod tests {
             fs::create_dir_all(parent).unwrap();
         }
         fs::write(path, source).unwrap();
+    }
+
+    #[test]
+    fn icon_candidates_prefer_the_desktop_icon_and_fall_back_to_id_and_name() {
+        let app = DesktopApp {
+            id: "org.gnome.Nautilus".into(),
+            name: "Files".into(),
+            comment: String::new(),
+            icon: Some("org.gnome.Nautilus".into()),
+            exec: vec!["nautilus".into()],
+            terminal: false,
+            keywords: Vec::new(),
+            categories: Vec::new(),
+        };
+        let candidates = icon_candidates(&app);
+        assert_eq!(candidates[0], "org.gnome.Nautilus");
+        assert!(candidates.contains(&"Nautilus".to_owned()));
+        assert!(candidates.contains(&"Files".to_owned()));
     }
 
     #[test]

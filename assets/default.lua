@@ -709,6 +709,10 @@ function ui()
         end
     end
 
+    -- Preload once during `ui()` so the engine registers theme icons before
+    -- the first frame; opening the launcher only re-reads the cached list.
+    launcher_load_apps()
+
     local function launcher_filtered(query)
         query = string.lower(tostring(query or ""))
         local list = {}
@@ -794,6 +798,9 @@ function ui()
     -- registered `wm.image`, so map common families to the embedded builtins
     -- and draw a letter tile for everything else.
     local function launcher_icon_name(app)
+        if app.icon_image ~= nil then
+            return app.icon_image
+        end
         local haystack = string.lower(
             tostring(app.icon or "")
                 .. " "

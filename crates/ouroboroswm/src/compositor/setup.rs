@@ -192,6 +192,8 @@ impl Protocol {
             ext_data_control,
             dnd_icon: None,
             dnd_icon_frame: None,
+            dnd_from_touch: false,
+            touch_dnd_pos: None,
             xwayland_shell_state,
             xwayland: XWaylandState::default(),
             dirty: false,

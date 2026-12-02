@@ -86,6 +86,8 @@ impl WaylandDndGrabHandler for State {
         serial: Serial,
         type_: GrabType,
     ) {
+        self.dnd_from_touch = matches!(type_, GrabType::Touch);
+        self.touch_dnd_pos = None;
         match type_ {
             GrabType::Pointer => {
                 let Some(pointer) = seat.get_pointer() else {
@@ -124,6 +126,7 @@ impl WaylandDndGrabHandler for State {
                 let grab =
                     DnDGrab::new_touch(&self.display_handle, start_data, source, seat.clone());
                 touch.set_grab(self, grab, serial);
+                self.touch_dnd_pos = Some((start.location.x, start.location.y));
             }
         }
         self.dnd_icon = icon;

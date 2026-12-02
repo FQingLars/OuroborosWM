@@ -187,6 +187,7 @@ struct UiBuilder {
     material_names: HashSet<String>,
     images: Vec<UiImageSpec>,
     image_names: HashSet<String>,
+    wants_app_icons: bool,
     commands: CommandTable,
 }
 
@@ -353,7 +354,7 @@ impl UiConfig {
             Rc::clone(&state),
             commands.clone(),
             session.clone(),
-            apps,
+            Rc::clone(&apps),
         )?;
         runtime.exec(source)?;
 
@@ -381,6 +382,19 @@ impl UiConfig {
         let mut images = Vec::with_capacity(builder.images.len());
         for spec in &builder.images {
             images.push(load_image(&runtime, spec)?);
+        }
+        if builder.wants_app_icons {
+            for (id, icon) in apps.borrow().icon_images() {
+                let name = format!("app-icon:{id}");
+                if !images.iter().any(|image| image.name == name) {
+                    images.push(UiImage {
+                        name,
+                        width: icon.width,
+                        height: icon.height,
+                        pixels: icon.pixels,
+                    });
+                }
+            }
         }
 
         Ok(Self {
@@ -845,9 +859,11 @@ fn install(
     // lazily on the first `wm.apps()` call; the history sidecar lives next to
     // the config when an asset root is available.
     let apps_list = Rc::clone(&apps);
+    let apps_state = Rc::clone(&state);
     wm.set(
         "apps",
         lua.create_function(move |lua, ()| {
+            apps_state.borrow_mut().wants_app_icons = true;
             let snapshots = apps_list.borrow().snapshot();
             let table = lua.create_table()?;
             for (index, snapshot) in snapshots.into_iter().enumerate() {
@@ -858,6 +874,9 @@ fn install(
                 item.set("comment", app.comment)?;
                 if let Some(icon) = app.icon {
                     item.set("icon", icon)?;
+                }
+                if let Some(icon_image) = snapshot.icon_image {
+                    item.set("icon_image", icon_image)?;
                 }
                 item.set("terminal", app.terminal)?;
                 item.set("launch_count", snapshot.launch_count)?;

@@ -702,6 +702,8 @@ pub(crate) struct State {
     ext_data_control: ExtDataControlState,
     pub(crate) dnd_icon: Option<WlSurface>,
     pub(crate) dnd_icon_frame: Option<CopiedShm>,
+    pub(crate) dnd_from_touch: bool,
+    pub(crate) touch_dnd_pos: Option<(f64, f64)>,
     pub(crate) xwayland_shell_state: XWaylandShellState,
     pub(crate) xwayland: XWaylandState,
     /// Surface-level changes (commit/create/destroy) seen by protocol handlers.

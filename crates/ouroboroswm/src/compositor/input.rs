@@ -673,6 +673,9 @@ impl Protocol {
     /// touch handle, so an active drag-and-drop grab keeps tracking it.
     pub(crate) fn touch_down(&mut self, slot: i32, x: f64, y: f64) {
         self.mark_dirty();
+        if self.state.dnd_from_touch {
+            self.state.touch_dnd_pos = Some((x, y));
+        }
         if self.state.workspace.inspector_contains(x, y) {
             match self.state.workspace.handle_inspector_pointer(x, y) {
                 Ok(true) => {
@@ -745,6 +748,9 @@ impl Protocol {
     /// is forwarded even when no client surface is under the point.
     pub(crate) fn touch_motion(&mut self, slot: i32, x: f64, y: f64) {
         self.mark_dirty();
+        if self.state.dnd_from_touch {
+            self.state.touch_dnd_pos = Some((x, y));
+        }
         if let Some(mut state) = self.touch_lua.get(&slot).copied() {
             state.last = (x, y);
             self.touch_lua.insert(slot, state);
@@ -786,6 +792,10 @@ impl Protocol {
     /// Lifts a touch point.
     pub(crate) fn touch_up(&mut self, slot: i32) {
         self.mark_dirty();
+        if self.state.dnd_from_touch {
+            self.state.dnd_from_touch = false;
+            self.state.touch_dnd_pos = None;
+        }
         if let Some(state) = self.touch_lua.remove(&slot) {
             if state.inspector {
                 return;
@@ -834,6 +844,8 @@ impl Protocol {
     /// Cancels every active touch point.
     pub(crate) fn touch_cancel(&mut self) {
         self.mark_dirty();
+        self.state.dnd_from_touch = false;
+        self.state.touch_dnd_pos = None;
         let slots: Vec<(i32, TouchLua)> = self.touch_lua.drain().collect();
         for (slot, state) in slots {
             if state.inspector || !self.state.workspace.tree.contains(state.target) {

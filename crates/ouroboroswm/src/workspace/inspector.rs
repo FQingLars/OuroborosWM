@@ -421,6 +421,7 @@ impl Workspace {
             57 => self.toggle_collapsed()?,
             46 => self.toggle_computed()?,
             33 => self.begin_filter()?,
+            19 => self.reset_selected()?,
             44 if ctrl => self.undo_inspector()?,
             21 if ctrl => self.redo_inspector()?,
             _ => false,
@@ -682,6 +683,18 @@ impl Workspace {
             _ => return Ok(false),
         };
         self.set_inspector_attribute(object, &name, next)?;
+        Ok(true)
+    }
+
+    /// Drops the inspector inline override and returns to the cascade value.
+    pub(super) fn reset_selected(&mut self) -> Result<bool, Box<dyn Error>> {
+        let Some(object) = self.selected_object() else {
+            return Ok(false);
+        };
+        let Some(name) = self.selected_attribute(object) else {
+            return Ok(false);
+        };
+        self.apply_style_value(object, &name, None)?;
         Ok(true)
     }
 
@@ -971,7 +984,7 @@ impl Workspace {
                 detail_lines.push("-/= edit  arrows move  Enter cycle/edit".to_owned());
                 detail_lines
                     .push("PgUp/PgDn page  wheel scroll  space fold  c computed".to_owned());
-                detail_lines.push("f filter  Ctrl+Z undo  Ctrl+Y redo".to_owned());
+                detail_lines.push("f filter  r reset  Ctrl+Z undo  Ctrl+Y redo".to_owned());
             }
         } else {
             detail_lines.push("no objects".to_owned());

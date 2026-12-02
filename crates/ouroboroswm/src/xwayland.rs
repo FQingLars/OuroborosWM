@@ -440,12 +440,16 @@ impl DndGrabHandler for State {
     ) {
         self.dnd_icon = None;
         self.dnd_icon_frame = None;
+        self.dnd_from_touch = false;
+        self.touch_dnd_pos = None;
         self.mark_dirty();
     }
 
     fn cancelled(&mut self, _seat: Seat<Self>, _location: Point<f64, Logical>) {
         self.dnd_icon = None;
         self.dnd_icon_frame = None;
+        self.dnd_from_touch = false;
+        self.touch_dnd_pos = None;
         self.mark_dirty();
     }
 }

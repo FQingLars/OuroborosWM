@@ -1856,6 +1856,49 @@ fn inspector_edit_is_recorded_for_autosave() {
 }
 
 #[test]
+fn inspector_reset_returns_the_selected_attribute_to_the_cascade() {
+    let mut config = ouroboroswm_config::ReloadableConfig::new().unwrap();
+    config.load(DEFAULT_LAYOUT).unwrap();
+    let desktop = DesktopConfig::from_runtime(config.current()).unwrap();
+    let mut workspace = Workspace::new(&desktop).unwrap();
+    workspace
+        .set_inspector_attribute(workspace.panel, "background", json!("#abcdef"))
+        .unwrap();
+    workspace.refresh_inspector().unwrap();
+
+    let panel = workspace.panel;
+    let object_index = workspace
+        .inspector
+        .as_ref()
+        .unwrap()
+        .objects
+        .iter()
+        .position(|object| *object == panel)
+        .unwrap();
+    let attribute_index = workspace
+        .attribute_names(panel)
+        .iter()
+        .position(|name| name == "background")
+        .unwrap();
+    let inspector = workspace.inspector.as_mut().unwrap();
+    inspector.object_index = object_index;
+    inspector.attribute_index = attribute_index;
+
+    assert!(workspace.reset_selected().unwrap());
+    assert_eq!(
+        workspace.panel_style.get("background"),
+        Some(&json!("#1e1e2e"))
+    );
+    assert!(
+        workspace
+            .overrides()
+            .get("panel")
+            .and_then(|properties| properties.get("background"))
+            .is_none()
+    );
+}
+
+#[test]
 fn autosave_writes_overrides_to_the_sidecar_file() {
     let dir = std::env::temp_dir().join(format!("ouroboroswm-autosave-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

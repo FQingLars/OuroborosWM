@@ -5,12 +5,11 @@
 
 ## Clipboard / DnD
 
-- Touch-DnD работает, но иконка drag'а рисуется у `state.cursor`, а не у пальца;
-  `TouchHandle::grab_start_data()` отдаёт первый контакт жеста, поэтому
-  multi-finger drag следует за первым слотом. Touch идёт в Lua как
-  `on_touch_*` с fallback на pointer-обработчики и tap→`click`, поэтому панель,
-  workspace-bar, лаунчер и инспектор работают пальцем; отдельные touch-жесты
-  (кроме глобального `on_gesture`) пока не определены.
+- Touch-DnD следует за пальцем; `TouchHandle::grab_start_data()` отдаёт первый
+  контакт жеста, поэтому multi-finger drag следует за первым слотом. Touch идёт
+  в Lua как `on_touch_*` с fallback на pointer-обработчики и tap→`click`,
+  поэтому панель, workspace-bar, лаунчер и инспектор работают пальцем; отдельные
+  touch-жесты (кроме глобального `on_gesture`) пока не определены.
 - X11↔Wayland clipboard-мост поддерживает только текст; смерть Wayland-источника
   обнаруживается при следующем X11-чтении, а не сразу. X11-selection, уже
   существовавшая до старта XWM, не запрашивается (Smithay не даёт getter);
@@ -92,8 +91,9 @@
   Навигация стрелками/Tab/PageUp/PageDown/Home/End, Backspace правит, Esc
   очищает/закрывает, скролл следует за выбором. Поиск идёт по `event.text` из
   xkb, поэтому раскладка, Shift и compose учитываются. `launcher-scrim`
-  блокирует клики вне модалки. Нет полноценного icon-theme loader: иконка
-  выбирается эвристикой по icon/name/id, иначе рисуется буквенная плитка.
+  блокирует клики вне модалки. Иконки приложений берутся из XDG icon theme
+  (48 px, поиск по `.desktop` Icon/id/name), затем встроенные PNG, иначе
+  буквенная плитка.
   Действия session-menu и кнопок titlebar выполняются на release; hover/press
   есть. Свёрнутые окна остаются в taskbar (по `ctx.all_windows`) и
   восстанавливаются кликом.

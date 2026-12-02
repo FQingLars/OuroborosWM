@@ -406,11 +406,16 @@ impl Presenter {
             return;
         };
         let scale = desktop.scale.max(f64::EPSILON) as f32;
+        let (x, y) = dnd_anchor(
+            protocol.state.dnd_from_touch,
+            protocol.state.touch_dnd_pos,
+            protocol.state.cursor,
+        );
         scene.push(DrawCommand::Texture {
             source: None,
             rect: Rect::new(
-                protocol.state.cursor.0 as f32,
-                protocol.state.cursor.1 as f32,
+                x as f32,
+                y as f32,
                 width as f32 / scale,
                 height as f32 / scale,
             ),
@@ -846,6 +851,15 @@ fn damaged_output_indices(output_rects: &[Rect], regions: &[Rect]) -> Vec<usize>
         .collect()
 }
 
+/// Touch drags follow the finger; pointer drags follow the cursor.
+fn dnd_anchor(from_touch: bool, touch: Option<(f64, f64)>, cursor: (f64, f64)) -> (f64, f64) {
+    if from_touch {
+        touch.unwrap_or(cursor)
+    } else {
+        cursor
+    }
+}
+
 fn cursor_damage(
     old: Option<(f64, f64)>,
     new: Option<(f64, f64)>,
@@ -885,8 +899,21 @@ fn cursor_quads(x: f64, y: f64) -> [Rect; 2] {
 
 #[cfg(test)]
 mod tests {
-    use super::{cursor_damage, cursor_quads, damage_region, damaged_output_indices};
+    use super::{cursor_damage, cursor_quads, damage_region, damaged_output_indices, dnd_anchor};
     use ouroboroswm_core::Rect;
+
+    #[test]
+    fn dnd_anchor_follows_the_finger_only_for_touch_drags() {
+        assert_eq!(
+            dnd_anchor(false, Some((10.0, 20.0)), (30.0, 40.0)),
+            (30.0, 40.0)
+        );
+        assert_eq!(
+            dnd_anchor(true, Some((10.0, 20.0)), (30.0, 40.0)),
+            (10.0, 20.0)
+        );
+        assert_eq!(dnd_anchor(true, None, (30.0, 40.0)), (30.0, 40.0));
+    }
 
     #[test]
     fn cursor_quads_places_a_border_around_the_pointer() {

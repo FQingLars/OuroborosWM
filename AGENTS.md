@@ -318,9 +318,9 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   прокрутка по `launcher_rows()`.
   Enter/клик запускают `wm.launch_app(entry.id, config.launcher.terminal)`,
   стрелки/Tab/PageUp/PageDown/Home/End двигают выбор и скроллят его в вид,
-  Backspace правит, Esc очищает/закрывает. Иконка — встроенный PNG по
-  icon/name/id (`icon-terminal|files|browser`), иначе буквенная плитка;
-  icon-theme loader не реализован. Под карточкой лежит отдельный
+  Backspace правит, Esc очищает/закрывает. Иконка — PNG из XDG icon theme
+  (резолвится по `.desktop` Icon, id и имени, 48 px), затем встроенные
+  `icon-terminal|files|browser`, иначе буквенная плитка. Под карточкой лежит отдельный
   `launcher-scrim` на весь output, поэтому клик вне модалки не проходит в
   клиент, а закрывает её. Ошибка запуска логируется. `floating_apps`/`floating_titles` и
   `place_window` — оконные правила: диалоги центрируются, остальные каскадом;
@@ -500,7 +500,8 @@ inspect/style/wm-core`; `ui -> config/inspect/style/shell/wm-core`; `renderer`
   (bool/enum), `Enter` переключает bool/enum или открывает текстовый редактор
   для `Color/String/Int/Float/Asset` (Enter — commit, Esc — cancel, Backspace —
   удалить). Цвет — `#RRGGBB`/`#RRGGBBAA` (решётка необязательна, нижний регистр).
-  `f` включает фильтр по label/id (Enter применить, Esc очистить); пока
+  `f` включает фильтр по label/id (Enter применить, Esc очистить); `r`
+  сбрасывает inline-override выбранного атрибута к каскаду. Пока
   `inspector_typing()` (редактор или фильтр), ввод не уходит клиенту.
   `Ctrl+Z`/`Ctrl+Y` — undo/redo правок инспектора. Мышь выбирает строки,
   повторный клик активирует атрибут; клики внутри overlay не уходят клиенту.
@@ -647,7 +648,8 @@ popup grab имеет приоритет. IME реализован: `zwp_text_in
   с `TouchGrabStartData`; `FocusTarget::DndFocus` делегирует в
   `WlSurface`/`X11Surface` через `SceneOfferData`. Touch-события libinput идут
   через `TouchHandle<State>` (`touch_down/motion/up/cancel/frame`), координаты
-  уже logical; DnD-иконка пока привязана к `state.cursor`, а не к пальцу.
+  уже logical; DnD-иконка следует за пальцем для touch-drag (`State.touch_dnd_pos`)
+  и за курсором для pointer-drag.
   Иконка drag'а рисуется из shm-кадра (`State.dnd_icon`/`dnd_icon_frame`);
   зарегистрированы `wlr_data_control` и `ext_data_control`. X11↔Wayland
   clipboard/primary-мост живёт в `xwayland/selection.rs` +
@@ -665,7 +667,7 @@ popup grab имеет приоритет. IME реализован: `zwp_text_in
   capture и при том же объекте синтезируется `Click`, поэтому tap работает как
   ЛКМ. Инспектор перехватывает touch через `handle_inspector_pointer` и
   проглатывает всю последовательность. `touch_cancel` и hot reload чистят
-  `touch_lua`. DnD-иконка по-прежнему у `state.cursor`, не у пальца.
+  `touch_lua`. DnD-иконка у пальца при touch-drag и у курсора при pointer-drag.
 - **Touchpad gestures — libinput в Lua `on_gesture` или клиенту.**
   `backend-drm` переводит libinput Swipe/Pinch/Hold в `InputEvent::Gesture`
   (`kind`, `phase`, `fingers`, `dx`, `dy`, `scale`, `rotation`, `cancelled`,
