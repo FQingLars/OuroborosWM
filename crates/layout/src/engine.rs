@@ -15,8 +15,8 @@ const MAX_ATTRIBUTE_DEPTH: usize = 64;
 /// The engine owns a sandboxed [`ConfigRuntime`]. Each call resets the
 /// instruction budget, builds a fresh `ctx` table from the supplied
 /// [`LayoutScene`] and returns the rectangles described by the Lua result.
-/// Nothing is written to the tree here: apply the assignments with
-/// [`crate::apply_assignments`].
+/// Nothing is written to the tree here: the workspace turns these assignments
+/// into a validated `ui-ir` geometry batch.
 #[derive(Debug)]
 pub struct LayoutEngine {
     runtime: ConfigRuntime,

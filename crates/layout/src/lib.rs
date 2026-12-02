@@ -2,8 +2,8 @@
 //!
 //! This crate contains **no layout policy**. The Rust core cannot tile, float or
 //! stack windows; it only snapshots the object tree, calls the configuration's
-//! `layout` function and returns the rectangles Lua asked for. The caller
-//! applies those rectangles with [`apply_assignments`].
+//! `layout` function and returns the rectangles Lua asked for. The workspace
+//! converts them to `ui-ir` `GeometryProposal`s and applies the validated batch.
 //!
 //! # Lua API
 //!
@@ -72,25 +72,3 @@ mod scene;
 pub use engine::{ENTRY_POINT, LayoutEngine};
 pub use error::LayoutError;
 pub use scene::{LayoutAssignment, LayoutObject, LayoutScene, OBJECT_TYPE, ROOT_TYPE};
-
-use ouroboroswm_core::{ObjectTree, TreeError};
-
-/// Applies every assignment or none.
-///
-/// All ids are checked before the first rectangle is written. This is
-/// referential integrity, not geometry validation: the rectangles themselves
-/// are stored exactly as Lua produced them.
-pub fn apply_assignments(
-    tree: &mut ObjectTree,
-    assignments: &[LayoutAssignment],
-) -> Result<(), TreeError> {
-    for assignment in assignments {
-        if !tree.contains(assignment.id) {
-            return Err(TreeError::NotFound(assignment.id));
-        }
-    }
-    for assignment in assignments {
-        tree.set_rect(assignment.id, assignment.rect)?;
-    }
-    Ok(())
-}

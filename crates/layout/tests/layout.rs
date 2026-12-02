@@ -2,9 +2,7 @@ use std::collections::BTreeMap;
 
 use ouroboroswm_core::{ObjectId, ObjectTree, Rect};
 use ouroboroswm_inspect::{AttributeDef, AttributeKind, Inspector, ObjectType};
-use ouroboroswm_layout::{
-    LayoutAssignment, LayoutEngine, LayoutError, LayoutObject, LayoutScene, apply_assignments,
-};
+use ouroboroswm_layout::{LayoutAssignment, LayoutEngine, LayoutError, LayoutObject, LayoutScene};
 use serde_json::json;
 
 fn view(id: u64, parent: Option<u64>, type_name: &str, rect: Rect) -> LayoutObject {
@@ -153,7 +151,9 @@ fn custom_object_types_are_first_class_layout_inputs() {
     .unwrap();
 
     let assignments = engine.layout(&snapshot).unwrap();
-    apply_assignments(&mut tree, &assignments).unwrap();
+    for assignment in &assignments {
+        tree.set_rect(assignment.id, assignment.rect).unwrap();
+    }
 
     assert_eq!(
         tree.object(badge).unwrap().rect(),
@@ -259,29 +259,6 @@ fn lua_errors_leave_the_tree_untouched() {
         malformed.layout(&scene),
         Err(LayoutError::InvalidResult(_))
     ));
-    assert_eq!(
-        tree.object(root).unwrap().rect(),
-        Rect::new(1.0, 2.0, 3.0, 4.0)
-    );
-}
-
-#[test]
-fn apply_assignments_is_all_or_nothing() {
-    let mut tree = ObjectTree::new();
-    let root = tree.create(None, Rect::new(1.0, 2.0, 3.0, 4.0)).unwrap();
-
-    let assignments = vec![
-        LayoutAssignment {
-            id: root,
-            rect: Rect::new(10.0, 20.0, 30.0, 40.0),
-        },
-        LayoutAssignment {
-            id: ObjectId::from_raw(999),
-            rect: Rect::new(0.0, 0.0, 1.0, 1.0),
-        },
-    ];
-
-    assert!(apply_assignments(&mut tree, &assignments).is_err());
     assert_eq!(
         tree.object(root).unwrap().rect(),
         Rect::new(1.0, 2.0, 3.0, 4.0)
