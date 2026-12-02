@@ -91,6 +91,14 @@ impl Workspace {
         property: &str,
         value: serde_json::Value,
     ) -> Result<(), Box<dyn Error>> {
+        if !self.tree.contains(object) {
+            return Err(format!("object {object} does not exist").into());
+        }
+        let Some(kind) = self.attribute_kind(object, property) else {
+            return Err(format!("unknown attribute `{property}`").into());
+        };
+        kind.validate(&value)
+            .map_err(|reason| format!("invalid `{property}`: {reason}"))?;
         let previous = self
             .styles
             .engine()
@@ -129,12 +137,18 @@ impl Workspace {
     }
 
     /// Writes (or removes, for `None`) one inline value and its autosave entry.
+    ///
+    /// Style recomputation can fail (layout, cascade); in that case both the
+    /// inline map and the persisted sidecar are restored before returning, so
+    /// callers never observe a half-applied edit.
     pub(super) fn apply_style_value(
         &mut self,
         object: ObjectId,
         property: &str,
         value: Option<serde_json::Value>,
     ) -> Result<(), Box<dyn Error>> {
+        let previous_inline = self.styles.engine().inline(object.get()).cloned();
+        let previous_overrides = self.overrides.clone();
         match &value {
             Some(value) => self.styles.set_inline(object, property, value.clone()),
             None => {
@@ -142,7 +156,18 @@ impl Workspace {
             }
         }
         self.persist_style_value(object, property, value)?;
-        self.refresh_styles()
+        if let Err(error) = self.refresh_styles() {
+            self.styles.clear_inline(object);
+            if let Some(inline) = previous_inline {
+                for (name, value) in inline {
+                    self.styles.set_inline(object, &name, value);
+                }
+            }
+            self.overrides = previous_overrides;
+            let _ = self.refresh_styles();
+            return Err(error);
+        }
+        Ok(())
     }
 
     pub(super) fn undo_inspector(&mut self) -> Result<bool, Box<dyn Error>> {

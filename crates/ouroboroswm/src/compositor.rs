@@ -502,6 +502,7 @@ impl Protocol {
         // handlers, not only from input dispatch; apply their queued configures
         // before the flush so a hidden workspace window gets `Suspended` now.
         self.drain_window_requests();
+        self.state.workspace.drain_events();
         self.display.flush_clients()?;
         if let Some(inspector) = &mut self.inspector
             && inspector.poll(&mut self.state.workspace)
@@ -566,6 +567,7 @@ impl Protocol {
         }
         self.drain_pending_client_drag();
         self.drain_window_requests();
+        self.state.workspace.drain_events();
     }
 
     /// True once after a hot reload; frontends clear stale texture ids.

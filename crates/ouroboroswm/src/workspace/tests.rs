@@ -1899,6 +1899,30 @@ fn inspector_reset_returns_the_selected_attribute_to_the_cascade() {
 }
 
 #[test]
+fn invalid_inspector_value_is_rejected_before_any_state_change() {
+    let mut config = ouroboroswm_config::ReloadableConfig::new().unwrap();
+    config.load(DEFAULT_LAYOUT).unwrap();
+    let desktop = DesktopConfig::from_runtime(config.current()).unwrap();
+    let mut workspace = Workspace::new(&desktop).unwrap();
+    let panel = workspace.panel;
+    let before = workspace.panel_style.get("background").cloned();
+
+    let error = workspace
+        .set_inspector_attribute(panel, "background", json!("#zzzzzz"))
+        .unwrap_err();
+    assert!(error.to_string().contains("invalid `background`"));
+    assert_eq!(workspace.panel_style.get("background").cloned(), before);
+    assert!(workspace.history.is_empty());
+    assert!(
+        workspace
+            .overrides()
+            .get("panel")
+            .and_then(|properties| properties.get("background"))
+            .is_none()
+    );
+}
+
+#[test]
 fn autosave_writes_overrides_to_the_sidecar_file() {
     let dir = std::env::temp_dir().join(format!("ouroboroswm-autosave-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);

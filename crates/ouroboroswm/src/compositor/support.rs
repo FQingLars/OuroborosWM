@@ -179,6 +179,14 @@ impl Protocol {
         if outputs.is_empty() {
             return Err("cannot replace outputs with an empty set".into());
         }
+        // The layout is the last fallible step. Run it against the candidate
+        // geometry before touching outputs, globals or layer records, so a Lua
+        // failure leaves the current output set untouched.
+        let prepared_rects: Vec<Rect> = outputs.iter().map(OutputInfo::rect).collect();
+        let prepared_bounds = global_bounds(&prepared_rects);
+        self.state
+            .workspace
+            .resize(prepared_bounds.width, prepared_bounds.height)?;
         let dh = self.display.handle();
         let old_names: Vec<String> = self
             .state
@@ -224,7 +232,6 @@ impl Protocol {
         self.state.sync_all_fractional_scales();
         self.desktop.width = bounds.width;
         self.desktop.height = bounds.height;
-        self.state.workspace.resize(bounds.width, bounds.height)?;
         self.state.sync_all_fractional_scales();
         self.mark_dirty();
         Ok(())

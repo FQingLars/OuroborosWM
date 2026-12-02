@@ -104,7 +104,11 @@ impl Protocol {
                 }
             }
         }
-        // Commit the mapping only after every surface was restored.
+        // Style and layout can still fail; only commit protocol mappings after
+        // the candidate workspace is fully valid, otherwise the old tree would
+        // keep IDs from a workspace that never became active.
+        workspace.refresh_styles()?;
+        workspace.resize(self.desktop.width, self.desktop.height)?;
         self.state.windows = new_windows;
         for (window, id) in &new_x11 {
             self.state.xwayland.bind_object(*window, *id);
@@ -120,8 +124,6 @@ impl Protocol {
         // appear in `windows`; keep the XWM bookkeeping pointing at the new
         // object so configure/close routing survives the reload.
         self.state.xwayland.sync_objects(&self.state.windows);
-        workspace.refresh_styles()?;
-        workspace.resize(self.desktop.width, self.desktop.height)?;
 
         println!("reloaded config {}", path.display());
         self.state.workspace = workspace;

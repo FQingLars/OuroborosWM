@@ -109,6 +109,12 @@ impl Workspace {
     /// The compositor mirrors this into the protocol state: an advisory
     /// `xdg_toplevel` `Suspended` configure for Wayland and
     /// `_NET_WM_STATE_HIDDEN` for X11.
+    /// Drops buffered tree events. Protocol state is the source of truth;
+    /// the event log is diagnostic and must not grow for the whole session.
+    pub(crate) fn drain_events(&mut self) {
+        let _ = self.tree.take_events();
+    }
+
     pub(crate) fn take_visibility_changes(&mut self) -> Vec<VisibilityChange> {
         std::mem::take(&mut self.visibility_changes)
     }
