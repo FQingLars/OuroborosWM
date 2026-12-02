@@ -108,9 +108,28 @@ nearest animation/timer/key-repeat deadline, capped at 250 ms for config mtime
 and autosave. An idle desktop therefore wakes a few times per second instead of
 80-250 times.
 
-`--window` still uses winit's `WaitUntil(8ms)`, because winit cannot wait on
-foreign file descriptors. That frontend needs a wake proxy or a calloop based
-main loop before it can reach the same idle cost.
+`--window` now uses the same idle strategy through a wake proxy.
+`window.rs` builds a typed `EventLoop<AppEvent>` and starts one `IdleProxy`
+thread that duplicates the Wayland and XWayland file descriptors with
+`BorrowedFd::try_clone_to_owned` and waits on them with edge-triggered
+`epoll` (`EPOLLIN|ET`, registered once, sent as `AppEvent::Wake`). A
+level-triggered `poll` on a persistently readable fd would wake the loop
+continuously; edge triggering delivers one wake per new batch of data.
+`about_to_wait` and `user_event` share `poll_sources`; the winit loop
+sleeps until the nearest frame/timer/key-repeat deadline, using 16 ms only when
+a frame is due with no scheduled deadline, and caps the wait at 250 ms for
+config mtime and autosave. The unconditional `WaitUntil(8ms)` polling is gone.
+Measured on this machine: an animation-free config presents zero frames and
+uses about 2% CPU; the full `default.lua` with desktop animations removed also
+presents zero frames at about 3.5% CPU.
+
+KMS `FB_DAMAGE_CLIPS`/partial scanout is not implemented: `--drm` presents
+through a Vulkan `VK_KHR_display` surface, so RADV owns the KMS framebuffers
+and the compositor cannot attach damage clips or issue atomic page-flip ioctls
+on them. The existing persistent composition image and scissor reduce redraw
+work, but every presented output still copies the full composition into the
+acquired swapchain image. Direct KMS page-flip output would be a separate
+backend, not a small damage patch.
 
 ## Next optimization options
 
@@ -120,8 +139,6 @@ main loop before it can reach the same idle cost.
    the default config.
 2. 20-24 fps wallpaper instead of 30. Roughly linear: ~6-7% GPU.
 3. Stop the wallpaper when it is fully covered by opaque content.
-4. Give the winit frontend a wake proxy for the Wayland/XWayland fds so it can
-   drop `WaitUntil(8ms)` as well.
 
 Do not add per-pixel scissor or KMS partial present for this workload without
 new measurements; it does not address the dominant cost.

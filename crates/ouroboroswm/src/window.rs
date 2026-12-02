@@ -5,13 +5,17 @@
 //! This is the development output backend, not a DRM session.
 
 use std::error::Error;
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ouroboroswm_renderer::{SceneRenderer, Swapchain, VulkanContext, VulkanError, swapchain};
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
 use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, PhysicalKey};
 use winit::window::{Window, WindowId};
 
@@ -20,8 +24,17 @@ use crate::presenter::{Presenter, present_scene};
 use crate::settings::ConfigInput;
 use crate::workspace::DesktopConfig;
 
+const MAX_IDLE_WAIT: Duration = Duration::from_millis(250);
+const FRAME_WAIT: Duration = Duration::from_millis(16);
+const IDLE_PROXY_POLL: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy, Debug)]
+enum AppEvent {
+    Wake,
+}
+
 pub fn run(desktop: &DesktopConfig, config: &ConfigInput) -> Result<(), Box<dyn Error>> {
-    let event_loop = EventLoop::new()?;
+    let event_loop = EventLoop::<AppEvent>::with_user_event().build()?;
     let mut protocol = Protocol::new_configured(
         desktop,
         true,
@@ -37,8 +50,14 @@ pub fn run(desktop: &DesktopConfig, config: &ConfigInput) -> Result<(), Box<dyn 
     if let Err(error) = protocol.start_xwayland() {
         eprintln!("XWayland unavailable, continuing without X11 support: {error}");
     }
+    let display_fd = protocol.poll_fd().try_clone_to_owned()?;
+    let xwayland_fd = protocol
+        .xwayland_poll_fd()
+        .and_then(|fd| fd.try_clone_to_owned().ok());
+    let idle = IdleProxy::spawn(event_loop.create_proxy(), display_fd, xwayland_fd);
 
     let mut app = App {
+        _idle: idle,
         desktop: desktop.clone(),
         protocol,
         window: None,
@@ -47,6 +66,64 @@ pub fn run(desktop: &DesktopConfig, config: &ConfigInput) -> Result<(), Box<dyn 
     };
     event_loop.run_app(&mut app)?;
     Ok(())
+}
+
+/// Wakes the winit loop when a Wayland or XWayland fd becomes readable.
+///
+/// `winit` can only wait for OS events, not for foreign descriptors, so the
+/// previous frontend polled every 8 ms. A single helper thread duplicates the
+/// server fds and sends a user event; the winit loop can then sleep until its
+/// real deadline (frame/timer/config) instead of spinning.
+struct IdleProxy {
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl IdleProxy {
+    fn spawn(proxy: EventLoopProxy<AppEvent>, display: OwnedFd, xwayland: Option<OwnedFd>) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread_stop = Arc::clone(&stop);
+        let thread = thread::spawn(move || {
+            let fds = std::iter::once(display)
+                .chain(xwayland)
+                .collect::<Vec<OwnedFd>>();
+            let borrowed: Vec<BorrowedFd<'_>> = fds.iter().map(AsFd::as_fd).collect();
+            let mut waiter = match crate::idle::EdgeWaiter::new(&borrowed) {
+                Ok(waiter) => waiter,
+                Err(error) => {
+                    eprintln!("winit wake proxy failed: {error}");
+                    return;
+                }
+            };
+            while !thread_stop.load(Ordering::Relaxed) {
+                match waiter.wait(IDLE_PROXY_POLL) {
+                    Ok(true) => {
+                        if proxy.send_event(AppEvent::Wake).is_err() {
+                            break;
+                        }
+                    }
+                    Ok(false) => {}
+                    Err(error) => {
+                        eprintln!("winit wake proxy failed: {error}");
+                        break;
+                    }
+                }
+            }
+        });
+        Self {
+            stop,
+            thread: Some(thread),
+        }
+    }
+}
+
+impl Drop for IdleProxy {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 struct Gpu {
@@ -58,6 +135,8 @@ struct Gpu {
 }
 
 struct App {
+    // Declared first so the proxy stops before the protocol/display is dropped.
+    _idle: IdleProxy,
     desktop: DesktopConfig,
     protocol: Protocol,
     window: Option<Window>,
@@ -65,7 +144,11 @@ struct App {
     presenter: Presenter,
 }
 
-impl ApplicationHandler for App {
+impl ApplicationHandler<AppEvent> for App {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, _event: AppEvent) {
+        self.poll_sources(event_loop);
+    }
+
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -183,13 +266,15 @@ impl ApplicationHandler for App {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        // Wayland/X11 protocol events arrive without a winit event, so wait
-        // with a short deadline instead of blocking until the next input. This
-        // keeps X11 clients and idle Wayland commits responsive without
-        // presenting frames that have no damage.
-        event_loop.set_control_flow(ControlFlow::WaitUntil(
-            Instant::now() + Duration::from_millis(8),
-        ));
+        self.poll_sources(event_loop);
+    }
+}
+
+impl App {
+    /// Drains protocol/config sources and arms the next real wakeup.
+    ///
+    /// Called both before winit sleeps and when the fd proxy reports activity.
+    fn poll_sources(&mut self, event_loop: &ActiveEventLoop) {
         if let Err(error) = self.protocol.poll_config() {
             eprintln!("config reload failed: {error}");
         }
@@ -204,18 +289,20 @@ impl ApplicationHandler for App {
             eprintln!("Wayland dispatch failed: {error}");
         }
         self.protocol.poll_xwayland();
-        self.protocol.tick_key_repeat(std::time::Instant::now());
+        self.protocol.tick_key_repeat(Instant::now());
+        let needs_frame = self.presenter.needs_frame(&self.protocol);
         if let Some(window) = &self.window
-            && self.presenter.needs_frame(&self.protocol)
+            && needs_frame
         {
             window.request_redraw();
         }
+        let deadline = wake_deadline(Instant::now(), needs_frame, self.protocol.next_wakeup());
+        event_loop.set_control_flow(ControlFlow::WaitUntil(deadline));
     }
-}
 
-impl App {
     fn redraw(&mut self) {
         let App {
+            _idle: _,
             desktop,
             protocol,
             window,
@@ -259,6 +346,18 @@ impl App {
         // desktop still services queued captures.
         presenter.capture_pending(gpu.context, &mut gpu.renderer, protocol, desktop);
     }
+}
+
+/// Earliest useful wakeup: next frame/timer, capped so config mtime and
+/// autosave debounce keep progressing on a completely idle desktop.
+fn wake_deadline(now: Instant, needs_frame: bool, next: Option<Instant>) -> Instant {
+    let cap = now + MAX_IDLE_WAIT;
+    let target = match next {
+        Some(due) => due,
+        None if needs_frame => now + FRAME_WAIT,
+        None => cap,
+    };
+    target.min(cap)
 }
 
 impl Drop for App {
@@ -391,8 +490,20 @@ fn map_button(button: MouseButton) -> Option<u32> {
 
 #[cfg(test)]
 mod tests {
-    use super::{map_button, map_key};
+    use super::{FRAME_WAIT, MAX_IDLE_WAIT, map_button, map_key, wake_deadline};
+    use std::time::{Duration, Instant};
     use winit::keyboard::KeyCode;
+
+    #[test]
+    fn wake_deadline_uses_the_next_scheduled_event_and_caps_idle_waits() {
+        let now = Instant::now();
+        assert_eq!(wake_deadline(now, false, None), now + MAX_IDLE_WAIT);
+        assert_eq!(wake_deadline(now, true, None), now + FRAME_WAIT);
+        let soon = now + Duration::from_millis(40);
+        assert_eq!(wake_deadline(now, true, Some(soon)), soon);
+        let far = now + Duration::from_secs(5);
+        assert_eq!(wake_deadline(now, false, Some(far)), now + MAX_IDLE_WAIT);
+    }
 
     #[test]
     fn maps_common_physical_keys_to_evdev() {

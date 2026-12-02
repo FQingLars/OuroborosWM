@@ -63,12 +63,18 @@
   composition image: полный кадр перерисовывает её, частичный — только bbox
   damage (scissor + `LOAD`), затем composition копируется в acquired
   swapchain image. Полная перерисовка всё ещё нужна на `full`/`dirty`/resize/
-  hotplug; KMS `FB_DAMAGE_CLIPS` и scissor на прямом scanout не сделаны.
+  hotplug; KMS `FB_DAMAGE_CLIPS` и scissor на прямом scanout не сделаны:
+  `--drm` сканирует через Vulkan `VK_KHR_display`, KMS-framebuffer принадлежит
+  RADV, поэтому compositor не может приложить damage clips или сделать atomic
+  page flip; для этого нужен отдельный прямой KMS-бэкенд.
 - `--drm` в простое блокируется в `poll(2)` на Wayland/libinput/udev/session/
   XWayland fd; таймаут — 16 ms только при готовом кадре, иначе ближайший
-  frame/timer/repeat, но не больше 250 ms. `--window` всё ещё использует
-  winit `WaitUntil(8ms)`, потому что winit не даёт ждать чужие fd; там idle CPU
-  выше.
+  frame/timer/repeat, но не больше 250 ms. `--window` использует
+  `EventLoop<AppEvent>` + фоновый `IdleProxy` с edge-triggered `epoll`
+  (`idle::EdgeWaiter`, регистрация один раз), который дублирует Wayland/
+  XWayland fd и будит UI только по новой готовности; `WaitUntil(8ms)` больше
+  нет. Замер: idle-min без анимаций — 0 кадров и ~2% CPU; полный `default.lua`
+  с выключенными анимациями — 0 кадров и ~3.5% CPU на этой машине.
 - Не-cursor изменения (commit, конфиг, глобальный dirty) презентуют все выходы.
 - `OUROBOROSWM_FRAME_STATS=1` печатает frame stats раз в 120 кадров.
 - Нет профилирования frame time/аллокаций в CI; оптимизации — по замерам.

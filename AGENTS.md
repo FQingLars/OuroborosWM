@@ -811,7 +811,10 @@ popup grab имеет приоритет. IME реализован: `zwp_text_in
   `invalidate_composition` сбрасывает её при пересоздании. Анимированный
   full-screen материал всё равно даёт full damage на своих тиках, поэтому
   scissor не экономит его шейдер. KMS `FB_DAMAGE_CLIPS`/scissor на прямом
-  scanout пока не сделаны. `OUROBOROSWM_FRAME_STATS=1` печатает статистику раз
+  scanout не сделаны: `--drm` идёт через Vulkan `VK_KHR_display`, и
+  KMS-framebuffer принадлежит RADV — compositor не может приложить damage clips
+  или сделать atomic page flip без отдельного прямого KMS-бэкенда.
+  `OUROBOROSWM_FRAME_STATS=1` печатает статистику раз
   в 120 кадров для замеров.
 - **DRM idle-loop блокируется в `poll(2)`.** `DrmApp::wait_for_events` собирает
   fd Wayland display, libinput, udev, libseat-calloop и XWayland-calloop,
@@ -819,8 +822,17 @@ popup grab имеет приоритет. IME реализован: `zwp_text_in
   только если `Presenter::needs_frame`; иначе ближайший `Workspace::
   next_wakeup` (frame/timer/клавиатурный repeat) с потолком 250 ms для mtime
   конфига и autosave. Не возвращай фиксированный `sleep(12ms)` — это снова
-  поднимет idle CPU. Winit-backend пока использует `WaitUntil(8ms)`, потому что
-  winit не умеет ждать чужие fd; его idle-путь — отдельная задача.
+  поднимет idle CPU.
+- **Winit idle — через fd-proxy, не 8 ms polling.** `window.rs` создаёт
+  `EventLoop<AppEvent>`, а `IdleProxy` в фоновом потоке дублирует Wayland и
+  XWayland fd (`BorrowedFd::try_clone_to_owned`) и шлёт `AppEvent::Wake` при
+  готовности. Ожидание — edge-triggered `epoll` (`EPOLLIN|ET`, `idle::
+  EdgeWaiter`, регистрация один раз): level-triggered `poll` на постоянно
+  читаемом fd будит цикл без остановки. `App::poll_sources` общий для
+  `about_to_wait` и `user_event`; `wake_deadline` берёт ближайший
+  frame/timer/repeat, 16 ms только при готовом кадре без дедлайна и потолок
+  250 ms для конфига/autosave. Не возвращай `WaitUntil(8ms)`, не полли чужой fd
+  из UI-потока и не пересоздавай epoll на каждый wait.
 - **Frame callbacks — только после успешного `present`.** `Protocol::
   send_frame_callbacks_for(outputs)` вручную обходит `with_surface_tree_downward`
   и вызывает `frame_callbacks.drain(..).done(time)` после `Ok(())` из
